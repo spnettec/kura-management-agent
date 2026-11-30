@@ -1,64 +1,37 @@
-# Kura Management Agent
+# Kura Management Agent（`yofc-management-agent`）
 
-2026-10-31 架构更新：本仓库后续迁移为独立开机启动的 Rust agent，合并有线网络、
-防火墙、系统控制及 Kura 离线恢复能力。中心项目已统一为 `../kura-management-console/`，
-完整范围与估算见 [完整改造方案](../kura-management-console/docs/management-redesign-plan.md)。
-以下 Java/MQTT 使用说明属于 2026-10-31 迁移基线；2026-11-01 的 Rust/gRPC/UDS 原型见末节。
+独立开机启动的 Rust 网关 agent（版本 0.1.0，`Cargo.toml`）。它不在 Kura JVM 内：经 Unix domain
+socket（系统身份校验）服务本机 Kura，并主动向管理中心（`../kura-management-console/`，
+Rust/Axum/Tonic）建立 mTLS gRPC 双向流。
 
-Lightweight gateway-side management agent skeleton.
+2026-11-27：合并后的源码重新编译的 agent 已随中心在 3 台 OrbStack（Debian 13）+ 1 台 Parallels
+（Ubuntu 26.04）网关上完成全链 E2E（bootstrap → 初始化 → 双授权 → keygen → 签发 → 注册 →
+stage → enroll，网关 `online=true`、`kuraAvailable=true`）。一键脚本与操作手册在中心仓
+`docs/e2e-scripts-20261126/`、`docs/manual/e2e-deployment-manual-20261127.html`。
 
-The agent will connect to MQTT, publish status reports, receive management commands, call local Kura services, and publish replies.
+## 方向约束（2026-11-05 用户核定）
 
-Current skeleton includes:
+- 保留 NetworkManager 作为系统网络后端；Kura 不装 agent 也完整可用，agent 只在其上增加远程与故障管理。
+  不再默认迁移 Netplan 或删除 NM；已实现的 Netplan 代码、持久状态与证据保留，不自动切换现网。
+- agent 常驻运行；“开启远程管理”只控制到中心的通道，不停掉本机事务恢复。
+- 私钥/CSR 由 Kura Java 后端生成；agent 不是 Kura 的启动依赖。
+- 合同全文：`../kura-management-console/docs/management-network-nm-decision-20261105.md`。
 
-- command envelope and reply envelope models
-- command executor
-- system adapter
-- firewall adapter
-- MQTT manager placeholder
-- online heartbeat reports
-- offline status reports through MQTT Last Will and graceful shutdown
+## 仓库结构（以实际文件为准）
 
-## Development
-
-Build the executable jar:
-
-```bash
-mvn package -DskipTests
+```
+Cargo.toml, src/          Rust 可执行文件；workspace 成员 crates/firewall-policy
+crates/firewall-policy/   防火墙策略 crate（根域身份见 ROOT-IDENTITY.md）
+packaging/                打包与生命周期：build.py、runtime_setup.py、setup.py、lifecycle.py、
+                          native_lifecycle.py、systemd unit/socket、*.conf.example 与对应测试
+docs/                     契约文档（*-v1.md）、evidence/ 与 package 示例
+pom.xml, src/main/java    2026-10-31 之前的 Java/MQTT 迁移基线，仅作历史保留，不是现行实现
 ```
 
-Run locally against a broker on `localhost:1883`:
+## 构建与测试
 
-```bash
-java -jar target/kura-management-agent-0.1.0-SNAPSHOT.jar
-```
-
-Run from the OrbStack `ubuntu` VM against the host broker:
-
-```bash
-java -Dmqtt.brokerUri=tcp://host.orb.internal:1883 \
-  -Dmqtt.username=gw-001 \
-  -Dmqtt.password=gw-001-secret \
-  -jar target/kura-management-agent-0.1.0-SNAPSHOT.jar
-```
-
-Useful system properties:
-
-```text
-mqtt.brokerUri=tcp://localhost:1883
-mqtt.clientId={gatewayId}-management-agent
-mqtt.username={gatewayId}
-mqtt.password={gateway secret}
-agent.tenantId=t-001
-agent.gatewayId=gw-001
-agent.secret={gateway secret}
-agent.heartbeatIntervalSec=30
-```
-
-## Rust implementation (2026-11-01)
-
-The independent Rust executable is now implemented. The Java/MQTT commands above
-remain the migration baseline. Build Rust with the pinned toolchain:
+工具链固定在 `rust-toolchain.toml`（1.95.0）。开发期协议 crate 通过 Cargo `path` 依赖指向中心仓的
+`crates/management-protocol`。
 
 ```bash
 cargo build --locked
@@ -66,36 +39,39 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
-`packaging/agent.env.example` documents mTLS identity, UDS credentials and private
-state paths. Network management defaults to observation only. An explicit interface
-allowlist is required, and external/ambiguous Netplan ownership still refuses writes.
-Unconfirmed candidates live under `/run/netplan`; confirmed configuration alone is
-persisted under `/etc/netplan`. The agent independently handles expiry and startup
-recovery while its center transport reconnects.
+## 打包与安装
 
-UNKNOWN network receipts can now be reconciled against an authenticated original
-execution plan and a command-bound terminal business journal. Queries never replay
-the network action; evidence that is missing or inconclusive keeps UNKNOWN. The
-capability is `task.network-outcome.v1`. See the console repository's
-`docs/network-outcome-reconciliation-v1.md` and
-`docs/phase2-network-outcome-validation-20261101.md` for semantics and actual fault
-injection evidence. Legacy journals without command markers still require a later
-auditable recovery workflow.
+`packaging/build.py` 有两个子命令，均要求显式输入与校验值：
 
-The current network transaction contract and actual evidence live in the sibling
-console repository: `docs/phase2-network-contract.md` and
-`docs/phase2-validation-20261101.md`. This is not yet a Kura networking-provider
-replacement or a complete release. The sibling protocol patch remains a development
-mapping; explicit package source staging replaces it with a checksummed versioned
-artifact and has been built and tested on Linux.
+```bash
+python3 packaging/build.py source --protocol <protocol.crate> --sha256 <SHA256> --destination <dir>
+python3 packaging/build.py deb --binary <agent> --sha256 <SHA256> --architecture arm64|amd64 \
+  --version <version> --destination <dir> --source-manifest <manifest> \
+  --bridge-bundle <bundle> --bridge-sha256 <SHA256> --core-loader-sha256 <SHA256> \
+  --runtime-profile legacy-root-v1|native-nonroot-v1
+```
 
-Explicit transfer of one reviewed networkd source is implemented, preserving
-original permissions, unrelated interfaces and IPv6. Evidence and remaining limits
-are in `docs/phase2-takeover-validation-20261101.md` in the console repository.
-NM/cloud-init handover and a complete inventory of external writers remain pending.
+- 安装只配置账号与载荷：不启动 agent、不注册网关、不接管网卡、不改网络配置；网络写入需单独授权。
+- 网关上线步骤（`runtime_setup.py initialize` → `authorize-kura-peer` → `authorize-enrollment-reader`
+  → 中心注册/stage → 网关 bind/enroll → 配置传输端点）以中心仓 E2E 手册为准；顺序或授权缺失会被
+  状态机拒绝（如未注册即 bind 返回 FORBIDDEN）。
+- 两种运行时 profile（`legacy-root-v1`、`native-nonroot-v1`）、保留/清除语义、防火墙与离线恢复见
+  [packaging/README.md](packaging/README.md)。
 
-An independent, observation-only Ubuntu deb candidate and explicit identity/UID
-setup are now implemented; see [packaging instructions](packaging/README.md).
-Installation never starts the agent or enrolls/takes over a gateway. Registration is
-independent of Kura Web credentials, and an existing different console identity is
-refused. Writer delegation and the complete production release remain unfinished.
+## 契约文档（`docs/`）
+
+启动与交接：`controlled-startup-v1`、`guarded-normal-startup-v1`、`ordinary-boot-adoption-v1`、
+`ordinary-boot-remote-v1`、`ordinary-boot-task-outcome-v1`、`ordinary-profile-handoff-v1`、
+`ordinary-handoff-cancellation-v1`、`ordinary-handoff-task-outcome-v1`、`system-control-v1`。
+
+身份、传输与 source 维护：`native-agent-identity-v2-candidate`、`native-transport-endpoint-v1`、
+`native-kura-remote-switch-v1`、`native-retained-business-source-v1`、`native-source-maintenance-v1`、
+`enrollment-stage-reader-v1`。
+
+配置/快照：`cm-compensation-v1`、`snapshot-set-compensation-v1`、`core-owned-snapshot-validation`。
+
+恢复：`recovery-completion-v1`、`recovery-health-v1`。
+
+网络：`netplan-capability-scope-v1`（历史原型方向）、`nm-joint-writer-v1`。
+
+验收记录与任务台账在父工作空间知识库（`.obsidian-knowledge/`），本仓库不重复维护。
