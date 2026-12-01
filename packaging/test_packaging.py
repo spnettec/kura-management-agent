@@ -1605,17 +1605,41 @@ class SourceArtifactTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
 
-    def artifact(self, unsafe=False, marker=''):
+    def artifact(self, unsafe=False, marker='', revision=None):
         path = self.root / 'protocol.crate'
         with tarfile.open(path, 'w:gz') as archive:
             content = ('[package]\nname="yofc-management-protocol"\nversion="0.1.0"\n# ' + marker + '\n').encode()
             item = tarfile.TarInfo('yofc-management-protocol-0.1.0/Cargo.toml')
             item.size = len(content)
             archive.addfile(item, io.BytesIO(content))
+            if revision is not None:
+                content = json.dumps({'git': {'sha1': revision}, 'path_in_vcs': 'crates/management-protocol'}).encode()
+                item = tarfile.TarInfo('yofc-management-protocol-0.1.0/.cargo_vcs_info.json')
+                item.size = len(content)
+                archive.addfile(item, io.BytesIO(content))
             if unsafe:
                 item = tarfile.TarInfo('yofc-management-protocol-0.1.0/../../escape')
                 archive.addfile(item, io.BytesIO())
         return path
+
+    def test_protocol_release_receipt_binds_the_archive_to_its_console_revision(self):
+        revision = '1' * 40
+        artifact = self.artifact(revision=revision)
+        receipt = self.root / 'protocol-release.json'
+        release = {'schemaVersion': 1, 'name': 'yofc-management-protocol', 'version': '0.1.0',
+                   'file': artifact.name, 'archiveSize': artifact.stat().st_size,
+                   'sha256': build.sha(artifact), 'consoleRevision': revision}
+        receipt.write_text(json.dumps(release))
+        destination = self.root / 'staged'
+        manifest = build.stage_release(artifact, receipt, destination)
+        self.assertEqual(manifest['protocol']['consoleRevision'], revision)
+        with patch.object(build, 'ROOT', destination):
+            build.verify_source_manifest(manifest)
+        receipt.write_text(json.dumps({**release, 'consoleRevision': '2' * 40}))
+        rejected = self.root / 'rejected'
+        with self.assertRaisesRegex(RuntimeError, 'reviewed console Git revision'):
+            build.stage_release(artifact, receipt, rejected)
+        self.assertFalse(rejected.exists())
 
     def test_artifact_stage_is_self_contained_and_checksum_bound(self):
         artifact = self.artifact()

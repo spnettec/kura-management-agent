@@ -113,9 +113,29 @@ def verify_source_manifest(provenance):
                   for path in directory.rglob('*') if path.is_file()}
         if actual != protocol['sourceFiles']:
             raise RuntimeError('Vendored protocol differs from staged artifact')
+        if 'consoleRevision' in protocol:
+            with (directory / '.cargo_vcs_info.json').open() as stream:
+                verify_protocol_revision(json.load(stream), protocol['consoleRevision'])
 
 
-def stage(protocol, expected, destination):
+def verify_protocol_revision(vcs, revision):
+    if not re.fullmatch('[0-9a-f]{40}', revision) or vcs != {
+            'git': {'sha1': revision}, 'path_in_vcs': 'crates/management-protocol'}:
+        raise RuntimeError('Protocol crate does not match the reviewed console Git revision')
+
+
+def stage_release(protocol, receipt_path, destination):
+    with receipt_path.open() as stream:
+        receipt = json.load(stream)
+    if (receipt.get('schemaVersion') != 1 or receipt.get('name') != 'yofc-management-protocol'
+            or receipt.get('version') != '0.1.0' or receipt.get('file') != protocol.name
+            or receipt.get('archiveSize') != protocol.stat().st_size
+            or not isinstance(receipt.get('consoleRevision'), str) or not isinstance(receipt.get('sha256'), str)):
+        raise RuntimeError('Invalid console protocol release receipt')
+    return stage(protocol, receipt['sha256'], destination, receipt['consoleRevision'])
+
+
+def stage(protocol, expected, destination, revision=None):
     if sha(protocol) != expected or not re.fullmatch('[0-9a-f]{64}', expected):
         raise RuntimeError('Protocol artifact digest mismatch')
     if destination.exists():
@@ -131,6 +151,9 @@ def stage(protocol, expected, destination):
                 raise RuntimeError('Unsafe protocol archive')
         if sum(member.size for member in entries) > 32 * 1024 * 1024:
             raise RuntimeError('Oversized protocol archive')
+        if revision is not None:
+            with archive.extractfile(f'{prefix}/.cargo_vcs_info.json') as stream:
+                verify_protocol_revision(json.load(stream), revision)
         destination.mkdir(parents=True)
         # Crate archives normalize mtimes. A fixed path/version can make Cargo
         # reuse generated wire types from an older artifact in a warm target.
@@ -166,6 +189,8 @@ def stage(protocol, expected, destination):
     result = {'schemaVersion': 2, 'protocol': {'file': protocol.name, 'sha256': expected, 'version': '0.1.0',
               'sourcePath': protocol_path, 'sourceFiles': protocol_files},
               'sourceFiles': records, 'siblingSourceRequired': False}
+    if revision is not None:
+        result['protocol']['consoleRevision'] = revision
     (destination / 'source-manifest.json').write_text(json.dumps(result, indent=2) + '\n')
     return result
 
@@ -352,7 +377,9 @@ if __name__ == '__main__':
     sub = parser.add_subparsers(dest='action', required=True)
     source = sub.add_parser('source')
     source.add_argument('--protocol', type=Path, required=True)
-    source.add_argument('--sha256', required=True)
+    protocol_review = source.add_mutually_exclusive_group(required=True)
+    protocol_review.add_argument('--sha256')
+    protocol_review.add_argument('--protocol-release', type=Path)
     source.add_argument('--destination', type=Path, required=True)
     package = sub.add_parser('deb')
     package.add_argument('--binary', type=Path, required=True)
@@ -367,7 +394,10 @@ if __name__ == '__main__':
     package.add_argument('--runtime-profile', choices=['legacy-root-v1', 'native-nonroot-v1'], required=True)
     args = parser.parse_args()
     if args.action == 'source':
-        result = stage(args.protocol, args.sha256, args.destination)
+        if args.protocol_release is None:
+            result = stage(args.protocol, args.sha256, args.destination)
+        else:
+            result = stage_release(args.protocol, args.protocol_release, args.destination)
     else:
         result = deb(args.binary, args.sha256, args.architecture, args.version, args.destination, args.source_manifest,
                      args.bridge_bundle, args.bridge_sha256, args.core_loader_sha256, args.runtime_profile)
