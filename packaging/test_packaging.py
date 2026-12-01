@@ -362,6 +362,40 @@ class IdentityTests(unittest.TestCase):
         self.install()
         self.assertEqual(after, self.snapshot())
 
+    def test_interruption_after_local_backup_blocks_start_and_retry(self):
+        self.setup.init_local()
+        publish = self.setup.put_durable
+
+        def interrupt(path, value, mode=0o600):
+            publish(path, value, mode)
+            if path.name == 'local-enrollment-before.env':
+                raise InterruptedError('backup published')
+
+        with patch.object(self.setup, 'put_durable', side_effect=interrupt):
+            with self.assertRaisesRegex(InterruptedError, 'backup published'):
+                self.install()
+        retained = self.snapshot()
+        with self.assertRaisesRegex(RuntimeError, 'Interrupted identity installation'):
+            self.setup.check()
+        with self.assertRaisesRegex(RuntimeError, 'Interrupted identity installation'):
+            self.install()
+        self.assertEqual(retained, self.snapshot())
+
+    def test_unbound_legacy_backup_without_intent_requires_recovery(self):
+        self.setup.init_local()
+        config = self.setup.path(setup_module.CONFIG)
+        for name in ('local-enrollment-before.env', '.local-enrollment-before.env.record-new'):
+            with self.subTest(name=name):
+                backup = config / name
+                self.setup.put(backup, (config / 'agent.env').read_bytes())
+                retained = self.snapshot()
+                with self.assertRaisesRegex(RuntimeError, 'Interrupted identity installation'):
+                    self.setup.check()
+                with self.assertRaisesRegex(RuntimeError, 'Interrupted identity installation'):
+                    self.install()
+                self.assertEqual(retained, self.snapshot())
+                backup.unlink()
+
     def test_failed_first_binding_keeps_intent_local_backup_and_blocks_retry(self):
         self.setup.init_local()
         env = self.setup.path(setup_module.CONFIG + '/agent.env')

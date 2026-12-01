@@ -164,6 +164,10 @@ authorization. An existing different console/identity or interrupted import is r
 First import into a clean local installation preserves its local choices and disabled
 remote decision, retaining `local-enrollment-before.env`. An interrupted import keeps
 its marker and backup and blocks startup/retry; do not delete that evidence to retry.
+Older releases could leave only the original local enrollment backup (or its
+publication temporary) while the configuration was still unbound. Startup and
+identity import also require recovery in that state. A completed binding keeps
+its original backup for reference.
 While a local certificate request or its partial directory exists, both direct identity
 and bundle import preserve it and refuse to install another identity. Finish the
 original request through signed-certificate activation or retain it for recovery.

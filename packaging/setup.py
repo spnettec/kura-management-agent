@@ -435,6 +435,12 @@ class Setup:
             raise RuntimeError('Retain the pending certificate request for activation or recovery')
         self._install_identity(endpoint, gateway, ca, cert, key, transfer_signer)
 
+    def guard_unbound_import_backup(self):
+        # Older installers published the backup before the intent marker.
+        for name in ('local-enrollment-before.env', '.local-enrollment-before.env.record-new'):
+            if self.path(CONFIG + '/' + name).exists():
+                raise RuntimeError('Interrupted identity installation: preserve the original local backup')
+
     def _install_identity(self, endpoint, gateway, ca, cert, key, transfer_signer=None):
         self.inactive()
         if self.path(STATE + "/enrollment").exists():
@@ -475,6 +481,8 @@ class Setup:
             files.append(signer)
         env = config / 'agent.env'
         local = None
+        if not env.exists():
+            self.guard_unbound_import_backup()
         if env.exists():
             current = self.settings()
             if not any(name in current for name in ('AGENT_CONSOLE_ENDPOINT', 'AGENT_GATEWAY_ID',
@@ -503,9 +511,9 @@ class Setup:
                     return
             raise RuntimeError('Existing or interrupted identity; explicit transfer/recovery required')
         marker = config / '.identity-installing'
+        self.put(marker, 'v1\n')
         if local is not None:
             self.put_durable(config / 'local-enrollment-before.env', env.read_bytes())
-        self.put(marker, 'v1\n')
         for path, value in zip([*files, env], expected):
             if local is not None and path == env:
                 self.replace_bytes(env, value)
@@ -2252,6 +2260,8 @@ class Setup:
         fields = ['AGENT_CONSOLE_ENDPOINT', 'AGENT_GATEWAY_ID', 'AGENT_BINDING_GENERATION',
                   'AGENT_CA', 'AGENT_CERT', 'AGENT_KEY']
         bound = any(key in settings for key in fields)
+        if not bound:
+            self.guard_unbound_import_backup()
         expected = self.local_settings()
         if bound:
             generation = settings.get('AGENT_BINDING_GENERATION')
