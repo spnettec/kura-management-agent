@@ -647,7 +647,19 @@ class IdentityTests(unittest.TestCase):
                 self.setup.finish_local_import(operation)
             (config/'agent.key').unlink()
             self.assertEqual(before, self.snapshot())
+            with patch.object(setup_module.os, 'replace', side_effect=InterruptedError('settings staged')):
+                with self.assertRaisesRegex(InterruptedError, 'settings staged'):
+                    self.setup.finish_local_import(operation)
+            staged = config/'.agent.env.transfer-new'
+            expected = staged.read_bytes()
+            staged.write_bytes(expected[:-1])
+            incomplete = self.snapshot()
+            with self.assertRaisesRegex(RuntimeError, 'Incomplete local settings publication'):
+                self.setup.finish_local_import(operation)
+            self.assertEqual(incomplete, self.snapshot())
+            staged.write_bytes(expected)
             self.assertEqual(self.setup.finish_local_import(operation)['state'], 'COMPLETE')
+            self.assertFalse(staged.exists())
             completed = self.snapshot()
             self.assertEqual(self.setup.finish_local_import(operation)['state'], 'COMPLETE')
             self.assertEqual(completed, self.snapshot())
