@@ -661,8 +661,12 @@ class IdentityTests(unittest.TestCase):
                         '-CA', str(self.certificates / 'ca.pem'), '-CAkey', str(self.certificates / 'ca.key'),
                         '-CAcreateserial', '-days', '1', '-extfile', str(self.certificates / 'client.ext'),
                         '-out', str(issued_cert)], check=True, capture_output=True)
+        with self.assertRaisesRegex(RuntimeError, 'differs from the reviewed'):
+            self.setup.activate_pending_certificate('https://console.example.invalid:8443',
+                                                   self.certificates / 'ca.pem', issued_cert, '0'*64)
         self.setup.activate_pending_certificate('https://console.example.invalid:8443',
-                                                self.certificates / 'ca.pem', issued_cert)
+                                                self.certificates / 'ca.pem', issued_cert,
+                                                hashlib.sha256(csr_out.read_bytes()).hexdigest())
         settings = self.setup.check()
         self.assertEqual(settings['AGENT_GATEWAY_ID'], 'gw-csr-1')
         self.assertEqual(settings['AGENT_CONSOLE_ENDPOINT'], 'https://console.example.invalid:8443')

@@ -675,7 +675,7 @@ class Setup:
         print(f'Certificate request written: {output}')
         print(f'Public key SHA-256: {pending["publicKeySha256"]}')
 
-    def activate_pending_certificate(self, endpoint, ca, cert):
+    def activate_pending_certificate(self, endpoint, ca, cert, expected_csr_sha256=None):
         """Pair the pending locally-generated key with its issued certificate."""
         self.inactive()
         base = self.path(STATE + '/certificate-requests')
@@ -685,6 +685,16 @@ class Setup:
         pending = json.loads(pending_path.read_text())
         if pending.get('schema') != self.CERT_REQUEST_SCHEMA:
             raise RuntimeError('Unrecognized pending certificate request')
+        if expected_csr_sha256 is not None:
+            original = self.path(STATE + '/certificate-requests/request.csr')
+            if (not re.fullmatch(r'[0-9a-f]{64}', expected_csr_sha256) or not original.is_file()
+                    or original.stat().st_size > 16384
+                    or hashlib.sha256(original.read_bytes()).hexdigest() != expected_csr_sha256):
+                raise RuntimeError('Pending CSR differs from the reviewed public request')
+            public_key = self.run([self.openssl(), 'req', '-in', str(original), '-pubkey', '-noout'],
+                                  check=True, capture_output=True).stdout
+            if hashlib.sha256(public_key).hexdigest() != pending.get('publicKeySha256'):
+                raise RuntimeError('Pending CSR key differs from the original request record')
         gateway = pending['gatewayId']
         sources = [Path(ca), Path(cert)]
         for path in sources:
@@ -2345,6 +2355,7 @@ def main():
     csr.add_argument('--gateway', required=True)
     csr.add_argument('csr')
     activate_csr = actions.add_parser('activate-pending-certificate', help='Pair the pending locally-generated key with its issued certificate and bind the identity')
+    activate_csr.add_argument('--expected-csr-sha256', help='Require the same original public request reviewed before submission')
     for name in ['endpoint', 'ca', 'cert']:
         activate_csr.add_argument('--' + name, required=True)
     actions.add_parser('migrate-binding-generation', help='Add generation 1 to a proven same-center pre-generation identity')
@@ -2410,7 +2421,7 @@ def main():
         elif args.action == 'create-certificate-request':
             setup.create_certificate_request(args.gateway, args.csr)
         elif args.action == 'activate-pending-certificate':
-            setup.activate_pending_certificate(args.endpoint, args.ca, args.cert)
+            setup.activate_pending_certificate(args.endpoint, args.ca, args.cert, args.expected_csr_sha256)
         elif args.action == 'init-local':
             setup.init_local()
         elif args.action == 'migrate-remote-control':
