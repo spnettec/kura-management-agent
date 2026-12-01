@@ -155,6 +155,14 @@ root-protected parents. Compare the displayed gateway, HTTPS endpoint, client
 fingerprint and CA fingerprint with the registration before stopping the agent
 and confirming import. The page submits the reviewed archive digest. After
 import, read the installed certificate and use Services to start the agent.
+If first import into an initialized local gateway is interrupted, stop the
+service and choose **Read original import record** in Cockpit. Compare the
+operation ID, endpoint and fingerprint to the original registration. **Finish
+original import** uses that ID and the retained archive. It accepts an exact
+prefix of published files and preserves the original settings backup and remote
+decision. A changed gateway, different archive, unexpected file or unfinished
+temporary file requires investigation. Older v1 markers and backup-only records
+have no recoverable v2 operation ID. Keep their original evidence.
 New gateway enrollment still uses the Kura-generated CSR and external CA.
 
 Import validates the client certificate chain and matching private key before writing

@@ -297,8 +297,12 @@ class Setup:
     def settings(self):
         path = self.path(CONFIG + '/agent.env')
         self.private(path)
+        return self.parse_settings(path.read_text())
+
+    @staticmethod
+    def parse_settings(raw):
         settings = {}
-        for line in path.read_text().splitlines():
+        for line in raw.splitlines():
             if not line or line.startswith('#'):
                 continue
             key, separator, value = line.partition('=')
@@ -430,10 +434,10 @@ class Setup:
         self.private(target)
         self.check(require_remote=False)
 
-    def import_identity(self, endpoint, gateway, ca, cert, key, transfer_signer=None):
+    def import_identity(self, endpoint, gateway, ca, cert, key, transfer_signer=None, *, bundle_digest=None):
         if self.path(STATE + '/certificate-requests').exists():
             raise RuntimeError('Retain the pending certificate request for activation or recovery')
-        self._install_identity(endpoint, gateway, ca, cert, key, transfer_signer)
+        self._install_identity(endpoint, gateway, ca, cert, key, transfer_signer, bundle_digest=bundle_digest)
 
     def guard_unbound_import_backup(self):
         # Older installers published the backup before the intent marker.
@@ -441,7 +445,7 @@ class Setup:
             if self.path(CONFIG + '/' + name).exists():
                 raise RuntimeError('Interrupted identity installation: preserve the original local backup')
 
-    def _install_identity(self, endpoint, gateway, ca, cert, key, transfer_signer=None):
+    def _install_identity(self, endpoint, gateway, ca, cert, key, transfer_signer=None, *, bundle_digest=None):
         self.inactive()
         if self.path(STATE + "/enrollment").exists():
             raise RuntimeError("Managed identity candidates/receipts require explicit recovery or transfer; import cannot replace them")
@@ -491,9 +495,7 @@ class Setup:
                 local = self.check()
                 if any(p.exists() for p in [*files, signer, config / '.identity-installing']):
                     raise RuntimeError('Interrupted identity installation')
-                settings = {**local, **{k: v for k, v in settings.items() if k in (
-                    'AGENT_CONSOLE_ENDPOINT', 'AGENT_GATEWAY_ID', 'AGENT_BINDING_GENERATION',
-                    'AGENT_CA', 'AGENT_CERT', 'AGENT_KEY')}}
+                settings = self.bound_local_settings(local, settings)
         expected = [*payload, self.serialize(settings).encode()]
         if local is None and any(path.exists() for path in [*files, env, config / '.identity-installing']):
             # No force option: another console registration/partial import must be handled explicitly.
@@ -511,6 +513,18 @@ class Setup:
                     return
             raise RuntimeError('Existing or interrupted identity; explicit transfer/recovery required')
         marker = config / '.identity-installing'
+        if bundle_digest is not None and local is not None:
+            if self.path(CONFIG + '/.identity-installed.json').exists():
+                raise RuntimeError('Retained identity import receipt requires review')
+            record = {'schema': 'yofc.legacy-import.v2', 'operationId': str(uuid.uuid4()),
+                      'bundleSha256': bundle_digest, 'gatewayId': gateway, 'endpoint': endpoint,
+                      'fingerprint': hashlib.sha256(self.pem_certificate_der(payload[1])).hexdigest(),
+                      'originalEnv': hashlib.sha256(env.read_bytes()).hexdigest(),
+                      'targetEnv': hashlib.sha256(expected[-1]).hexdigest(),
+                      'fence': self.local_import_fence()}
+            self.put_durable(marker, json.dumps(record, sort_keys=True))
+            self.publish_local_import(record, dict(zip(('ca.pem','agent.pem','agent.key'), payload)), settings)
+            return
         self.put(marker, 'v1\n')
         if local is not None:
             self.put_durable(config / 'local-enrollment-before.env', env.read_bytes())
@@ -598,12 +612,12 @@ class Setup:
             raise RuntimeError('Expected an identity-purpose local bundle')
         self.identity_settings(manifest['endpoint'], manifest['gatewayId'])
         if expected_digest is not None:
-            self.install_bundle(manifest, contents)
+            self.install_bundle(manifest, contents, bundle_digest=digest)
         return {'gatewayId': manifest['gatewayId'], 'endpoint': manifest['endpoint'],
                 'fingerprint': manifest['certificateFingerprint'], 'caFingerprint': manifest['caFingerprint'],
                 'bundleSha256': digest}
 
-    def install_bundle(self, manifest, contents):
+    def install_bundle(self, manifest, contents, *, bundle_digest=None):
         if manifest['purpose'] != 'identity':
             raise RuntimeError('Identity import requires an identity-purpose bundle; use rotate-bundle')
         with tempfile.TemporaryDirectory(prefix='kura-agent-bundle-') as directory:
@@ -611,7 +625,100 @@ class Setup:
             for name, target in staged.items():
                 self.put(target, contents[name])
             self.import_identity(manifest['endpoint'], manifest['gatewayId'],
-                                 staged['ca.pem'], staged['agent.pem'], staged['agent.key'])
+                                 staged['ca.pem'], staged['agent.pem'], staged['agent.key'], bundle_digest=bundle_digest)
+
+    @staticmethod
+    def bound_local_settings(local, identity):
+        fields = ('AGENT_CONSOLE_ENDPOINT','AGENT_GATEWAY_ID','AGENT_BINDING_GENERATION',
+                  'AGENT_CA','AGENT_CERT','AGENT_KEY')
+        return {**local, **{key:identity[key] for key in fields}}
+
+    def local_import_fence(self):
+        machine = self.path('/etc/machine-id').read_text().strip()
+        if not re.fullmatch('[0-9a-f]{32}', machine):
+            raise RuntimeError('Original machine identity required')
+        decision = STATE + '/remote-management.json'
+        roots = [self.root.stat(), self.path(CONFIG).stat(), self.path(STATE).stat()]
+        return {'machine': machine, 'directories': [[info.st_dev, info.st_ino] for info in roots],
+                'remoteDecision': hashlib.sha256(self.reader_file(decision, mode=0o600)).hexdigest()
+                if self.path(decision).exists() else None}
+
+    def local_import_record(self):
+        marker = CONFIG + '/.identity-installing'
+        receipt = CONFIG + '/.identity-installed.json'
+        pending = self.path(marker).exists()
+        if pending and self.path(receipt).exists():
+            raise RuntimeError('Conflicting legacy import records')
+        raw = self.reader_file(marker if pending else receipt, mode=0o600, limit=8192)
+        record = self.reader_json(raw)
+        if (not isinstance(record, dict) or record.get('schema') != 'yofc.legacy-import.v2'
+                or record.get('fence') != self.local_import_fence()
+                or str(uuid.UUID(record['operationId'])) != record['operationId']):
+            raise RuntimeError('Original local import identity and fence required')
+        return record, pending
+
+    def finish_local_import(self, operation):
+        self.guard_writer()
+        record, pending = self.local_import_record()
+        if record['operationId'] != operation:
+            raise RuntimeError('Original import operation required')
+        if not pending:
+            return {'operationId': operation, 'state': 'COMPLETE'}
+        if any(self.path(name).exists() for name in (
+                STATE+'/certificate-requests', STATE+'/enrollment', CONFIG+'/.identity-transferring',
+                CONFIG+'/transfer-signer.pem')):
+            raise RuntimeError('Conflicting identity operation')
+        raw = self.reader_file(CONFIG+'/legacy-identity.tar', mode=0o600, limit=self.BUNDLE_MAX)
+        if hashlib.sha256(raw).hexdigest() != record['bundleSha256']:
+            raise RuntimeError('Retain the originally reviewed bundle')
+        manifest, parts = self.parse_bundle(raw)
+        if (manifest['purpose'], manifest['gatewayId'], manifest['endpoint']) != (
+                'identity', record['gatewayId'], record['endpoint']):
+            raise RuntimeError('Original registered gateway required')
+        backup = CONFIG+'/local-enrollment-before.env'
+        original = self.reader_file(backup if self.path(backup).exists() else CONFIG+'/agent.env', mode=0o600)
+        if hashlib.sha256(original).hexdigest() != record['originalEnv']:
+            raise RuntimeError('Original local settings differ')
+        target = self.bound_local_settings(self.parse_settings(original.decode()),
+                                           self.identity_settings(record['endpoint'], record['gatewayId']))
+        self.publish_local_import(record, parts, target)
+        return {'operationId': operation, 'state': 'COMPLETE'}
+
+    def publish_local_import(self, record, parts, settings):
+        config = self.path(CONFIG)
+        target = self.serialize(settings).encode()
+        if hashlib.sha256(target).hexdigest() != record['targetEnv']:
+            raise RuntimeError('Target settings differ from original import')
+        env = self.reader_file(CONFIG+'/agent.env', mode=0o600)
+        final_env = env == target
+        if not final_env and hashlib.sha256(env).hexdigest() != record['originalEnv']:
+            raise RuntimeError('Current local settings differ from original import')
+        backup = 'local-enrollment-before.env'
+        files = (backup, 'ca.pem', 'agent.pem', 'agent.key')
+        missing = []
+        for name in files:
+            if self.path(CONFIG+'/.'+name+'.record-new').exists():
+                raise RuntimeError('Interrupted temporary publication requires review')
+            if not self.path(CONFIG+'/'+name).exists():
+                missing.append(name)
+                continue
+            value = self.reader_file(CONFIG+'/'+name, mode=0o600, limit=self.BUNDLE_MAX)
+            matches = hashlib.sha256(value).hexdigest() == record['originalEnv'] if name == backup else value == parts[name]
+            if missing or not matches:
+                raise RuntimeError('Existing identity files differ from original publication sequence')
+        if (final_env and missing) or self.path(CONFIG+'/.agent.env.transfer-new').exists():
+            raise RuntimeError('Incomplete local settings publication requires review')
+        for name in missing:
+            self.put_durable(config/name, env if name == backup else parts[name])
+        if not final_env:
+            self.replace_bytes(config/'agent.env', target)
+        directory = os.open(config, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+            os.rename(config/'.identity-installing', config/'.identity-installed.json')
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
     def rotate_bundle(self, bundle_path, operator):
         """Rotate the installed client identity from a console-issued bundle.
@@ -2253,7 +2360,7 @@ class Setup:
     def check(self, require_remote=True):
         self.guard_local_authorizations()
         if any(self.path(CONFIG + '/' + name).exists() for name in (
-                '.identity-installing', '.identity-transferring', '.system-control-installing')):
+                '.identity-installing', '..identity-installing.record-new', '.identity-transferring', '.system-control-installing')):
             raise RuntimeError('Interrupted identity installation')
         settings = self.settings()
         self.check_reader(settings)
@@ -2380,6 +2487,9 @@ def main():
     for name in ['endpoint', 'gateway', 'ca', 'cert', 'key']:
         identity.add_argument('--' + name, required=True)
     identity.add_argument('--transfer-signer')
+    actions.add_parser('inspect-local-import', help='Read the original import operation and publication state')
+    finish = actions.add_parser('finish-local-import', help='Finish a proven retained-bundle import')
+    finish.add_argument('--operation', required=True)
     actions.add_parser('review-local-bundle', help='Read public fields from the retained gateway identity bundle')
     apply_local = actions.add_parser('import-local-bundle', help='Install the exact reviewed gateway identity bundle')
     apply_local.add_argument('--expected-sha256', required=True)
@@ -2451,6 +2561,15 @@ def main():
         if args.action == 'import-identity':
             setup.import_identity(args.endpoint, args.gateway, args.ca, args.cert, args.key,
                                   args.transfer_signer)
+        elif args.action == 'inspect-local-import':
+            record, pending = setup.local_import_record()
+            print(json.dumps({'operationId':record['operationId'], 'gatewayId':record['gatewayId'],
+                              'fingerprint':record['fingerprint'], 'endpoint':record['endpoint'],
+                              'bundleSha256':record['bundleSha256'], 'state':'PENDING' if pending else 'COMPLETE'}))
+            return
+        elif args.action == 'finish-local-import':
+            print(json.dumps(setup.finish_local_import(args.operation)))
+            return
         elif args.action == 'review-local-bundle':
             print(json.dumps(setup.local_identity_bundle()))
             return

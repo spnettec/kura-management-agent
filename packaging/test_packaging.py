@@ -611,6 +611,49 @@ class IdentityTests(unittest.TestCase):
             self.assertEqual(review, self.setup.local_identity_bundle(review['bundleSha256']))
         self.assertEqual(self.setup.check()['AGENT_GATEWAY_ID'], review['gatewayId'])
 
+    def test_resume_original_local_bundle_after_ca_publication(self):
+        self.setup.init_local()
+        config = self.setup.path(setup_module.CONFIG)
+        self.setup.path('/etc/machine-id').write_text('a'*32)
+        self.setup.path(setup_module.STATE).mkdir(parents=True)
+        archive = config/'legacy-identity.tar'
+        archive.write_bytes(self.make_bundle().read_bytes())
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        original = (config/'agent.env').read_bytes()
+        publish = self.setup.put_durable
+
+        def interrupt(path, value, mode=0o600):
+            publish(path, value, mode)
+            if path.name == 'ca.pem':
+                raise InterruptedError('CA published')
+
+        with patch.object(self.setup, 'reader_file', side_effect=lambda name, **kw:self.setup.path(name).read_bytes()):
+            with patch.object(self.setup, 'put_durable', side_effect=interrupt):
+                with self.assertRaisesRegex(InterruptedError, 'CA published'):
+                    self.setup.local_identity_bundle(digest)
+            record, pending = self.setup.local_import_record()
+            self.assertTrue(pending)
+            operation = record['operationId']
+            before = self.snapshot()
+            with self.assertRaisesRegex(RuntimeError, 'Original import operation required'):
+                self.setup.finish_local_import(str(uuid.uuid4()))
+            self.assertEqual(before, self.snapshot())
+            self.setup.path('/etc/machine-id').write_text('b'*32)
+            with self.assertRaisesRegex(RuntimeError, 'fence required'):
+                self.setup.finish_local_import(operation)
+            self.setup.path('/etc/machine-id').write_text('a'*32)
+            (config/'agent.key').write_bytes(b'unrelated')
+            with self.assertRaisesRegex(RuntimeError, 'publication sequence'):
+                self.setup.finish_local_import(operation)
+            (config/'agent.key').unlink()
+            self.assertEqual(before, self.snapshot())
+            self.assertEqual(self.setup.finish_local_import(operation)['state'], 'COMPLETE')
+            completed = self.snapshot()
+            self.assertEqual(self.setup.finish_local_import(operation)['state'], 'COMPLETE')
+            self.assertEqual(completed, self.snapshot())
+            self.assertEqual(self.setup.check()['AGENT_GATEWAY_ID'], 'registered-gateway')
+            self.assertEqual((config/'local-enrollment-before.env').read_bytes(), original)
+
     def test_bundle_manifest_fingerprint_mismatch_is_refused(self):
         target = self.make_bundle(manifest_override={'certificateFingerprint': '0' * 64})
         with self.assertRaisesRegex(RuntimeError, 'fingerprints do not match'):
