@@ -106,6 +106,73 @@ class NativeRemoteSwitchTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):self.switch.authorize(str(uuid.uuid4()))
         self.assertEqual(self.switch.complete(self.operation)['state'],'APPLIED');self.profile.check();self.assert_retained()
 
+    def test_changed_retained_snapshot_refuses_before_rebuilding_private_index(self):
+        publish = self.switch.source.immutable
+
+        def interrupt(name, *args, **kwargs):
+            publish(name, *args, **kwargs)
+            if name == self.switch.PENDING:
+                raise InterruptedError('global intent published')
+
+        with patch.object(self.switch.source, 'immutable', side_effect=interrupt):
+            with self.assertRaises(InterruptedError):
+                self.switch.authorize(self.operation)
+        ticket = self.source.json(self.switch.PENDING)
+        asset = next(key for key in ticket['state'] if key != self.switch.ENV)
+        del ticket['state'][asset]
+        marker = self.setup.path(self.switch.PENDING)
+        marker.write_text(self.profile.encode(ticket))
+        original = marker.read_bytes()
+        with self.assertRaises(RuntimeError):
+            self.switch.complete(self.operation)
+        self.assertFalse(self.setup.path(self.switch.RECORDS).exists())
+        self.assertEqual(marker.read_bytes(), original)
+        self.assertEqual(self.source.raw(self.switch.ENV), self.env)
+        self.assert_retained()
+
+    def test_index_gap_is_not_reconstructed_around_a_later_private_copy(self):
+        publish = self.switch.source.immutable
+
+        def interrupt(name, *args, **kwargs):
+            publish(name, *args, **kwargs)
+            if name == self.switch.record(self.operation, 'incoming.env'):
+                raise InterruptedError('private environment published')
+
+        with patch.object(self.switch.source, 'immutable', side_effect=interrupt):
+            with self.assertRaises(InterruptedError):
+                self.switch.authorize(self.operation)
+        previous = self.setup.path(self.switch.record(self.operation, 'previous.env'))
+        previous.unlink()
+        with self.assertRaisesRegex(RuntimeError, 'original prefix'):
+            self.switch.complete(self.operation)
+        self.assertFalse(previous.exists())
+        self.assertEqual(self.source.raw(self.switch.ENV), self.env)
+        self.assert_retained()
+
+    def test_lost_reply_after_acknowledgement_keeps_the_published_result(self):
+        publish = self.switch.source.immutable
+        ack = self.switch.record(self.operation, 'published.json')
+
+        def interrupt(name, *args, **kwargs):
+            publish(name, *args, **kwargs)
+            if name == ack:
+                raise InterruptedError('original acknowledgement published')
+
+        with patch.object(self.switch.source, 'immutable', side_effect=interrupt):
+            with self.assertRaises(InterruptedError):
+                self.switch.authorize(self.operation)
+        paths = [self.setup.path(name) for name in (ack, self.switch.ENV, self.switch.CURRENT, self.switch.PUBLIC)]
+        def published():
+            return [(p.stat().st_ino, p.stat().st_ctime_ns, p.read_bytes()) for p in paths]
+        before = published()
+        self.assertEqual(self.switch.status(self.operation)['state'], 'APPLIED')
+        self.assertTrue(self.setup.path(self.switch.PENDING).exists())
+        result = self.switch.complete(self.operation)
+        self.assertEqual((result['state'], result['currentReadiness']), ('APPLIED','READY'))
+        self.assertEqual(before, published())
+        self.assertFalse(self.setup.path(self.switch.PENDING).exists())
+        self.assert_retained()
+
     def test_original_global_intent_survives_interruption_before_any_index_file(self):
         self.interrupted_intent_index(self.switch.PENDING)
 

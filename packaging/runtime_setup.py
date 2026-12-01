@@ -2964,7 +2964,7 @@ class KuraRemoteSwitch:
             raise RuntimeError('Original remote-switch authority proof changed')
         return result,pointer['sha256']
 
-    def validate_ticket(self,ticket):
+    def validate_ticket(self,ticket, *, environments=None):
         keys={'schemaVersion','requestId','grant','initializationReceiptSha256','previousEnvSha256',
               'incomingEnvSha256','state','retainedEnrollment','identityAtGrant','sourcePairAtGrant'}
         if (not isinstance(ticket,dict) or set(ticket)!=keys
@@ -2972,7 +2972,11 @@ class KuraRemoteSwitch:
             raise RuntimeError('Invalid original remote-switch intent')
         operation=self.source.uuid(ticket['requestId']);grant,original,_=self.context(operation)
         self.validate_grant(ticket['grant'])
-        old=self.source.raw(self.record(operation,'previous.env'));new=self.source.raw(self.record(operation,'incoming.env'))
+        if environments is None:
+            old=self.source.raw(self.record(operation,'previous.env'))
+            new=self.source.raw(self.record(operation,'incoming.env'))
+        else:
+            old,new=environments
         needle=b'AGENT_KURA_REMOTE_MANAGEMENT=0\n'
         if (ticket['grant']!=grant or old.count(needle)!=1 or new!=old.replace(needle,b'AGENT_KURA_REMOTE_MANAGEMENT=1\n',1)
                 or self.source.digest(old)!=ticket['previousEnvSha256'] or self.source.digest(new)!=ticket['incomingEnvSha256']
@@ -3103,19 +3107,31 @@ class KuraRemoteSwitch:
         operation=self.source.uuid(ticket['requestId'])
         required=['intent.json','previous.env','incoming.env']
         if all(os.path.lexists(self.legacy.path(self.record(operation,n))) for n in required):return
-        self.validate_grant(ticket.get('grant'));grant,original,local=self.context(operation);self.stopped(local)
-        old=self.source.raw(self.ENV);needle=b'AGENT_KURA_REMOTE_MANAGEMENT=0\n'
-        extra=['enrollment-relay-grant.json'] if KuraMaterial(self.profile).present() else []
-        current=self.source.snapshot_assets(self.profile.descriptor(),[],extra_config=extra)
-        if (ticket['grant']!=grant or old.count(needle)!=1 or self.source.digest(old)!=original['envSha256']
-                or self.source.digest(old)!=ticket['previousEnvSha256'] or current[self.ENV]!=ticket['state'][self.ENV]
+        _,_,local=self.context(operation)
+        self.stopped(local)
+        old=self.source.raw(self.ENV)
+        incoming=old.replace(b'AGENT_KURA_REMOTE_MANAGEMENT=0\n',b'AGENT_KURA_REMOTE_MANAGEMENT=1\n',1)
+        self.validate_ticket(ticket,environments=(old,incoming))
+        # The normal material permission check needs the private index itself.
+        # Compare the original enrollment and its full on-disk inventory first.
+        if os.path.lexists(self.legacy.path(V2_STATE+'/enrollment')):
+            current,summary=self.source.enrolled_snapshot(local,ticket['retainedEnrollment'],include_switch=False)
+        else:
+            extra=['enrollment-relay-grant.json'] if KuraMaterial(self.profile).present() else []
+            current=self.source.initial_snapshot(extra_config=extra,include_switch=False)
+            summary=None
+        if (current!=ticket['state'] or summary!=ticket['retainedEnrollment']
                 or self.profile.descriptor()!=ticket['identityAtGrant']
                 or self.source.optional(SourceUpdate.CURRENT)!=ticket['sourcePairAtGrant']
                 or self.source.json(self.PENDING)!=ticket):
             raise RuntimeError('Interrupted original remote-switch index requires its original recovery')
-        incoming=old.replace(needle,b'AGENT_KURA_REMOTE_MANAGEMENT=1\n',1)
-        if self.source.digest(incoming)!=ticket['incomingEnvSha256']:
-            raise RuntimeError('Interrupted remote-switch intent changed its requested environment')
+        missing=False
+        for name,expected in zip(required,(self.profile.encode(ticket).encode(),old,incoming)):
+            path=self.record(operation,name)
+            if not os.path.lexists(self.legacy.path(path)):
+                missing=True
+            elif missing or self.source.raw(path)!=expected:
+                raise RuntimeError('Interrupted remote-switch private index differs from its original prefix')
         self.source.verify_chain(self.source.json(V2_ADMIN+'/initialization.json'),ticket['identityAtGrant'])
         self.profile.directory(self.RECORDS,0,0,0o700,True);self.profile.directory(self.RECORDS+'/'+operation,0,0,0o700,True)
         self.source.immutable(self.record(operation,'intent.json'),self.profile.encode(ticket))
