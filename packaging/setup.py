@@ -640,7 +640,8 @@ class Setup:
         decision = STATE + '/remote-management.json'
         roots = [self.root.stat(), self.path(CONFIG).stat(), self.path(STATE).stat()]
         return {'machine': machine, 'directories': [[info.st_dev, info.st_ino] for info in roots],
-                'remoteDecision': hashlib.sha256(self.reader_file(decision, mode=0o600)).hexdigest()
+                'remoteDecision': hashlib.sha256(self.reader_file(decision, mode=0o600,
+                                                                  allowed_gids=(0, roots[2].st_gid))).hexdigest()
                 if self.path(decision).exists() else None}
 
     def local_import_record(self):
@@ -965,7 +966,7 @@ class Setup:
         self.replace(self.path(CONFIG + '/agent.env'), self.serialize(settings))
         self.systemctl('daemon-reload')
 
-    def reader_file(self, name, mode=0o644, limit=65536):
+    def reader_file(self, name, mode=0o644, limit=65536, *, allowed_gids=(0,)):
         """Bounded, immutable-during-read native Root code or grant bytes."""
         path = self.path(name)
         self.authorization_parents(path)
@@ -973,7 +974,7 @@ class Setup:
                      | getattr(os, 'O_NOATIME', 0))
         with os.fdopen(fd, 'rb') as stream:
             before = os.fstat(stream.fileno())
-            if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or before.st_gid != 0
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or before.st_gid not in allowed_gids
                     or stat.S_IMODE(before.st_mode) != mode or before.st_nlink != 1 or before.st_size > limit):
                 raise RuntimeError('Unsafe native enrollment reader file')
             raw = stream.read(limit + 1)
