@@ -155,6 +155,9 @@ authorization. An existing different console/identity or interrupted import is r
 First import into a clean local installation preserves its local choices and disabled
 remote decision, retaining `local-enrollment-before.env`. An interrupted import keeps
 its marker and backup and blocks startup/retry; do not delete that evidence to retry.
+While a local certificate request or its partial directory exists, both direct identity
+and bundle import preserve it and refuse to install another identity. Finish the
+original request through signed-certificate activation or retain it for recovery.
 Import does not enable remote management. Kura's running-agent GWT identity delivery
 is a separate path: Java creates the key/CSR and the agent receives the reviewed
 material through `remote.bind`. Its OS authorization UI and current complete package

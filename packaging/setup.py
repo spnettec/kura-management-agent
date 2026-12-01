@@ -431,6 +431,11 @@ class Setup:
         self.check(require_remote=False)
 
     def import_identity(self, endpoint, gateway, ca, cert, key, transfer_signer=None):
+        if self.path(STATE + '/certificate-requests').exists():
+            raise RuntimeError('Retain the pending certificate request for activation or recovery')
+        self._install_identity(endpoint, gateway, ca, cert, key, transfer_signer)
+
+    def _install_identity(self, endpoint, gateway, ca, cert, key, transfer_signer=None):
         self.inactive()
         if self.path(STATE + "/enrollment").exists():
             raise RuntimeError("Managed identity candidates/receipts require explicit recovery or transfer; import cannot replace them")
@@ -717,7 +722,7 @@ class Setup:
             if installed_public != certificate_public:
                 raise RuntimeError('Issued certificate does not match the locally generated key')
             # Import the same bytes checked against the original CSR.
-            self.import_identity(endpoint, gateway, staged['ca.pem'], staged['agent.pem'], staged['agent.key'])
+            self._install_identity(endpoint, gateway, staged['ca.pem'], staged['agent.pem'], staged['agent.key'])
         shutil.rmtree(base)
         print(f'Activated locally-generated identity for {gateway}')
 

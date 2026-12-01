@@ -552,6 +552,15 @@ class IdentityTests(unittest.TestCase):
         self.setup.import_bundle(target)
         self.assertEqual(before, self.snapshot())
 
+    def test_external_import_preserves_pending_local_request(self):
+        bundle = self.make_bundle()
+        self.setup.create_certificate_request('pending-gateway', self.root / 'pending.csr')
+        before = self.snapshot()
+        for action in (self.install, lambda: self.setup.import_bundle(bundle)):
+            with self.assertRaisesRegex(RuntimeError, 'pending certificate request'):
+                action()
+            self.assertEqual(before, self.snapshot())
+
     def test_bundle_manifest_fingerprint_mismatch_is_refused(self):
         target = self.make_bundle(manifest_override={'certificateFingerprint': '0' * 64})
         with self.assertRaisesRegex(RuntimeError, 'fingerprints do not match'):
