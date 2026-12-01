@@ -635,7 +635,7 @@ class Setup:
             parent_info = os.fstat(parent_fd)
             base = self.path(STATE + '/certificate-requests')
             if base.exists() and any(base.iterdir()):
-                raise RuntimeError('A pending certificate request already exists; activate it or delete STATE/certificate-requests first')
+                raise RuntimeError('A pending certificate request already exists; retain its key and request for activation or recovery')
             base.mkdir(parents=True, exist_ok=False, mode=0o700)
             key = base / 'agent.key'
             csr = base / 'request.csr'
@@ -692,10 +692,7 @@ class Setup:
                 raise RuntimeError('Certificate inputs must be bounded regular files')
         pending_key = base / 'agent.key'
         if not pending_key.is_file() or pending_key.is_symlink():
-            raise RuntimeError('Pending private key is missing; recreate the certificate request')
-        staged_key = base / 'activate.key'
-        shutil.copyfile(pending_key, staged_key)
-        os.chmod(staged_key, 0o600)
+            raise RuntimeError('Pending private key is missing; preserve the original request for recovery')
         with tempfile.TemporaryDirectory(prefix='kura-agent-csr-') as directory:
             staged = {name: Path(directory) / name for name in ('ca.pem', 'agent.pem', 'agent.key')}
             self.put(staged['agent.key'], pending_key.read_bytes())
@@ -709,9 +706,8 @@ class Setup:
                                           check=True, capture_output=True).stdout
             if installed_public != certificate_public:
                 raise RuntimeError('Issued certificate does not match the locally generated key')
-        # import_identity re-verifies the CA chain, pairing, endpoint and
-        # gateway id before anything is installed.
-        self.import_identity(endpoint, gateway, sources[0], sources[1], staged_key)
+            # Import the same bytes checked against the original CSR.
+            self.import_identity(endpoint, gateway, staged['ca.pem'], staged['agent.pem'], staged['agent.key'])
         shutil.rmtree(base)
         print(f'Activated locally-generated identity for {gateway}')
 

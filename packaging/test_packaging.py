@@ -743,12 +743,14 @@ class IdentityTests(unittest.TestCase):
 
     def test_csr_activation_rejects_mismatched_certificate(self):
         self.setup.create_certificate_request('gw-csr-2', self.root / 'gw-csr-2.csr')
-        other_key = self.certificates / 'agent.key'
+        pending = self.setup.path(setup_module.STATE + '/certificate-requests')
+        before = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in pending.iterdir()}
         # the issued cert corresponds to a different key than the pending one
         with self.assertRaisesRegex(RuntimeError, 'does not match the locally generated key'):
             self.setup.activate_pending_certificate('https://console.example.invalid:8443',
                                                     self.certificates / 'ca.pem',
                                                     self.certificates / 'agent.pem')
+        self.assertEqual({path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in pending.iterdir()}, before)
         # identity was not installed by the failed activation
         env = self.setup.path(setup_module.CONFIG + '/agent.env')
         self.assertFalse(env.exists())
