@@ -707,8 +707,18 @@ class Setup:
             matches = hashlib.sha256(value).hexdigest() == record['originalEnv'] if name == backup else value == parts[name]
             if missing or not matches:
                 raise RuntimeError('Existing identity files differ from original publication sequence')
-        if (final_env and missing) or self.path(CONFIG+'/.agent.env.transfer-new').exists():
-            raise RuntimeError('Incomplete local settings publication requires review')
+        staged_env = self.path(CONFIG+'/.agent.env.transfer-new')
+        if final_env and missing:
+            raise RuntimeError('Final settings precede identity publication')
+        if staged_env.exists():
+            if (missing or final_env or
+                    self.reader_file(CONFIG+'/.agent.env.transfer-new', mode=0o600) != target):
+                raise RuntimeError('Incomplete local settings publication requires review')
+            # A process may stop after writing the target but before its fsync or rename.
+            with staged_env.open('rb') as staged:
+                os.fsync(staged.fileno())
+            os.replace(staged_env, config/'agent.env')
+            final_env = True
         for name in missing:
             self.put_durable(config/name, env if name == backup else parts[name])
         if not final_env:
