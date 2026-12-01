@@ -539,7 +539,9 @@ class Setup:
         path = Path(bundle_path)
         if path.is_symlink() or not path.is_file() or path.stat().st_size > self.BUNDLE_MAX:
             raise RuntimeError('Identity bundle must be a bounded regular file')
-        data = path.read_bytes()
+        return self.parse_bundle(path.read_bytes())
+
+    def parse_bundle(self, data):
         contents = {}
         try:
             with tarfile.open(fileobj=io.BytesIO(data), mode='r:') as archive:
@@ -576,7 +578,24 @@ class Setup:
 
     def import_bundle(self, bundle_path):
         """Import a console-issued one-time identity bundle (uncompressd ustar)."""
-        manifest, contents = self.read_bundle(bundle_path)
+        self.install_bundle(*self.read_bundle(bundle_path))
+
+    def local_identity_bundle(self, expected_digest=None):
+        raw = self.reader_file(CONFIG + '/legacy-identity.tar', mode=0o600, limit=self.BUNDLE_MAX)
+        digest = hashlib.sha256(raw).hexdigest()
+        if expected_digest is not None and digest != expected_digest:
+            raise RuntimeError('The reviewed local identity bundle has changed')
+        manifest, contents = self.parse_bundle(raw)
+        if manifest['purpose'] != 'identity':
+            raise RuntimeError('Expected an identity-purpose local bundle')
+        self.identity_settings(manifest['endpoint'], manifest['gatewayId'])
+        if expected_digest is not None:
+            self.install_bundle(manifest, contents)
+        return {'gatewayId': manifest['gatewayId'], 'endpoint': manifest['endpoint'],
+                'fingerprint': manifest['certificateFingerprint'], 'caFingerprint': manifest['caFingerprint'],
+                'bundleSha256': digest}
+
+    def install_bundle(self, manifest, contents):
         if manifest['purpose'] != 'identity':
             raise RuntimeError('Identity import requires an identity-purpose bundle; use rotate-bundle')
         with tempfile.TemporaryDirectory(prefix='kura-agent-bundle-') as directory:
@@ -2351,6 +2370,9 @@ def main():
     for name in ['endpoint', 'gateway', 'ca', 'cert', 'key']:
         identity.add_argument('--' + name, required=True)
     identity.add_argument('--transfer-signer')
+    actions.add_parser('review-local-bundle', help='Read public fields from the retained gateway identity bundle')
+    apply_local = actions.add_parser('import-local-bundle', help='Install the exact reviewed gateway identity bundle')
+    apply_local.add_argument('--expected-sha256', required=True)
     bundle = actions.add_parser('import-bundle', help='Import a one-time console-issued identity bundle (uncompressd tar with manifest/ca/cert/key)')
     bundle.add_argument('bundle')
     rotation_bundle = actions.add_parser('rotate-bundle', help='Rotate the installed client identity from a one-time console-issued rotation bundle')
@@ -2419,6 +2441,12 @@ def main():
         if args.action == 'import-identity':
             setup.import_identity(args.endpoint, args.gateway, args.ca, args.cert, args.key,
                                   args.transfer_signer)
+        elif args.action == 'review-local-bundle':
+            print(json.dumps(setup.local_identity_bundle()))
+            return
+        elif args.action == 'import-local-bundle':
+            print(json.dumps(setup.local_identity_bundle(args.expected_sha256)))
+            return
         elif args.action == 'import-bundle':
             setup.import_bundle(args.bundle)
         elif args.action == 'rotate-bundle':

@@ -148,6 +148,15 @@ activation commands. Do not weaken that guard or make normal installation leave
 the agent stopped. These commands are an administrator fallback; the complete local
 maintenance/import/CSR UI is still internal pending (R017).
 
+For a retained legacy identity bundle already on this gateway, the Cockpit setup
+page can review and import `/etc/kura-management-agent/legacy-identity.tar`.
+The archive must be a single-link root:root regular file with mode 0600 under
+root-protected parents. Compare the displayed gateway, HTTPS endpoint, client
+fingerprint and CA fingerprint with the registration before stopping the agent
+and confirming import. The page submits the reviewed archive digest. After
+import, read the installed certificate and use Services to start the agent.
+New gateway enrollment still uses the Kura-generated CSR and external CA.
+
 Import validates the client certificate chain and matching private key before writing
 root-only `/etc/kura-management-agent/`. Identity now records
 `AGENT_BINDING_GENERATION=1`. Repeating the same import while stopped preserves local

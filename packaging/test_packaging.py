@@ -561,6 +561,22 @@ class IdentityTests(unittest.TestCase):
                 action()
             self.assertEqual(before, self.snapshot())
 
+    def test_local_bundle_installs_only_the_reviewed_bytes(self):
+        original = self.make_bundle().read_bytes()
+        with patch.object(self.setup, 'reader_file', return_value=original) as reader:
+            review = self.setup.local_identity_bundle()
+            reader.assert_called_once_with(setup_module.CONFIG+'/legacy-identity.tar', mode=0o600,
+                                           limit=self.setup.BUNDLE_MAX)
+            self.assertEqual(set(review), {'gatewayId','endpoint','fingerprint','caFingerprint','bundleSha256'})
+            self.assertFalse(self.setup.path(setup_module.CONFIG+'/agent.env').exists())
+        with patch.object(self.setup, 'reader_file', return_value=self.make_bundle(gateway='another').read_bytes()):
+            with self.assertRaisesRegex(RuntimeError, 'has changed'):
+                self.setup.local_identity_bundle(review['bundleSha256'])
+            self.assertFalse(self.setup.path(setup_module.CONFIG+'/agent.env').exists())
+        with patch.object(self.setup, 'reader_file', return_value=original):
+            self.assertEqual(review, self.setup.local_identity_bundle(review['bundleSha256']))
+        self.assertEqual(self.setup.check()['AGENT_GATEWAY_ID'], review['gatewayId'])
+
     def test_bundle_manifest_fingerprint_mismatch_is_refused(self):
         target = self.make_bundle(manifest_override={'certificateFingerprint': '0' * 64})
         with self.assertRaisesRegex(RuntimeError, 'fingerprints do not match'):
