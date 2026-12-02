@@ -264,3 +264,7 @@ mod tests {
         assert!(restore_chain(&mut Vec::new(), &key, &old, &owned, &live, &[]).is_err());
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "retired_kernel_test.rs"]
+mod kernel;
