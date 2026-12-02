@@ -45,14 +45,14 @@ mod template_bridge_tests {
         let frame=LocalFrame{version:1,kind:"request".into(),request_id:Uuid::new_v4().to_string(),method:"network.nm.template.deposit".into(),
             params:Some(json!({"bridgeEpoch":1,"ready":true})),result:None,error:None};
         for (peer,registered,epoch) in [(9,true,1),(7,false,1),(7,true,2)] {
-            assert_eq!(local.template_deposit(&frame,peer,registered,epoch).await.unwrap_err(),"FORBIDDEN");
+            assert_eq!(local.nm_core_request(&frame,peer,registered,epoch).await.unwrap_err(),"FORBIDDEN");
         }
         assert_eq!(local.local_request(&frame,9,false).await.unwrap_err(),"FORBIDDEN");
         assert_eq!(local.local_request(&frame,7,true).await.unwrap_err(),"FORBIDDEN");
         for method in ["network.nm.template.confirmed","network.nm.template.chunk"] {
             let mut read=frame.clone();read.method=method.into();
-            assert_eq!(local.template_deposit(&read,9,true,1).await.unwrap_err(),"FORBIDDEN");
-            assert_eq!(local.template_deposit(&read,7,true,2).await.unwrap_err(),"FORBIDDEN");
+            assert_eq!(local.nm_core_request(&read,9,true,1).await.unwrap_err(),"FORBIDDEN");
+            assert_eq!(local.nm_core_request(&read,7,true,2).await.unwrap_err(),"FORBIDDEN");
             assert_eq!(local.local_request(&read,9,false).await.unwrap_err(),"FORBIDDEN");
         }
     }
@@ -899,8 +899,9 @@ impl Local {
                             let ambiguous = recovery_write || native_handover_write || (imported && !f.method.ends_with(".review"));
                             let result = tokio::time::timeout(budget,
                                   async {
-                                      if matches!(f.method.as_str(),"network.nm.template.deposit"|"network.nm.template.confirmed"|"network.nm.template.chunk") {
-                                          local.template_deposit(&f,peer,registered,epoch).await
+                                      if matches!(f.method.as_str(),"network.nm.template.deposit"|"network.nm.template.confirmed"|"network.nm.template.chunk")
+                                          || (local.native_nm_observer && f.method == "firewall.kura.view") {
+                                          local.nm_core_request(&f,peer,registered,epoch).await
                                       }
                                       else {local.local_request(&f, peer, registered).await}
                                   }).await;
@@ -941,9 +942,18 @@ impl Local {
         }
         outcome
     }
-    async fn template_deposit(&self,f:&LocalFrame,peer:u32,registered:bool,epoch:u64)->Result<Value,String> {
+    async fn nm_core_request(&self,f:&LocalFrame,peer:u32,registered:bool,epoch:u64)->Result<Value,String> {
         if !registered || peer!=self.kura_uid || self.bridge.read().await.as_ref().map(|b|b.epoch)!=Some(epoch) {
             return Err("FORBIDDEN".into());
+        }
+        #[cfg(target_os = "linux")]
+        if self.native_nm_observer && f.method != "network.nm.template.deposit" {
+            let response = crate::nm::writer_broker::core_view(&f.method, f.params.clone().unwrap_or(Value::Null)).await
+                .map_err(|error| crate::network::error_code(&error).to_string())?;
+            if self.bridge.read().await.as_ref().map(|bridge| bridge.epoch) != Some(epoch) {
+                return Err("CONFLICT".into());
+            }
+            return Ok(response);
         }
         if matches!(f.method.as_str(),"network.nm.template.confirmed"|"network.nm.template.chunk") {
             let root=self.system_state.clone().ok_or("UNSUPPORTED")?;let method=f.method.clone();let params=f.params.clone().unwrap_or(Value::Null);

@@ -114,6 +114,47 @@ enum Request {
         instance: Uuid,
         epoch: u64,
     },
+    CoreView { query: CoreView },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "view", rename_all = "camelCase", deny_unknown_fields)]
+enum CoreView {
+    Template {},
+    Chunk { binding: super::handover::ConfirmedTemplateChunk },
+    Firewall {},
+}
+
+impl CoreView {
+    fn parse(method: &str, params: Value) -> Result<Self> {
+        if method == "network.nm.template.chunk" {
+            let binding = serde_json::from_value(params).context("INVALID_ARGUMENT: confirmed chunk binding")?;
+            return Ok(Self::Chunk { binding });
+        }
+        ensure!(params.is_null() || params == json!({}), "INVALID_ARGUMENT: confirmed view fields");
+        match method {
+            "network.nm.template.confirmed" => Ok(Self::Template {}),
+            "firewall.kura.view" => Ok(Self::Firewall {}),
+            _ => anyhow::bail!("UNSUPPORTED: native Core confirmed view"),
+        }
+    }
+
+    fn observe(self, root: &Path) -> Result<Value> {
+        let store = super::handover::Store::new(root);
+        let _guard = Guard::observe_existing_shared_for(root, Duration::from_millis(150))?;
+        store.require_initialized_core_views()?;
+        match self {
+            Self::Template {} => store.mirror("network.nm.template.confirmed", Value::Null),
+            Self::Chunk { binding } => store.mirror("network.nm.template.chunk", serde_json::to_value(binding)?),
+            Self::Firewall {} => super::handover::initialization::core_view(root)?
+                .context("UNSUPPORTED: original imported firewall view is absent"),
+        }
+    }
+}
+
+pub(crate) async fn core_view(method: &str, params: Value) -> Result<Value> {
+    let query = CoreView::parse(method, params)?;
+    exchange(Request::CoreView { query }).await
 }
 
 fn read_request(stream: &UnixStream) -> Result<(Request, File)> {
@@ -219,6 +260,8 @@ fn handle_request(request: Request, lock: &File, uid: u32) -> Result<Value> {
             instance,
             epoch,
         } => commissioning::deposit(chunk, instance, epoch, lock, uid),
+        Request::CoreView { query } => query.observe(writer_root()?
+            .context("UNSUPPORTED: original native NM writer Root is absent")?),
         request => ownership_review(request, lock, uid),
     }
 }
@@ -474,7 +517,7 @@ async fn exchange(request: Request) -> Result<Value> {
     };
     let subsystem = if matches!(
         &request,
-        Request::Commission { .. } | Request::Deposit { .. }
+        Request::Commission { .. } | Request::Deposit { .. } | Request::CoreView { .. }
     ) {
         Subsystem::NmOwnership
     } else {
@@ -537,6 +580,20 @@ async fn exchange(request: Request) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_confirmed_view_accepts_only_the_three_read_shapes() {
+        for method in ["network.nm.template.confirmed", "firewall.kura.view"] {
+            assert!(CoreView::parse(method, json!({})).is_ok());
+            assert!(CoreView::parse(method, json!({"root":"/var/lib/other"})).is_err());
+        }
+        let mut chunk = json!({"operationId":Uuid::new_v4(),"planSha256":"a".repeat(64),
+            "templateSha256":"b".repeat(64),"chunkIndex":0});
+        assert!(CoreView::parse("network.nm.template.chunk", chunk.clone()).is_ok());
+        chunk["ciphertextChunk"] = json!("forged");
+        assert!(CoreView::parse("network.nm.template.chunk", chunk).is_err());
+        assert!(CoreView::parse("firewall.kura.apply", json!({})).is_err());
+    }
 
     #[test]
     fn delegated_commands_bind_transaction_ids_and_reject_backend_fields() {

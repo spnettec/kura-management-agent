@@ -336,6 +336,16 @@ impl BoundFile {
 }
 
 pub(super) struct Store { root: PathBuf, marker: PathBuf }
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(super) struct ConfirmedTemplateChunk {
+    operation_id: String,
+    plan_sha256: String,
+    template_sha256: String,
+    chunk_index: usize,
+}
+
 impl Store {
     pub(super) fn new(root: &Path) -> Self {
         Self { root: root.join("nm-ownership"), marker: MARKER.into() }
@@ -770,6 +780,13 @@ impl Store {
         ensure!(matches!(template::Transfer::new(self.root.parent().context("ownership root")?).admission()?,
             template::Admission::Ready(binding) if &binding==expected),"CONFLICT: original template is not confirmed ready");Ok((j,p))
     }
+    #[cfg(target_os = "linux")]
+    pub(super) fn require_initialized_core_views(&self) -> Result<()> {
+        let (journal, plan) = self.mirror_source()?;
+        ensure!(plan.schema_version == 5, "UNSUPPORTED: original native ownership plan required");
+        self.require_initialization_ready(&journal, &plan)
+    }
+
     pub(in crate::nm) fn mirror(&self,method:&str,value:Value)->Result<Value> {
         let (j,p)=self.mirror_source()?;let binding=p.template.as_ref().context("complete template")?;
         if method=="network.nm.template.confirmed" {
@@ -779,10 +796,7 @@ impl Store {
                 "confirmedRevision":p.baseline.roles.roles.revision,"roles":p.baseline.roles.roles,"chunkCount":binding.chunk_count()}));
         }
         ensure!(method=="network.nm.template.chunk","UNSUPPORTED: confirmed mirror method");
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields,rename_all="camelCase")]
-        struct Input {operation_id:String,plan_sha256:String,template_sha256:String,chunk_index:usize}
-        let input:Input=serde_json::from_value(value).context("INVALID_ARGUMENT: confirmed chunk fields")?;
+        let input: ConfirmedTemplateChunk=serde_json::from_value(value).context("INVALID_ARGUMENT: confirmed chunk fields")?;
         ensure!(template::operation(&input.operation_id)?==j.operation_id && input.plan_sha256==j.plan_sha256
             && input.template_sha256==binding.template_hash(),"CONFLICT: original confirmed chunk binding");
         let chunk=template::Transfer::new(self.root.parent().context("ownership root")?).confirmed_chunk(binding,input.chunk_index)?;
