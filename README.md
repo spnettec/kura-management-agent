@@ -103,6 +103,16 @@ Core 完全停止后，本机 Root 可使用同一安装版的 `native-nm-startu
 
 退役后可用同一原号和令牌执行 `native-nm-startup <原接管 ID> retired-inverse-review`。该命令在共享锁内核对原退役回执、当前已停 Core、NetworkManager 和防火墙来源，并按当前规则句柄编码逆向批次。返回值包含启动代、内核代际、命令数、批次及线格式 SHA-256。审查期间内核规则保持原状。
 
+使用同一安装版、原接管 ID、主组和标准输入确认令牌，按以下阶段执行已审查的退役逆向。
+
+| 阶段参数 | 结果与核对 |
+| --- | --- |
+| `retired-inverse-prepare <reviewSha256>` | 填入本次审查返回的整份报告摘要。准备阶段核对写入 Root、物理启动代、当前网络配置和内核代际，返回 `RETIRED_INVERSE_PREPARED`。 |
+| `retired-inverse-apply <reviewSha256>` | 在原排他锁内核对同一份准备记录，持久记录派发意图，再向内核提交受代际约束的批次。回执 `RETIRED_INVERSE_APPLIED` 包含实际代际、恢复的规则数、保留的规则数和内核摘要。 |
+| `retired-inverse-original` | 沿原号只读查询首次执行的结果。返回 `OUTCOME_UNKNOWN` 时保留原件。在原启动代可用原摘要重复调用 apply，已派发的批次只能通过实际回读核定。 |
+
+原逆向完成后，下次启动先发布 Networking 共享基线并恢复已确认策略，再按本次启动的实际句柄恢复原规则，独立自动 NAT 继续生效。历史原号查询仍返回首次执行回执。退役围栏继续生效，后续所有权交接需另行完成。
+
 
 ## 契约文档（`docs/`）
 
