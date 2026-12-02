@@ -252,6 +252,8 @@ pub struct Local {
     pub(crate) system_state: Option<std::path::PathBuf>,
     pub network: Option<crate::network::Network>,
     pub(crate) nm: Option<crate::nm::Nm>,
+    #[cfg(target_os = "linux")]
+    pub(crate) native_nm_observer: bool,
     pub firewall: Option<crate::firewall::Firewall>,
     pub recovery: Option<crate::recovery::Recovery>,
     native_snapshot_validation: Option<crate::native_snapshot_validation::Service>,
@@ -288,6 +290,8 @@ impl Local {
             system_state: None,
             network: None,
             nm: None,
+            #[cfg(target_os = "linux")]
+            native_nm_observer: false,
             firewall: None,
             recovery: None,
             native_snapshot_validation: None,
@@ -1266,6 +1270,23 @@ impl Local {
         }
         if registered || (peer != 0 && peer != self.admin_uid) {
             return Err("FORBIDDEN".into());
+        }
+        #[cfg(target_os = "linux")]
+        if self.native_nm_observer {
+            let params = f.params.clone().unwrap_or(Value::Null);
+            let request = match f.method.as_str() {
+                "network.nm.inspect" => {
+                    if !params.is_null() && params != json!({}) {
+                        return Err("INVALID_ARGUMENT".into());
+                    }
+                    Some(crate::nm::broker::Request::Inspect {})
+                }
+                "network.nm.preview" => Some(crate::nm::broker::Request::Preview { proposal: params }),
+                _ => None,
+            };
+            if let Some(request) = request {
+                return crate::nm::broker::observe(request).await.map_err(|code| code.into());
+            }
         }
         if f.method == "network.nm.preview" {
             return self

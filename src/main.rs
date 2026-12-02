@@ -45,6 +45,11 @@ async fn run() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let args: Vec<String> = env::args().collect();
+    #[cfg(target_os = "linux")]
+    if args.get(1).map(String::as_str) == Some("serve-native-nm-observation") {
+        ensure!(args.len() == 2, "INVALID_ARGUMENT: fixed NM observation service");
+        return nm::broker::serve().await;
+    }
     if args.get(1).map(String::as_str) == Some("observe-original-nm-fence") {
         ensure!(args.len() == 3 && unsafe { libc::geteuid() } == 0,
             "FORBIDDEN: original Root fence observation requires Root and the original operation");
@@ -551,6 +556,10 @@ async fn run() -> Result<()> {
         Err(_) => anyhow::bail!("invalid AGENT_NM_CONFIG"),
     };
     let nm_tick = local.nm.clone();
+    #[cfg(target_os = "linux")]
+    {
+        local.native_nm_observer = native.is_some();
+    }
     if let Some(path) = env::var_os("AGENT_SYSTEM_CONTROL_CONFIG") {
         match system_control::Control::new(
             Path::new(&state_path)

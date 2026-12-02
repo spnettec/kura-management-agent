@@ -1,0 +1,34 @@
+[Unit]
+Description=Fixed NetworkManager observation worker
+PartOf=kura-management-nm-observer.socket
+
+[Service]
+Type=exec
+User=root
+Group=root
+ExecStart=/usr/bin/yofc-management-agent serve-native-nm-observation
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+InaccessiblePaths=-/etc/kura -/etc/kura-management-agent -/etc/kura-management-agent-runtime /var/lib /opt -/run/kura-management-agent-runtime
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProcSubset=pid
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+TasksMax=12
+MemoryMax=96M
+LimitNOFILE=32
+RuntimeMaxSec=12

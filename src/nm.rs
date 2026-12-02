@@ -534,6 +534,10 @@ fn profile_string(settings: &Value, key: &str) -> Result<String> {
 
 impl Nm {
     pub(crate) fn open(path: &Path, root: Option<&Path>) -> Result<Self> {
+        Self::open_profile(path, root, false)
+    }
+
+    fn open_profile(path: &Path, root: Option<&Path>, fixed_observer: bool) -> Result<Self> {
         let (bytes, meta) = crate::durable::read(path, 16384)?;
         ensure!(
             meta.uid == unsafe { libc::geteuid() } && meta.mode == 0o600,
@@ -542,6 +546,10 @@ impl Nm {
         let config: Config = serde_json::from_slice(&bytes)
             .map_err(|_| anyhow::anyhow!("INVALID_ARGUMENT: NM observation configuration"))?;
         config.validate()?;
+        ensure!(
+            !fixed_observer || (config.bus_address.is_none() && !config.write_enabled),
+            "FORBIDDEN: native NM observer requires the fixed system bus and read-only policy"
+        );
         let nm = Self {
             config: config.clone(),
             wire: Arc::new(Busctl {
@@ -1051,6 +1059,9 @@ impl Nm {
         ))
     }
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) mod broker;
 
 #[cfg(test)]
 mod tests;

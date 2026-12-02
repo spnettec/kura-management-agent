@@ -1,0 +1,14 @@
+[Unit]
+Description=NetworkManager observation for the native Kura Agent
+
+[Socket]
+ListenStream=/run/kura-management-nm-observer.sock
+SocketUser=root
+SocketGroup=kura-management-agent
+SocketMode=0660
+Accept=yes
+MaxConnections=2
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

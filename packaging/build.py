@@ -48,6 +48,57 @@ def native_profile():
             'files': {path: sha(PACKAGING / name) for path, name in files.items()}}
 
 
+def nm_observer_deb(version, destination, source_manifest):
+    if not re.fullmatch(r'[0-9][A-Za-z0-9.+:~\-]*', version):
+        raise RuntimeError('Invalid native Agent package version')
+    verify_source_manifest(json.loads(source_manifest.read_text()))
+    destination.mkdir(parents=True)
+    root = destination / 'root'
+    files = {
+        'usr/lib/systemd/system/kura-management-nm-observer.socket': 'kura-management-nm-observer.socket',
+        'usr/lib/systemd/system/kura-management-nm-observer@.service': 'kura-management-nm-observer@.service',
+        'usr/share/doc/kura-management-nm-observer/config.json.example': 'nm-observer.json.example',
+    }
+    for name, source in files.items():
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(PACKAGING / source, target)
+        target.chmod(0o644)
+    control = root / 'DEBIAN'
+    control.mkdir()
+    (control / 'control').write_text(f'''Package: kura-management-nm-observer
+Version: {version}
+Architecture: all
+Section: admin
+Priority: optional
+Maintainer: YOFC Kura maintainers
+Depends: kura-management-agent (= {version}), systemd
+Description: Fixed NetworkManager observation for the native Kura Agent
+ The socket is enabled separately after a local administrator selects its interfaces.
+''')
+    for script, command in {
+        'postinst': 'systemctl daemon-reload',
+        'prerm': 'case "$1" in remove|deconfigure)\n'
+                 '  systemctl stop kura-management-nm-observer.socket\n'
+                 '  systemctl disable kura-management-nm-observer.socket\n'
+                 'esac',
+        'postrm': 'systemctl daemon-reload',
+    }.items():
+        path = control / script
+        path.write_text('#!/bin/sh\nset -eu\nif test -d /run/systemd/system; then\n' + command + '\nfi\n')
+        path.chmod(0o755)
+    for path in root.rglob('*'):
+        if path.is_dir():
+            path.chmod(0o755)
+    package = destination / f'kura-management-nm-observer_{version}_all.deb'
+    subprocess.run(['dpkg-deb', '--root-owner-group', '--build', str(root), str(package)], check=True)
+    receipt = {'package': str(package), 'version': version, 'sha256': sha(package),
+               'sourceManifestSha256': sha(source_manifest),
+               'files': {name: sha(root / name) for name in files}}
+    (destination / 'package.json').write_text(json.dumps(receipt, indent=2) + '\n')
+    return receipt
+
+
 def embedded(path):
     text = path.read_text()
     node = ast.parse(text).body[-1]
@@ -392,12 +443,18 @@ if __name__ == '__main__':
     package.add_argument('--bridge-sha256', required=True)
     package.add_argument('--core-loader-sha256', required=True)
     package.add_argument('--runtime-profile', choices=['legacy-root-v1', 'native-nonroot-v1'], required=True)
+    observer = sub.add_parser('nm-observer-deb')
+    observer.add_argument('--version', required=True)
+    observer.add_argument('--destination', type=Path, required=True)
+    observer.add_argument('--source-manifest', type=Path, required=True)
     args = parser.parse_args()
     if args.action == 'source':
         if args.protocol_release is None:
             result = stage(args.protocol, args.sha256, args.destination)
         else:
             result = stage_release(args.protocol, args.protocol_release, args.destination)
+    elif args.action == 'nm-observer-deb':
+        result = nm_observer_deb(args.version, args.destination, args.source_manifest)
     else:
         result = deb(args.binary, args.sha256, args.architecture, args.version, args.destination, args.source_manifest,
                      args.bridge_bundle, args.bridge_sha256, args.core_loader_sha256, args.runtime_profile)
