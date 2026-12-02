@@ -97,6 +97,8 @@ sudo /usr/sbin/runuser --user root --group kura-management -- \
 
 `network.nm.writer.review` 返回 `CURRENT_CORE_VERIFIED` 后，同一只已注册的 Core 和原租约可以通过本机 `network.nm.writer.execute` 调用类型化事务。用 `source` 取得当前来源摘要后提交 `prepare`，后续 `apply`、`confirm`、`rollback`、`recover` 或 `archive` 传入对应的原事务 ID。NetworkManager 持有实际检查点并应用持久配置。R116 的实机证据及完整调用见 Console 仓的 `docs/checkpoints/20261201/nm-native-startup-r116/`。
 
+Core 完全停止后，本机 Root 可使用同一安装版的 `native-nm-startup <原接管 ID> stopped-source` 核对当前来源。运行时使用原主组 `kura-management`，从标准输入提交和 `original` 相同的 `confirmationToken` JSON。通过时返回 `STOPPED_SOURCE_VERIFIED` 以及策略修订、来源和运行证明摘要。审查看护原启动回执、两道围栏、实际已停单元、当前内核代和 NetworkManager 状态，接受已经按原回执正式重建的启动代。该命令只读，返回 `kernelEffect=false` 与 `ownerGrant=false`。
+
 ## 契约文档（`docs/`）
 
 启动与交接：`controlled-startup-v1`、`guarded-normal-startup-v1`、`ordinary-boot-adoption-v1`、

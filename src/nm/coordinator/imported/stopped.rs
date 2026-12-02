@@ -3,6 +3,38 @@
 use super::*;
 
 impl Coordinator {
+    /// The fixed local Root entry point holds the original shared guard across
+    /// authentication and this entire read. No live JVM or mutation is needed.
+    #[cfg(target_os = "linux")]
+    pub(in crate::nm) fn review_stopped_source(&self, operation: uuid::Uuid) -> Result<Value> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let snapshot = Snapshot::take(&self.root)?;
+        let (context, ()) = self.imported_stopped_context(&snapshot, deadline, |_, native| {
+            snapshot.require_native(native)
+        })?;
+        ensure!(
+            context.active.binding.operation() == operation,
+            "CONFLICT: stopped source belongs to another original ownership plan"
+        );
+        let proof = Verified { context };
+        self.recheck_imported_authority(&snapshot, &proof, deadline)?;
+        let RuntimeAuthority::Stopped { challenge, .. } = &proof.context.authority else {
+            anyhow::bail!("FORBIDDEN: stopped source requires separate stopped authority");
+        };
+        Ok(json!({
+            "schemaVersion": 1,
+            "state": "STOPPED_SOURCE_VERIFIED",
+            "operationId": operation,
+            "revision": snapshot.revision(),
+            "sourceDigest": snapshot.source(),
+            "cohortDigest": proof.cohort(),
+            "runtimeSha256": proof.runtime_hash(),
+            "physicalEpoch": challenge.epoch(),
+            "kernelEffect": false,
+            "ownerGrant": false
+        }))
+    }
+
     pub(super) fn imported_stopped_context<T>(
         &self,
         snapshot: &Snapshot,

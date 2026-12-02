@@ -173,7 +173,7 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
     };
     let id = template::operation(operation)?;
     let method = match phase.as_str() {
-        "original" | "seal" => None,
+        "original" | "seal" | "stopped-source" => None,
         "prepare" => Some("network.nm.ownership.startup.prepare"),
         "verify" => Some("network.nm.ownership.startup.verify"),
         "stop" => Some("network.nm.ownership.startup.stop"),
@@ -197,6 +197,11 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
             ensure!(journal.operation_id == id, "FORBIDDEN: original native NM startup operation required");
             if phase == "original" {
                 return store.status();
+            }
+            if phase == "stopped-source" {
+                let mut coordinator = Coordinator::observer(broker::open_reviewed_scope()?, root);
+                coordinator.use_native_startup_profile();
+                return coordinator.review_stopped_source(id);
             }
             store.native_epoch(&journal).context("OUTCOME_UNKNOWN: original native startup physical epoch unavailable")?
                 .require(&native::epoch::Epoch::capture()?)?;
