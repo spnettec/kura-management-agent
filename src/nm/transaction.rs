@@ -203,22 +203,24 @@ fn read_private(path: &Path) -> Result<Vec<u8>> {
 /// Token-free retained status for an observer. Admission validates evidence even
 /// when it is pending; false is a write fence, not a reason to hide the record.
 pub(super) fn view(root: &Path) -> Result<(Option<String>, Option<Value>)> {
-    let _settled=admission(root)?;
-    let path=root.join("nm/transaction.json");
-    match fs::symlink_metadata(&path) {
-        Err(error) if error.kind()==std::io::ErrorKind::NotFound=>return Ok((None,None)),
-        Err(error)=>return Err(error.into()),Ok(_)=>{},
-    }
-    let journal:Journal=serde_json::from_slice(&read_private(&path)?)?;
+    let Some((journal, _)) = load(root)? else {
+        return Ok((None, None));
+    };
     Ok((Some(journal.candidate_digest),Some(json!({"id":journal.operation_id.to_string(),
         "state":journal.state,"deadlineUnixMs":journal.deadline_ms}))))
 }
-/// True means a fully bound terminal file receipt. It is an admission decision,
-/// not a fresh NM/kernel health check, operation success query, or write grant.
+/// True means absent state or a fully bound terminal file receipt. It is an
+/// admission decision, not a fresh NM/kernel health check or a write grant.
 pub(crate) fn admission(root: &Path) -> Result<bool> {
+    Ok(load(root)?.is_none_or(|(_, settled)| settled))
+}
+
+/// Return the original journal examined by admission, so a dispatch never
+/// falls back to a second, unverified read of the journal.
+pub(super) fn load(root: &Path) -> Result<Option<(Journal, bool)>> {
     let dir = root.join("nm");
     if !private_directory(&dir)? {
-        return Ok(true);
+        return Ok(None);
     }
     let journal = dir.join("transaction.json");
     let exists = match fs::symlink_metadata(&journal) {
@@ -236,7 +238,7 @@ pub(crate) fn admission(root: &Path) -> Result<bool> {
                 );
             }
         }
-        return Ok(true);
+        return Ok(None);
     }
     let j: Journal = serde_json::from_slice(&read_private(&journal)?)?;
     ensure!(
@@ -282,7 +284,7 @@ pub(crate) fn admission(root: &Path) -> Result<bool> {
             j.terminal_receipt_sha256.is_none(),
             "CONFLICT: contradictory NM terminal receipt"
         );
-        return Ok(false);
+        return Ok(Some((j, false)));
     }
     let receipt_hash = j
         .terminal_receipt_sha256
@@ -311,7 +313,7 @@ pub(crate) fn admission(root: &Path) -> Result<bool> {
             && receipt.state == j.state,
         "CONFLICT: NM terminal receipt binding"
     );
-    Ok(true)
+    Ok(Some((j, true)))
 }
 
 #[cfg(test)]

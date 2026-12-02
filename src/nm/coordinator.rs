@@ -24,6 +24,17 @@ const PROFILE_ACTION: &str = "profile";
 const CHECKPOINT_ACTION: &str = "checkpoint";
 const FIREWALL_ACTION: &str = "firewall";
 
+// A dispatch selector names only a durable intent and its row. The command,
+// payload, connection target and checkpoint identity all come from the current
+// journal or the original NetworkManager instance.
+enum Effect {
+    CreateCheckpoint,
+    UpdateProfile(usize),
+    ReapplyDevice(usize),
+    RollbackCheckpoint,
+    DestroyCheckpoint,
+}
+
 pub(super) struct Coordinator {
     source: Nm,
     root: PathBuf,
@@ -413,17 +424,91 @@ impl Coordinator {
         let guid = self.source.wire.server_guid(deadline)?;
         self.source.call_pinned((owner, path, interface), method, arguments, guid.as_deref(), deadline)
     }
-    fn mutate(&self, guard: &Guard, owner: &str, mutation: Mutation<'_>, deadline: Instant) -> Result<Value> {
+    fn mutate(
+        &self,
+        guard: &Guard,
+        operation: uuid::Uuid,
+        effect: Effect,
+        deadline: Instant,
+    ) -> Result<(Value, Option<u64>)> {
         ensure!(Instant::now() < deadline, "TIMEOUT: NM write deadline");
-        let journal = self.journal()?.context("CONFLICT: NM mutation journal missing")?;
+        guard.require_original_exclusive(&self.root)?;
+        let (journal, settled) = transaction::load(&self.root)?
+            .context("CONFLICT: NM mutation journal missing")?;
+        ensure!(!settled, "CONFLICT: NM dispatch requires an unsettled original transaction");
+        ensure!(journal.operation_id == operation, "CONFLICT: NM dispatch operation changed");
         let original = journal.nm_identity.as_ref().context("CONFLICT: original NM bus binding missing")?;
         ensure!(
-            original.identity.service_owner == owner && self.source.binding(deadline)? == *original,
+            self.source.binding(deadline)? == *original,
             "CONFLICT: original NM service instance changed"
         );
+        let owner = &original.identity.service_owner;
+        let mut used_version = None;
+        let payload;
+        let settings;
+        let mutation = match effect {
+            Effect::CreateCheckpoint => {
+                ensure!(journal.state == transaction::State::CheckpointIntent && journal.checkpoint_path.is_none(),
+                    "CONFLICT: NM checkpoint creation phase changed");
+                payload = self.verify_action_intent(&journal, CHECKPOINT_ACTION)?;
+                ensure!(
+                    self.checkpoints(deadline)? == journal.pre_existing_checkpoints,
+                    "CONFLICT: unexpected NM checkpoint appeared"
+                );
+                Mutation::CreateCheckpoint {
+                    devices: payload["devices"].as_array().context("CONFLICT: checkpoint devices missing")?,
+                    timeout_seconds: payload["timeoutSeconds"].as_u64().context("CONFLICT: checkpoint timeout missing")?,
+                }
+            }
+            Effect::UpdateProfile(index) | Effect::ReapplyDevice(index) => {
+                ensure!(journal.state == transaction::State::ProfileIntent && journal.checkpoint_path.is_some(),
+                    "CONFLICT: NM profile dispatch phase changed");
+                payload = self.verify_action_intent(&journal, PROFILE_ACTION)?;
+                let profile = payload["profiles"].get(index).context("CONFLICT: NM dispatch profile row missing")?;
+                if matches!(effect, Effect::UpdateProfile(_)) {
+                    let path = profile["profilePath"].as_str().context("CONFLICT: NM profile intent path")?;
+                    let original_version = profile["versionId"].as_u64().filter(|v| *v > 0)
+                        .context("CONFLICT: NM profile intent version")?;
+                    // NM-managed metadata can drift after checkpoint creation;
+                    // the settings digest and fresh compare-and-set are both required.
+                    let cas = self.profile_version(owner, path, deadline)?;
+                    ensure!(cas >= original_version, "CONFLICT: NM profile version moved backwards since intent");
+                    let live = self.profile_settings(owner, path, deadline)?;
+                    ensure!(settings_digest(&live)? == profile["sourceSha256"].as_str()
+                        .context("CONFLICT: NM profile intent digest")?,
+                        "CONFLICT: NM profile content changed since intent");
+                    settings = strip_empty_edited(profile["settings"].clone(), &profile["edited"]);
+                    used_version = Some(cas);
+                    Mutation::UpdateProfile { path, settings: &settings, version: cas }
+                } else {
+                    Mutation::ReapplyDevice {
+                        path: profile["devicePath"].as_str().context("CONFLICT: NM profile intent device")?,
+                        settings: &profile["applied"],
+                        applied_version: profile["appliedVersion"].as_u64()
+                            .context("CONFLICT: NM applied profile intent version")?,
+                    }
+                }
+            }
+            Effect::RollbackCheckpoint | Effect::DestroyCheckpoint => {
+                let rollback = matches!(effect, Effect::RollbackCheckpoint);
+                let decided = if rollback {
+                    journal.state == transaction::State::RollbackRunning && journal.rollback_dispatched
+                } else {
+                    journal.state == transaction::State::ConfirmDecided && journal.confirmed_decision
+                        && journal.checkpoint_destroy_dispatched
+                };
+                ensure!(decided, "CONFLICT: NM settlement dispatch phase changed");
+                let path = journal.checkpoint_path.as_deref().context("CONFLICT: original checkpoint missing")?;
+                if rollback { Mutation::RollbackCheckpoint(path) } else { Mutation::DestroyCheckpoint(path) }
+            }
+        };
         let call = mutation.into_call(original)?;
         guard.require_original_exclusive(&self.root)?;
-        self.source.wire.call(&call, deadline)
+        let value = self.source.wire.call(&call, deadline).map_err(|error| match effect {
+            Effect::UpdateProfile(_) => error.context("OUTCOME_UNKNOWN: NM profile update response unconfirmed"),
+            _ => error,
+        })?;
+        Ok((value, used_version))
     }
     fn owner(&self, deadline: Instant) -> Result<String> {
         Ok(self.source.identity(deadline)?.service_owner)
@@ -948,20 +1033,14 @@ impl Coordinator {
                     let seconds = payload["timeoutSeconds"]
                         .as_u64()
                         .context("CONFLICT: NM checkpoint intent")?;
-                    let devices = payload["devices"].as_array().context("CONFLICT: NM checkpoint devices missing")?;
                     self.ensure_firewall_binding(&journal)?;
-                    let owner = self.owner(deadline)?;
-                    ensure!(
-                        self.checkpoints(deadline)? == journal.pre_existing_checkpoints,
-                        "CONFLICT: unexpected NM checkpoint appeared"
-                    );
                     let values = fields(
                         self.mutate(
                             guard,
-                            &owner,
-                            Mutation::CreateCheckpoint { devices, timeout_seconds: seconds },
+                            journal.operation_id,
+                            Effect::CreateCheckpoint,
                             deadline,
-                        )?,
+                        )?.0,
                         "o",
                         1,
                     )?;
@@ -997,64 +1076,14 @@ impl Coordinator {
                         .as_array()
                         .context("CONFLICT: NM profile intent")?
                         .clone();
-                    for profile in &profiles {
-                        let path = profile["profilePath"]
-                            .as_str()
-                            .context("CONFLICT: NM profile intent path")?;
-                        let device = profile["devicePath"]
-                            .as_str()
-                            .context("CONFLICT: NM profile intent device")?;
-                        let version = profile["versionId"]
-                            .as_u64()
-                            .filter(|v| *v > 0)
-                            .context("CONFLICT: NM profile intent version")?;
-                        // The checkpoint may legitimately have re-written
-                        // NM-managed metadata (netplan integrations rewrite the
-                        // profile timestamp on re-activation), so the compare-
-                        // and-set token is re-read here, after the checkpoint,
-                        // while the user-facing content must still bind to the
-                        // durable intent exactly.
-                        let cas = self.profile_version(&owner, path, deadline)?;
-                        ensure!(
-                            cas >= version,
-                            "CONFLICT: NM profile version moved backwards since intent"
-                        );
-                        let live = self.profile_settings(&owner, path, deadline)?;
-                        ensure!(
-                            settings_digest(&live)?
-                                == profile["sourceSha256"]
-                                    .as_str()
-                                    .context("CONFLICT: NM profile intent digest")?,
-                            "CONFLICT: NM profile content changed since intent"
-                        );
-                        // The busctl boundary cannot prove non-dispatch from an
-                        // opaque error. Issue each mutation once; even a no-op
-                        // or a missing version increment must never cause a
-                        // second Update2/Reapply.
-                        let payload_settings = strip_empty_edited(
-                            profile["settings"].clone(),
-                            &profile["edited"],
-                        );
-                        let applied_version = profile["appliedVersion"]
-                            .as_u64()
-                            .filter(|v| *v > 0)
-                            .context("CONFLICT: NM applied profile intent version")?;
-                        self.mutate(
-                            guard,
-                            &owner,
-                            Mutation::UpdateProfile { path, settings: &payload_settings, version: cas },
-                            deadline,
-                        ).map_err(|_| anyhow::anyhow!(
-                            "OUTCOME_UNKNOWN: NM profile update response unconfirmed"
-                        ))?;
-                        self.mutate(
-                            guard,
-                            &owner,
-                            Mutation::ReapplyDevice { path: device, settings: &profile["applied"], applied_version },
-                            deadline,
-                        ).map_err(|_| anyhow::anyhow!(
-                            "OUTCOME_UNKNOWN: NM reapply response unconfirmed"
-                        ))?;
+                    for (index, profile) in profiles.iter().enumerate() {
+                        let path = profile["profilePath"].as_str().context("CONFLICT: NM profile intent path")?;
+                        // The busctl boundary cannot prove non-dispatch from an opaque
+                        // error. Issue each mutation once and adjudicate retained intents.
+                        let (_, cas) = self.mutate(guard, journal.operation_id, Effect::UpdateProfile(index), deadline)?;
+                        let cas = cas.context("CONFLICT: used NM profile version missing")?;
+                        self.mutate(guard, journal.operation_id, Effect::ReapplyDevice(index), deadline)
+                            .context("OUTCOME_UNKNOWN: NM reapply not established after profile update")?;
                         let observed_version = self.profile_version(&owner, path, deadline)
                             .map_err(|_| anyhow::anyhow!("OUTCOME_UNKNOWN: NM profile version readback unavailable"))?;
                         ensure!(
@@ -3790,6 +3819,44 @@ mod tests {
         assert_eq!(error.to_string(), "CONFLICT: NM applied version");
         assert!(f.engine.journal().unwrap().is_none());
         assert_eq!(f.call_count("CheckpointCreate"), 0);
+    }
+
+    #[test]
+    fn dispatch_requires_the_original_operation_phase_and_action_bytes() {
+        let mut f = Fixture::new(&["eth0"], &[("eth0", 4, 3)]);
+        f.prepare(None).unwrap();
+        let guard = Guard::acquire(&f.root, Subsystem::Nm).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut journal = f.journal();
+        let id = journal.operation_id;
+        let wrong = f.engine.mutate(&guard, uuid::Uuid::new_v4(), Effect::CreateCheckpoint, deadline)
+            .unwrap_err();
+        assert!(wrong.to_string().contains("operation changed"), "{wrong}");
+        let wrong = f.engine.mutate(&guard, id, Effect::CreateCheckpoint, deadline).unwrap_err();
+        assert!(wrong.to_string().contains("creation phase changed"), "{wrong}");
+
+        let original_intent = json!({
+            "schemaVersion": 1,
+            "operationId": id,
+            "action": CHECKPOINT_ACTION,
+            "devices": ["/org/freedesktop/NetworkManager/Devices/4"],
+            "timeoutSeconds": 60,
+        });
+        f.engine.publish_action_intent(&mut journal, CHECKPOINT_ACTION, &original_intent).unwrap();
+        journal.state = transaction::State::CheckpointIntent;
+        f.engine.save(&journal).unwrap();
+        let wrong = f.engine.mutate(&guard, id, Effect::DestroyCheckpoint, deadline).unwrap_err();
+        assert!(wrong.to_string().contains("settlement dispatch phase changed"), "{wrong}");
+
+        let path = f.engine.intent_path(id, Some(CHECKPOINT_ACTION));
+        let mut edited = original_intent;
+        edited["devices"][0] = json!("/org/freedesktop/NetworkManager/Devices/5");
+        std::fs::write(&path, serde_json::to_vec(&edited).unwrap()).unwrap();
+        let wrong = f.engine.mutate(&guard, id, Effect::CreateCheckpoint, deadline).unwrap_err();
+        assert!(wrong.to_string().contains("action intent changed"), "{wrong}");
+        assert_eq!(f.call_count("CheckpointCreate"), 0);
+        assert_eq!(f.call_count("CheckpointDestroy"), 0);
+        assert_eq!(f.journal_state(), "CHECKPOINT_INTENT");
     }
 
     #[test]

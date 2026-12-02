@@ -255,8 +255,7 @@ impl Coordinator {
                 journal.state = transaction::State::RollbackRunning;
                 journal.rollback_dispatched = true;
                 self.save(journal)?;
-                let path = journal.checkpoint_path.as_deref().context("CONFLICT: original checkpoint missing")?;
-                self.mutate(guard, &owner, Mutation::RollbackCheckpoint(path), deadline)
+                self.mutate(guard, journal.operation_id, Effect::RollbackCheckpoint, deadline)
                     .map_err(|_| anyhow::anyhow!("OUTCOME_UNKNOWN: checkpoint rollback response unconfirmed"))?;
                 self.restored_after_rollback(journal, deadline)?
             }
@@ -292,8 +291,7 @@ impl Coordinator {
                 }
                 journal.checkpoint_destroy_dispatched = true;
                 self.save(journal)?;
-                let path = journal.checkpoint_path.as_deref().context("CONFLICT: original checkpoint missing")?;
-                self.mutate(guard, &owner, Mutation::DestroyCheckpoint(path), deadline)
+                self.mutate(guard, journal.operation_id, Effect::DestroyCheckpoint, deadline)
                     .map_err(|_| anyhow::anyhow!("OUTCOME_UNKNOWN: checkpoint confirmation response unconfirmed"))?;
             }
             Scope::Gone => {}
