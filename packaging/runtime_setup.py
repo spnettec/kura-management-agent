@@ -3781,6 +3781,123 @@ class RetainedBusiness:
 
 
 
+class MaintenanceReview:
+    """Read a point-in-time review of the packaged gateway before maintenance."""
+
+    def __init__(self, profile):
+        self.profile, self.legacy = profile, profile.legacy
+
+    @staticmethod
+    def record_identity(info):
+        return (info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode,
+                info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def runtime_record(self, root, suffix, descriptor):
+        directories = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        parts = suffix.split('/')
+        parent = os.dup(root)
+        try:
+            try:
+                for directory in parts[:-1]:
+                    child = os.open(directory, directories, dir_fd=parent)
+                    os.close(parent)
+                    parent = child
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NOATIME | os.O_NONBLOCK
+                fd = os.open(parts[-1], flags, dir_fd=parent)
+            except FileNotFoundError:
+                return None
+            with os.fdopen(fd, 'rb') as stream:
+                before = os.fstat(stream.fileno())
+                limit = 1024 * 1024
+                if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                        or before.st_uid != descriptor['uid'] or before.st_gid != descriptor['gid']
+                        or stat.S_IMODE(before.st_mode) != 0o600 or before.st_size > limit):
+                    raise RuntimeError('Unsafe gateway maintenance record')
+                raw = stream.read(limit + 1)
+                current = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+                if (len(raw) != before.st_size
+                        or self.record_identity(before) != self.record_identity(os.fstat(stream.fileno()))
+                        or self.record_identity(before) != self.record_identity(current)):
+                    raise RuntimeError('Gateway maintenance record changed while reading')
+                return raw
+        finally:
+            os.close(parent)
+
+    def document(self, raw):
+        value = self.legacy.reader_json(raw)
+        if not isinstance(value, dict):
+            raise RuntimeError('Unverified gateway maintenance record')
+        return value
+
+    def state(self, descriptor):
+        host = {'sourceUpdate': SourceUpdate.PENDING, 'peerAuthorization': KuraPeer.PENDING,
+                'materialAuthorization': KuraMaterial.PENDING, 'switchAuthorization': KuraRemoteSwitch.PENDING,
+                'transport': NativeTransport.PENDING, 'retainedRemoval': RetainedRemoval.PENDING}
+        runtime = {'enrollment': 'identity-enrollment-pending.json', 'renewal': 'enrollment/renewal-pending.json',
+                   'remoteSwitch': 'remote-management-pending.json',
+                   'remoteRecovery': 'remote-management-resolution.json',
+                   'firewallBootRestore': 'firewall/boot-restore/pending.json'}
+        pending = {name: 'PENDING' if os.path.lexists(self.legacy.path(path)) else 'ABSENT'
+                   for name, path in host.items()}
+        root = os.open(self.legacy.path(V2_STATE), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            info = os.fstat(root)
+            if (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (descriptor['uid'], descriptor['gid'], 0o700):
+                raise RuntimeError('Unsafe gateway runtime directory')
+            records = {name: self.runtime_record(root, path, descriptor) for name, path in runtime.items()}
+            pending.update({name: 'PENDING' if value is not None else 'ABSENT' for name, value in records.items()})
+            for subsystem in ('network', 'firewall', 'recovery', 'ordinary-boot', 'system-control'):
+                raw = self.runtime_record(root, subsystem + '/transaction.json', descriptor)
+                records[subsystem] = raw
+                state = self.document(raw).get('state') if raw is not None else 'ABSENT'
+                if not isinstance(state, str) or re.fullmatch('[A-Z][A-Z0-9_]{0,47}', state) is None:
+                    raise RuntimeError('Unverified gateway transaction state')
+                pending[subsystem] = state
+            for key, path in [('identity', 'enrollment/identity.json'), ('remote', 'remote-management.json')]:
+                records[key] = self.runtime_record(root, path, descriptor)
+        finally:
+            os.close(root)
+        return pending, records
+
+    def inspect(self):
+        descriptor, initial = self.profile.namespace()
+        pending, records = self.state(descriptor)
+        identity = None
+        if records['identity'] is not None:
+            receipt = self.document(records['identity'])
+            material = receipt.get('material')
+            if not isinstance(material, dict):
+                raise RuntimeError('Unverified gateway identity for maintenance')
+            identity = {'gatewayId': material.get('gatewayId'), 'bindingGeneration': receipt.get('bindingGeneration'),
+                        'certificateSha256': material.get('clientCertificateSha256')}
+            if (not isinstance(identity['gatewayId'], str)
+                    or re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', identity['gatewayId']) is None
+                    or type(identity['bindingGeneration']) is not int or not 1 <= identity['bindingGeneration'] <= 2**53 - 1
+                    or not isinstance(identity['certificateSha256'], str)
+                    or re.fullmatch('[0-9a-f]{64}', identity['certificateSha256']) is None):
+                raise RuntimeError('Unverified gateway identity for maintenance')
+        remote = None
+        if records['remote'] is not None:
+            remote = self.document(records['remote']).get('enabled')
+            if type(remote) is not bool:
+                raise RuntimeError('Unverified gateway remote decision')
+        executions = None
+        try:
+            report = RetainedBusiness(SourceUpdate(self.profile)).inspect(None, None, descriptor, initial['operationId'])
+            executions = report['inventory']['executionStates']
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            # The live database may change while creating its read-only copy.
+            pass
+        if (pending, records) != self.state(descriptor):
+            raise RuntimeError('Gateway maintenance state changed during review')
+        current_descriptor, current_initial = self.profile.namespace()
+        if (descriptor, initial) != (current_descriptor, current_initial):
+            raise RuntimeError('Gateway installation changed during maintenance review')
+        return {'schemaVersion': 1, 'initializationId': initial['operationId'],
+                'identity': identity, 'remoteEnabled': remote,
+                'transactions': pending, 'executions': executions}
+
+
 class RetainedRemoval:
     """Package-only removal and reinstall of the original quiescent native pair."""
 
@@ -4563,6 +4680,7 @@ def main():
     check = actions.add_parser('check')
     check.add_argument('--publish-snapshot-validation-peer', action='store_true')
     actions.add_parser('inspect')
+    actions.add_parser('inspect-maintenance')
     actions.add_parser('snapshot-inventory')
     for name in ('validate-snapshot', 'stage-recovery-input'):
         upload = actions.add_parser(name)
@@ -4688,6 +4806,8 @@ def main():
         setup = RuntimeSetup(legacy.Setup())
         if args.action == 'inspect':
             print(json.dumps(setup.inspect()))
+        elif args.action == 'inspect-maintenance':
+            print(json.dumps(MaintenanceReview(setup).inspect()))
         elif args.action == 'validate-snapshot':
             print(json.dumps(setup.validate_snapshot(args.input, args.sha256, args.mode, args.password_policy)))
         elif args.action == 'snapshot-inventory':
