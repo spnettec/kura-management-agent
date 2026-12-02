@@ -120,6 +120,18 @@ async fn run() -> Result<()> {
         println!("{}", nm::handover::publish_root_fence(&args[2], args[3].parse()?).await?);
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    if args.get(1).map(String::as_str) == Some("publish-native-nm-fence") {
+        ensure!(args.len() == 3, "INVALID_ARGUMENT: original native NM operation required");
+        println!("{}", nm::handover::publish_native_root_fence(&args[2]).await?);
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if args.get(1).map(String::as_str) == Some("observe-native-nm-fence") {
+        ensure!(args.len() == 3, "INVALID_ARGUMENT: original native NM operation required");
+        println!("{}", nm::handover::observe_native_root_fence(&args[2])?);
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("inspect-retained-state") {
         ensure!(args.len() == 6 && args[2] == "--initialization-id" && args[4] == "--directory",
             "INVALID_ARGUMENT: fixed retained inspection requires original initialization and a Root-created copy");

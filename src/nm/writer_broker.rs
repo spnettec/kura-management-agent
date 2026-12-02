@@ -163,7 +163,7 @@ fn frame(payload: &impl Serialize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn writer_root() -> Result<Option<&'static Path>> {
+pub(super) fn writer_root() -> Result<Option<&'static Path>> {
     let root = Path::new(STATE);
     match fs::symlink_metadata(root) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),

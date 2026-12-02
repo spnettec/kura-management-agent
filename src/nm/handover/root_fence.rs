@@ -6,7 +6,12 @@ use crate::system_change::{Guard, Subsystem};
 
 #[cfg(target_os = "linux")]
 pub(in crate::nm) fn running_program_sha() -> Result<String> {
-    let mut binary = File::open("/proc/self/exe")?;
+    program_sha(Path::new("/proc/self/exe"))
+}
+
+#[cfg(target_os = "linux")]
+fn program_sha(path: &Path) -> Result<String> {
+    let mut binary = File::open(path)?;
     let size = binary.metadata()?.len();
     ensure!(
         size > 0 && size <= 64 * 1024 * 1024,
@@ -251,9 +256,7 @@ impl Store {
 
 #[cfg(target_os = "linux")]
 pub(crate) async fn publish(operation: &str, agent_pid: i32) -> Result<Value> {
-    use std::time::Duration;
     use tokio::net::UnixStream;
-    use yofc_management_protocol::{LocalFrame, read_frame, write_frame};
 
     ensure!(
         unsafe { libc::geteuid() } == 0 && agent_pid > 1,
@@ -278,18 +281,95 @@ pub(crate) async fn publish(operation: &str, agent_pid: i32) -> Result<Value> {
     );
     let birth = process_start(agent_pid)?;
     let program = running_program_sha()?;
+    let arm = request_arm(&mut stream, id, "network.nm.ownership.fence.arm",
+        json!({"operationId":id,"confirmationToken":original.token}), &program).await?;
+    let _guard = Guard::acquire(root, Subsystem::NmOwnership)?;
+    ensure!(
+        process_start(agent_pid).ok() == Some(birth),
+        "OUTCOME_UNKNOWN: original Agent process changed before publication"
+    );
+    store
+        .publish_root_fence(&original, &arm)
+        .context("OUTCOME_UNKNOWN: adjudicate the original Root fence")
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn publish_native(operation: &str) -> Result<Value> {
+    use crate::{runtime_identity, system_control::inspect_unit};
+    use tokio::net::UnixStream;
+
+    ensure!(unsafe { libc::geteuid() } == 0, "FORBIDDEN: installed Root publisher required");
+    let id = template::operation(operation)?;
+    let root = crate::nm::writer_broker::writer_root()?.context("UNSUPPORTED: original native NM writer Root is absent")?;
+    let store = Store::new(root);
+    let original = {
+        let _guard = Guard::acquire_existing_for(root, Subsystem::NmOwnership, Duration::from_millis(150))?;
+        store.prepared_root_fence(id)?
+    };
+    let systemctl = Path::new("/usr/bin/systemctl");
+    let agent = inspect_unit(systemctl, "kura-management-agent-v2.service")?;
+    let kura = inspect_unit(systemctl, "kura.service")?;
+    ensure!(agent.running() && kura.running() && agent.pid > 1 && kura.pid > 1,
+        "CONFLICT: installed Agent and Kura Main must both be running");
+    let agent_pid = i32::try_from(agent.pid)?;
+    let kura_pid = i32::try_from(kura.pid)?;
+    let mut stream = UnixStream::connect(runtime_identity::SOCKET).await
+        .context("UNSUPPORTED: paired native Agent socket unavailable")?;
+    let credentials = stream.peer_cred()?;
+    ensure!(credentials.pid() == Some(agent_pid), "FORBIDDEN: socket is not the installed Agent Main");
+    crate::nm::broker::service_client(agent_pid, credentials.uid())?;
+    let agent_birth = process_start(agent_pid)?;
+    let kura_birth = process_start(kura_pid)?;
+    let binary = PathBuf::from(format!("/proc/{agent_pid}/exe"));
+    let program = running_program_sha()?;
+    ensure!(program_sha(&binary)? == program, "FORBIDDEN: paired Agent executable differs from publisher");
+
+    let arm = request_arm(&mut stream, id, "network.nm.writer.handover",
+        json!({"action":"armFence","operationId":id,"confirmationToken":original.token,"kuraPid":kura_pid}), &program).await?;
+    let _guard = Guard::acquire_existing_for(root, Subsystem::NmOwnership, Duration::from_millis(150))
+        .context("OUTCOME_UNKNOWN: cannot reacquire the original paired fence lock")?;
+    ensure!(inspect_unit(systemctl, "kura-management-agent-v2.service").ok().as_ref() == Some(&agent)
+        && inspect_unit(systemctl, "kura.service").ok().as_ref() == Some(&kura)
+        && process_start(agent_pid).ok() == Some(agent_birth) && process_start(kura_pid).ok() == Some(kura_birth)
+        && program_sha(&binary).ok().as_ref() == Some(&program),
+        "OUTCOME_UNKNOWN: original Agent or Kura Main changed after fence arm");
+    store.publish_root_fence(&original, &arm)
+        .context("OUTCOME_UNKNOWN: adjudicate the original native Root fence")
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn observe_native(operation: &str) -> Result<Value> {
+    ensure!(unsafe { libc::geteuid() } == 0, "FORBIDDEN: Root NM handover audit required");
+    let id = template::operation(operation)?;
+    let root = crate::nm::writer_broker::writer_root()?.context("UNSUPPORTED: original native NM writer Root is absent")?;
+    let _guard = Guard::observe_existing_shared(root)?;
+    let store = Store::new(root);
+    let (journal, plan) = store.load()?.context("NOT_FOUND: original native NM handover")?;
+    ensure!(journal.operation_id == id && plan.actor == "local-uid:0", "NOT_FOUND: original native NM handover");
+    Ok(json!({
+        "schemaVersion": 1, "operationId": id, "state": journal.state,
+        "planSha256": journal.plan_sha256,
+        "markerPairVerified": journal.marker.is_some() && journal.firewall_marker.is_some(),
+    }))
+}
+
+#[cfg(target_os = "linux")]
+async fn request_arm(stream: &mut tokio::net::UnixStream, id: uuid::Uuid, method: &str,
+    params: Value, program: &str) -> Result<String> {
+    use yofc_management_protocol::{LocalFrame, read_frame, write_frame};
+
     let request = LocalFrame {
         version: 1,
         kind: "request".into(),
         request_id: uuid::Uuid::new_v4().to_string(),
-        method: "network.nm.ownership.fence.arm".into(),
-        params: Some(json!({"operationId":id,"confirmationToken":original.token})),
+        method: method.into(),
+        params: Some(params),
         result: None,
         error: None,
     };
     let response = tokio::time::timeout(Duration::from_secs(75), async {
-        write_frame(&mut stream, &request).await?;
-        read_frame(&mut stream).await
+        write_frame(stream, &request).await?;
+        read_frame(stream).await
     })
     .await
     .context("OUTCOME_UNKNOWN: original Root arm timed out")?
@@ -314,14 +394,7 @@ pub(crate) async fn publish(operation: &str, agent_pid: i32) -> Result<Value> {
             == json!({"schemaVersion":1,"operationId":id,"armSha256":arm,"binarySha256":program}),
         "OUTCOME_UNKNOWN: original Root arm result or running binary changed"
     );
-    let _guard = Guard::acquire(root, Subsystem::NmOwnership)?;
-    ensure!(
-        process_start(agent_pid).ok() == Some(birth),
-        "OUTCOME_UNKNOWN: original Agent process changed before publication"
-    );
-    store
-        .publish_root_fence(&original, arm)
-        .context("OUTCOME_UNKNOWN: adjudicate the original Root fence")
+    Ok(arm.into())
 }
 
 #[cfg(target_os = "linux")]

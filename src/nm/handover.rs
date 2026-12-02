@@ -12,6 +12,8 @@ pub(crate) use fence_reader::observe_original as observe_original_root_fence;
 #[cfg(target_os = "linux")]
 pub(crate) use root_fence::publish as publish_root_fence;
 #[cfg(target_os = "linux")]
+pub(crate) use root_fence::{observe_native as observe_native_root_fence, publish_native as publish_native_root_fence};
+#[cfg(target_os = "linux")]
 pub(super) use root_fence::running_program_sha;
 pub(in crate::nm) mod native;
 mod native_store;

@@ -22,6 +22,11 @@ pub(super) enum Command {
     Original {
         operation_id: Uuid,
     },
+    ArmFence {
+        operation_id: Uuid,
+        confirmation_token: String,
+        kura_pid: i32,
+    },
 }
 
 impl Command {
@@ -41,6 +46,14 @@ impl Command {
                 && source_digest
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) =>
+            {
+                Ok(())
+            }
+            Self::ArmFence { operation_id, confirmation_token, kura_pid }
+                if !operation_id.is_nil()
+                    && *kura_pid > 1
+                    && confirmation_token.len() == 32
+                    && confirmation_token.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
             {
                 Ok(())
             }
@@ -163,6 +176,9 @@ pub(super) fn worker(
         Command::Original { operation_id } => {
             coordinator.finish_delegation_plan(operation_id, ACTOR, deadline)
         }
+        Command::ArmFence { operation_id, confirmation_token, .. } => {
+            coordinator.arm_native_root_fence(operation_id, &confirmation_token, deadline)
+        }
     }
 }
 
@@ -194,6 +210,16 @@ pub(crate) async fn commission(local: &crate::local::Local, params: Value) -> Re
         .context("INVALID_ARGUMENT: typed native NM handover request")?;
     command.validate()?;
     let source = RegisteredSource::read(local).await?;
+    if let Command::ArmFence { kura_pid, .. } = &command {
+        let pid = *kura_pid;
+        let roles = source.roles.clone();
+        local.require_network_writer_peer(&roles, pid).await
+            .map_err(|code| anyhow::anyhow!("{code}: current registered Kura Main"))?;
+        let armed = exchange(Request::Commission { command, source: Box::new(source) }).await?;
+        local.require_network_writer_peer(&roles, pid).await
+            .map_err(|_| anyhow::anyhow!("OUTCOME_UNKNOWN: Kura registered peer changed after the original fence arm"))?;
+        return Ok(armed);
+    }
     let Command::Prepare { operation_id, .. } = &command else {
         return exchange(Request::Commission {
             command,
@@ -255,5 +281,22 @@ mod tests {
         assert!(
             serde_json::from_value::<Command>(json!({"action":"export","operationId":id})).is_err()
         );
+    }
+
+    #[test]
+    fn native_arm_requires_one_operation_token_and_main_without_a_caller_source() {
+        let id = Uuid::new_v4();
+        let arm = json!({"action":"armFence","operationId":id,"confirmationToken":"a".repeat(32),"kuraPid":310});
+        let command: Command = serde_json::from_value(arm.clone()).unwrap();
+        assert!(command.validate().is_ok() && command.may_write());
+        for (field, value) in [("kuraPid", json!(1)), ("confirmationToken", json!("wrong")),
+            ("operationId", json!(Uuid::nil()))] {
+            let mut invalid = arm.clone();
+            invalid[field] = value;
+            assert!(serde_json::from_value::<Command>(invalid).unwrap().validate().is_err());
+        }
+        let mut forged = arm;
+        forged["source"] = json!({});
+        assert!(serde_json::from_value::<Command>(forged).is_err());
     }
 }

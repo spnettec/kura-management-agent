@@ -482,6 +482,17 @@ impl Local {
     pub(crate) async fn network_owner_registration(&self,instance:Uuid,epoch:u64)->Result<(),&'static str> {
         if instance!=self.instance_id || self.bridge.read().await.as_ref().map(|b|b.epoch)!=Some(epoch) {return Err("CONFLICT");}Ok(())
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn require_network_writer_peer(&self, roles: &crate::nm::roles::Observation, pid: i32) -> Result<(), &'static str> {
+        let bridge = self.bridge.read().await;
+        if bridge.as_ref().is_some_and(|bridge| {
+            bridge.peer_pid == Some(pid) && roles.matches_registration(self.instance_id, bridge.epoch)
+        }) {
+            Ok(())
+        } else {
+            Err("CONFLICT")
+        }
+    }
     pub(crate) async fn network_startup_association(&self,params:Value)->Result<crate::nm::roles::StartupAssociation,&'static str> {
         let epoch=self.bridge.read().await.as_ref().ok_or("KURA_UNAVAILABLE")?.epoch;
         let value=self.call_bridge("kura.network.startup.profile",Some(params),false).await?;
@@ -872,15 +883,20 @@ impl Local {
                                 | "ordinary.boot.cancel" | "ordinary.boot.reconcile")
                                   || matches!(f.method.as_str(),"network.nm.ownership.prepare"|"network.nm.ownership.original"|"network.nm.ownership.cancel"|"network.nm.ownership.fence"|"network.nm.ownership.fence.arm"|"network.nm.ownership.activate"|"network.nm.ownership.startup.prepare"|"network.nm.ownership.startup.verify"|"network.nm.ownership.startup.stop"|"network.nm.ownership.startup.publish"|"network.nm.ownership.startup.start"|"network.nm.ownership.startup.complete"|"network.nm.ownership.startup.recovery.prepare"|"network.nm.ownership.startup.recovery.original"|"network.nm.ownership.startup.recovery.execute"|"network.nm.ownership.startup.recovery.cancel")
                                 || crate::system_control::operation(&f.method).is_some_and(|op|op!=23);
+                            let native_handover = f.method == "network.nm.writer.handover";
+                            let native_handover_write = native_handover && f.params.as_ref()
+                                .and_then(|params| params["action"].as_str()) != Some("review");
                             let imported = IMPORTED_AUTHORITY_REQUESTS.contains(&f.method.as_str());
                             let budget = if recovery_write {
                                 Duration::from_secs(600)
                             } else if imported {
                                 IMPORTED_AUTHORITY_REQUEST_BUDGET
+                            } else if native_handover {
+                                Duration::from_secs(75)
                             } else {
                                 Duration::from_secs(25)
                             };
-                            let ambiguous = recovery_write || (imported && !f.method.ends_with(".review"));
+                            let ambiguous = recovery_write || native_handover_write || (imported && !f.method.ends_with(".review"));
                             let result = tokio::time::timeout(budget,
                                   async {
                                       if matches!(f.method.as_str(),"network.nm.template.deposit"|"network.nm.template.confirmed"|"network.nm.template.chunk") {

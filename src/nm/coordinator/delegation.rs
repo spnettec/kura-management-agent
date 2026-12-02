@@ -403,6 +403,20 @@ impl Coordinator {
         self.delegation_source(deadline)?.bind(id)
     }
     #[cfg(target_os = "linux")]
+    pub(in crate::nm) fn arm_native_root_fence(&self, id: uuid::Uuid, token: &str, deadline: Instant) -> Result<Value> {
+        let guard = Guard::acquire_existing_for(&self.root, Subsystem::NmOwnership, Duration::from_millis(150))?;
+        self.require_writer_guard(&guard)?;
+        let binary = handover::running_program_sha()?;
+        let mut arm = self.handover.arm_root_fence_with(id, token, "local-uid:0", |baseline, _| {
+            ensure!(self.delegation_baseline(id, deadline)? == *baseline,
+                "CONFLICT: the original registered source is no longer current");
+            self.require_writer_guard(&guard)?;
+            Ok(None)
+        })?;
+        arm["binarySha256"] = json!(binary);
+        Ok(arm)
+    }
+    #[cfg(target_os = "linux")]
     fn root_fence_registration(&self, id: uuid::Uuid, baseline: &handover::Baseline, deadline: Instant)
         -> Result<Option<handover::root_fence::ContinuedRegistration>> {
         let source = self.role_source.as_ref().context("UNSUPPORTED: original Java source observer")?;
