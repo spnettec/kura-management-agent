@@ -71,6 +71,29 @@ pub(crate) fn maintenance_state(root: &Path, root_gid: u32) -> Result<Value> {
     Ok(result)
 }
 
+/// The Debian maintainer holds the original system-change lock across this
+/// read and unit deactivation. A settled handover can still have a live lease.
+#[cfg(target_os = "linux")]
+pub(crate) fn check_companion_removal(scope: &str) -> Result<()> {
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
+    let (root, directory_gid) = match (scope, uid) {
+        ("writer", 0) => (writer_broker::STATE, 0),
+        ("legacy", 0) => ("/var/lib/kura-management-agent", gid),
+        ("runtime", uid) if uid != 0 => ("/var/lib/kura-management-agent-runtime", gid),
+        _ => anyhow::bail!("FORBIDDEN: original NM maintenance identity required"),
+    };
+    let root = Path::new(root);
+    let states = maintenance_state(root, directory_gid)?;
+    for name in ["networkManager", "nmOwnership"] {
+        ensure!(matches!(states[name].as_str(), Some("ABSENT" | "SETTLED")),
+            "CONFLICT: pending or unverified NetworkManager transaction");
+    }
+    ensure!(handover::Store::new(root).active()?.is_none(),
+        "CONFLICT: original NetworkManager ownership lease requires the companion");
+    crate::firewall::admit_boot_restore(root)
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Config {

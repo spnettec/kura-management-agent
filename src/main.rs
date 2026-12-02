@@ -46,6 +46,11 @@ async fn run() -> Result<()> {
         .init();
     let args: Vec<String> = env::args().collect();
     #[cfg(target_os = "linux")]
+    if args.get(1).map(String::as_str) == Some("check-nm-companion-removal") {
+        ensure!(args.len() == 3, "INVALID_ARGUMENT: fixed NM state scope required");
+        return nm::check_companion_removal(&args[2]);
+    }
+    #[cfg(target_os = "linux")]
     if args.get(1).map(String::as_str) == Some("serve-native-nm-observation") {
         ensure!(args.len() == 2, "INVALID_ARGUMENT: fixed NM observation service");
         return nm::broker::serve().await;

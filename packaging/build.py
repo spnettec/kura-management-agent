@@ -60,6 +60,7 @@ def nm_observer_deb(version, destination, source_manifest):
         'usr/lib/systemd/system/kura-management-nm-writer.socket': 'kura-management-nm-writer.socket',
         'usr/lib/systemd/system/kura-management-nm-writer@.service': 'kura-management-nm-writer@.service',
         'usr/lib/systemd/system/kura-management-nm-firewall-boot.service': 'kura-management-nm-firewall-boot.service',
+        'usr/lib/kura-management-nm-observer/maintenance.py': 'nm_companion_maintenance.py',
         'usr/share/doc/kura-management-nm-observer/config.json.example': 'nm-observer.json.example',
     }
     for name, source in files.items():
@@ -75,22 +76,19 @@ Architecture: all
 Section: admin
 Priority: optional
 Maintainer: YOFC Kura maintainers
-Depends: kura-management-agent (= {version}), systemd, nftables
+Depends: kura-management-agent (= {version}), systemd, nftables, python3, util-linux
 Description: NetworkManager brokers for the native Kura Agent
  Observation and the native writer are enabled separately.
 ''')
     for script, command in {
-        'postinst': 'systemctl daemon-reload',
+        'postinst': 'if test -d /run/systemd/system; then systemctl daemon-reload; fi',
         'prerm': 'case "$1" in remove|deconfigure)\n'
-                 '  systemctl stop kura-management-nm-observer.socket kura-management-nm-writer.socket\n'
-                 '  systemctl stop kura-management-nm-firewall-boot.service\n'
-                 '  systemctl disable kura-management-nm-observer.socket kura-management-nm-writer.socket\n'
-                 '  systemctl disable kura-management-nm-firewall-boot.service\n'
+                 '  exec /usr/bin/python3 -I -B /usr/lib/kura-management-nm-observer/maintenance.py\n'
                  'esac',
-        'postrm': 'systemctl daemon-reload',
+        'postrm': 'if test -d /run/systemd/system; then systemctl daemon-reload; fi',
     }.items():
         path = control / script
-        path.write_text('#!/bin/sh\nset -eu\nif test -d /run/systemd/system; then\n' + command + '\nfi\n')
+        path.write_text('#!/bin/sh\nset -eu\n' + command + '\n')
         path.chmod(0o755)
     for path in root.rglob('*'):
         if path.is_dir():
