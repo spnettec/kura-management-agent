@@ -47,31 +47,6 @@ fn send(root: &Path, label: &str, batch: &Value) -> Result<()> {
     reply
 }
 
-fn populate(cold: &Snapshot, empty: &Snapshot) -> Result<Value> {
-    ensure!(
-        empty.objects.is_empty() && empty.rules.is_empty(),
-        "fixture requires an empty namespace"
-    );
-    let mut commands = Vec::new();
-    for (kind, action) in [("table", "create"), ("chain", "add")] {
-        for item in cold.objects.iter().filter_map(|v| v.get(kind)) {
-            commands.push(json!({action:{kind:without_handle(item)}}));
-        }
-    }
-    ensure!(
-        commands.len() == cold.objects.len(),
-        "fixture has unsupported declarations"
-    );
-    for (key, rows) in &cold.rules {
-        for row in rows {
-            let mut value = without_handle(row);
-            value["originalRawRule"] = json!(payload(cold, key, row)?);
-            commands.push(json!({"add":{"rule":value}}));
-        }
-    }
-    Ok(json!({"expectedGeneration":empty.generation,"nftables":commands}))
-}
-
 #[test]
 #[ignore = "requires a new isolated Linux network namespace with a private captured source and reviewed batch"]
 fn retired_inverse_kernel_readback() -> Result<()> {
@@ -99,14 +74,55 @@ fn retired_inverse_kernel_readback() -> Result<()> {
     transfer.validate()?;
     let old = Snapshot::read(&transfer.original)?;
     let empty = observe()?;
-    let seed = populate(&cold, &empty)?;
+    ensure!(
+        empty.objects.is_empty() && empty.rules.is_empty(),
+        "fixture requires an empty namespace"
+    );
+    // Read the settled gateway input only. Both publishers below send to this fresh netns.
+    let writer_root = Path::new("/var/lib/kura-management-nm-writer");
+    let (_, image) = crate::nm::handover::initialization::imported_boot_source(writer_root)?;
+    let published = serde_json::from_value(read("networking-model.json")?)?;
+    let baseline =
+        image.prepare_independent_baseline(&published, &factory::canonical_source(&empty))?;
     record(
         &root,
         "invoked.json",
         &json!({"scope":"new namespace only","netInode":ns}),
     )?;
-    send(&root, "seed", &seed)?;
+    let generation = baseline.generation;
+    record(
+        &root,
+        "baseline-intent.json",
+        &json!({"generation":generation,"wireSha256":baseline.wire_sha256}),
+    )?;
+    baseline.dispatch(Instant::now() + Duration::from_secs(15))?;
+    let shared = factory::canonical_source(&observe()?);
+    let shared_sha = image.verify_independent_readback(&shared, generation)?;
+    record(
+        &root,
+        "baseline-confirmed.json",
+        &json!({"baselineSha256":shared_sha}),
+    )?;
+    let overlay = image.prepare(&shared)?;
+    let overlay_generation = overlay.generation;
+    let overlay_shared = overlay.shared.clone();
+    record(
+        &root,
+        "overlay-intent.json",
+        &json!({"generation":overlay_generation,"shared":overlay_shared}),
+    )?;
+    overlay.dispatch(Instant::now() + Duration::from_secs(15))?;
     let prior = observe()?;
+    image.readback(
+        &factory::canonical_source(&prior),
+        overlay_generation,
+        overlay_shared.as_ref(),
+    )?;
+    record(
+        &root,
+        "overlay-confirmed.json",
+        &json!({"kernelSha256":prior.digest()?}),
+    )?;
     let mut mapping = BTreeMap::new();
     ensure!(
         cold.rules.keys().eq(prior.rules.keys()),
