@@ -154,7 +154,10 @@ async fn run() -> Result<()> {
         );
         println!(
             "{}",
-            nm::maintenance_state(Path::new("/var/lib/kura-management-agent-runtime"))?
+            nm::maintenance_state(
+                Path::new("/var/lib/kura-management-agent-runtime"),
+                unsafe { libc::getegid() },
+            )?
         );
         return Ok(());
     }

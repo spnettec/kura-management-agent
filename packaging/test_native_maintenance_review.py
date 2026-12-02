@@ -80,11 +80,35 @@ class NativeMaintenanceReviewTests(unittest.TestCase):
             writer.mkdir(mode=0o700)
             self.assertEqual(native.MaintenanceReview.nm_state(business, {}),
                              {'networkManager': 'PENDING', 'nmOwnership': 'SETTLED'})
-            inspect.assert_called_once_with(b'paired')
+            inspect.assert_called_once_with(b'paired', {})
             image.assert_called_with(None, None, {})
             inspect.return_value = {}
             self.assertEqual(native.MaintenanceReview.nm_state(business, {}),
                              {'networkManager': 'UNVERIFIED', 'nmOwnership': 'UNVERIFIED'})
+
+    @unittest.skipUnless(os.geteuid() == 0, 'Root-owned native writer fixture required')
+    def test_writer_uses_its_original_lock_group_and_refuses_replacement(self):
+        writer = self.setup.path('/var/lib/kura-management-nm-writer')
+        writer.mkdir(mode=0o700)
+        lock = writer / 'system-change.lock'
+        lock.touch(mode=0o600)
+        os.chown(lock, 0, 918)
+        business = native.RetainedBusiness(native.SourceUpdate(self.review.profile))
+        identity = {'gid': 918}
+        with patch.object(business, 'execute_inspector', return_value={'nmOwnership': 'SETTLED'}) as run:
+            self.assertEqual(business.inspect_writer(b'paired', identity), {'nmOwnership': 'SETTLED'})
+            run.assert_called_once_with(b'paired', ['--regid=918', '--clear-groups'],
+                                        'inspect-native-nm-writer-maintenance')
+            with self.assertRaisesRegex(RuntimeError, 'Unsafe original NM writer'):
+                business.inspect_writer(b'paired', {'gid': 919})
+            def replace(*args):
+                lock.rename(writer / 'original.lock')
+                lock.touch(mode=0o600)
+                os.chown(lock, 0, 918)
+                return {}
+            run.side_effect = replace
+            with self.assertRaisesRegex(RuntimeError, 'lock changed'):
+                business.inspect_writer(b'paired', identity)
 
     def test_unverified_execution_database_cannot_look_empty(self):
         with patch.object(native.RetainedBusiness, 'inspect', side_effect=RuntimeError('copy changed')):

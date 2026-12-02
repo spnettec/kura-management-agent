@@ -3505,7 +3505,7 @@ mod tests {
     fn maintenance_uses_the_original_nm_journal_and_terminal_receipt() {
         let mut fixture = Fixture::new(&["eth0"], &[("eth0", 4, 3)]);
         let root = fixture.root.clone();
-        let read = || super::super::maintenance_state(&root).unwrap();
+        let read = || super::super::maintenance_state(&root, unsafe { libc::getegid() }).unwrap();
         assert_eq!(read()["networkManager"], "ABSENT");
         let plan = fixture.prepare(None).unwrap();
         assert_eq!(read()["networkManager"], "PENDING");

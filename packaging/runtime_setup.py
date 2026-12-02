@@ -3771,9 +3771,29 @@ class RetainedBusiness:
         account = ['--reuid=' + str(identity['uid']), '--regid=' + str(identity['gid']), '--groups=' + groups]
         return self.execute_inspector(image, account, *arguments)
 
-    def inspect_writer(self, image):
-        return self.execute_inspector(image, [],
-            'inspect-native-nm-writer-maintenance')
+    def inspect_writer(self, image, identity):
+        writer = '/var/lib/kura-management-nm-writer'
+        self.profile.directory(writer, 0, 0, 0o700)
+        lock = self.legacy.path(writer + '/system-change.lock')
+
+        def binding():
+            try:
+                value = lock.lstat()
+            except FileNotFoundError:
+                return None
+            if (not stat.S_ISREG(value.st_mode) or stat.S_IMODE(value.st_mode) != 0o600
+                    or value.st_nlink != 1 or value.st_uid != 0
+                    or value.st_gid not in (0, identity['gid'])):
+                raise RuntimeError('Unsafe original NM writer maintenance lock')
+            return (value.st_dev, value.st_ino, value.st_gid, value.st_ctime_ns)
+
+        before = binding()
+        group = before[2] if before is not None else 0
+        report = self.execute_inspector(image, ['--regid=' + str(group), '--clear-groups'],
+                                        'inspect-native-nm-writer-maintenance')
+        if binding() != before:
+            raise RuntimeError('Original NM writer lock changed during maintenance inspection')
+        return report
 
     def execute_inspector(self, image, account, *arguments):
         self.profile.asset('/usr/bin/setpriv',0o755,2*1024*1024)
@@ -3968,7 +3988,7 @@ class MaintenanceReview:
             native = validated(business.execute_reader(image, descriptor, 'inspect-native-nm-maintenance'))
             if not os.path.lexists(business.legacy.path('/var/lib/kura-management-nm-writer')):
                 return native
-            writer = validated(business.inspect_writer(image))
+            writer = validated(business.inspect_writer(image, descriptor))
             priority = ('ABSENT', 'SETTLED', 'PENDING', 'UNVERIFIED')
             return {name: max((native[name], writer[name]), key=priority.index) for name in native}
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):

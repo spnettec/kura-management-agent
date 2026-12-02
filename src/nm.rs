@@ -28,7 +28,7 @@ const BUS_PATH: &str = "/org/freedesktop/DBus";
 /// Public maintenance categories, with admission decided by the original
 /// journal readers. This path has no bus client and cannot settle a transaction.
 #[cfg(target_os = "linux")]
-pub(crate) fn maintenance_state(root: &Path) -> Result<Value> {
+pub(crate) fn maintenance_state(root: &Path, root_gid: u32) -> Result<Value> {
     use std::{fs::symlink_metadata, io::ErrorKind, os::unix::fs::MetadataExt};
 
     let metadata = symlink_metadata(root)?;
@@ -36,7 +36,7 @@ pub(crate) fn maintenance_state(root: &Path) -> Result<Value> {
         metadata.is_dir()
             && metadata.mode() & 0o7777 == 0o700
             && metadata.uid() == unsafe { libc::geteuid() }
-            && metadata.gid() == unsafe { libc::getegid() },
+            && metadata.gid() == root_gid,
         "FORBIDDEN: original native state directory required"
     );
     let present = |name: &str| match symlink_metadata(root.join(name)) {

@@ -226,7 +226,9 @@ pub(crate) fn maintenance() -> Result<Value> {
     );
     match writer_root()? {
         Some(root) => {
-            let mut status = super::maintenance_state(root)?;
+            // Provisioning keeps the gateway Root root:root. The fixed
+            // inspector runs in the original writer's group for its records.
+            let mut status = super::maintenance_state(root, 0)?;
             if crate::firewall::admit_boot_restore(root).is_err() {
                 status["nmOwnership"] = json!("PENDING");
             }
