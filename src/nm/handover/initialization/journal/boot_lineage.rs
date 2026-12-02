@@ -37,7 +37,8 @@ impl Binding {
         let file = BoundFile::open(&receipt_path(root, self.boot_id), RECEIPT_LIMIT)?;
         ensure!(file.marker()? == self.receipt, "CONFLICT: imported boot lineage receipt was replaced");
         let proof = crate::firewall::decode_imported_receipt(root, self.boot_id, &file.bytes)?;
-        let current = BootImage::new(parent)?.rebound(&proof, &self.receipt.sha256)?;
+        let current = BootImage::with_automatic_nat(parent, proof.automatic_nat.clone())?
+            .rebound(&proof, &self.receipt.sha256)?;
         file.verify_binding()?;
         Ok(current)
     }
@@ -89,7 +90,7 @@ pub(in crate::nm::handover::initialization) fn adopt(
         ensure!(current.head == base, "CONFLICT: imported boot rebind predecessor differs");
     }
     let receipt_marker = receipt_file.marker()?;
-    let image = BootImage::new(parent)?;
+    let image = BootImage::with_automatic_nat(parent, receipt.automatic_nat.clone())?;
     let rebound = image.rebound(&receipt, &receipt_marker.sha256)?;
     ensure!(image.readback(&observe()?, receipt.expected_generation, receipt.shared.as_ref())? == receipt.readback,
         "CONFLICT: live kernel differs from the exact imported boot receipt");

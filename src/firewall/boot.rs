@@ -3,6 +3,7 @@
 
 use super::{Confirmed, Firewall, LIMIT, State, TABLE, VersionedCandidate, durable, model};
 use crate::nm::handover::initialization::SharedRestore;
+use crate::nm::ownership::AutomaticNatBoot;
 use crate::system_change::Guard;
 #[cfg(test)]
 use crate::system_change::Subsystem;
@@ -53,6 +54,8 @@ struct ImportedIntent {
     expected_generation: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shared: Option<SharedRestore>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automatic_nat: Option<AutomaticNatBoot>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -126,6 +129,7 @@ pub(crate) struct ImportedBootReceipt {
     pub image_sha256: String,
     pub expected_generation: u32,
     pub shared: Option<SharedRestore>,
+    pub automatic_nat: Option<AutomaticNatBoot>,
     pub readback: Value,
 }
 
@@ -143,6 +147,7 @@ pub(crate) fn decode_imported_receipt(root: &Path, id: Uuid, raw: &[u8]) -> Resu
         revision: scope.revision, initialization_sha256: imported.initialization_receipt_sha256,
         image_sha256: imported.image_sha256, expected_generation: imported.expected_generation,
         shared: imported.shared,
+        automatic_nat: imported.automatic_nat,
         readback: receipt.native_readback.context("CONFLICT: imported boot readback missing")?,
     })
 }
@@ -171,12 +176,16 @@ impl Intent {
                 && metadata.ino() == self.scope.root_inode,
             "FORBIDDEN: original firewall restore belongs to another Root"
         );
+        if let Some(authority) = self.imported.as_ref().and_then(|imported| imported.automatic_nat.as_ref()) {
+            authority.require_original(root, &self.scope.owner_lease_sha256)?;
+        }
         Ok(())
     }
 
     fn validate(&self) -> Result<()> {
         ensure!(
             self.schema_version == match &self.imported {
+                Some(restore) if restore.automatic_nat.is_some() => 4,
                 Some(restore) if restore.shared.is_some() => 3,
                 Some(_) => 2,
                 None => 1,

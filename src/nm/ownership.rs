@@ -6,7 +6,7 @@ use std::{fs, os::unix::fs::MetadataExt};
 
 const LIMIT: u64 = 1 << 20;
 
-#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(super) struct Record {
     schema_version: u8,
@@ -52,9 +52,13 @@ fn proof(root: &Path, active: &str, archived: &str) -> Result<Vec<u8>> {
 }
 
 fn load(root: &Path) -> Result<Option<Record>> {
-    let Some(record) = raw(root)? else {
-        return Ok(None);
-    };
+    raw(root)?.map(|record| {
+        require_record(root, &record)?;
+        Ok(record)
+    }).transpose()
+}
+
+fn require_record(root: &Path, record: &Record) -> Result<transaction::Journal> {
     ensure!(
         record.schema_version == 1
             && !record.operation_id.is_nil()
@@ -118,6 +122,7 @@ fn load(root: &Path) -> Result<Option<Record>> {
             && header.nm_identity == journal.nm_identity
             && header.nat_before == journal.nat_before
             && header.role_binding == journal.role_binding
+            && header.delegation_binding == journal.delegation_binding
             && header.nm_identity.is_some(),
         "CONFLICT: NAT original source binding"
     );
@@ -158,7 +163,65 @@ fn load(root: &Path) -> Result<Option<Record>> {
             == Some(&serde_json::to_value(&record.nat)?),
         "CONFLICT: NAT original target proof missing"
     );
-    Ok(Some(record))
+    Ok(journal)
+}
+
+/// Authority copied into an immutable boot intent. Replaying a historical
+/// boot receipt verifies its own archived NM decision, not today's pointer.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub(crate) struct AutomaticNatBoot(Record);
+
+impl AutomaticNatBoot {
+    pub(crate) fn capture(root: &Path, owner: &str) -> Result<Option<Self>> {
+        raw(root)?.map(|record| {
+            let authority = Self(record);
+            authority.require_original(root, owner)?;
+            Ok(authority)
+        }).transpose()
+    }
+
+    pub(crate) fn require_original(&self, root: &Path, owner: &str) -> Result<()> {
+        let journal = require_record(root, &self.0)?;
+        let binding = journal.delegation_binding.as_ref()
+            .context("CONFLICT: NAT boot receipt lacks an original delegation")?;
+        binding.validate()?;
+        ensure!(binding.lease_hash() == owner, "CONFLICT: NAT boot receipt belongs to another owner lease");
+        Ok(())
+    }
+
+    pub(crate) fn needs_forwarding(&self) -> bool {
+        self.0.nat.is_some()
+    }
+
+    pub(crate) fn commands(&self) -> Result<Vec<Value>> {
+        self.0.nat.as_ref().map(NatSet::boot_commands).transpose().map(Option::unwrap_or_default)
+    }
+
+    pub(crate) fn require_kernel(&self, entries: Vec<Value>) -> Result<()> {
+        let observed = parse_kernel_nat(entries)?;
+        ensure!(settlement::nat_equal(observed.as_ref(), self.0.nat.as_ref()),
+            "CONFLICT: automatic NAT boot readback differs from its original decision");
+        Ok(())
+    }
+}
+
+pub(in crate::nm) fn is_automatic_nat_object(entry: &Value) -> bool {
+    entry.as_object().is_some_and(|object| object.iter().any(|(kind, value)| {
+        value["family"] == "inet" && if kind == "table" {
+            value["name"] == NAT_TABLE
+        } else {
+            value["table"] == NAT_TABLE
+        }
+    }))
+}
+
+pub(in crate::nm) fn parse_kernel_nat(entries: Vec<Value>) -> Result<Option<NatSet>> {
+    if entries.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(settlement::parse_nat(&json!({"nftables":entries}))?))
+    }
 }
 
 fn baseline(value: &Value) -> Result<(Option<NatSet>, Option<Record>)> {

@@ -151,6 +151,7 @@ pub(super) struct Binding {
 impl Binding {
     pub(in crate::nm) fn operation(&self)->uuid::Uuid {self.operation_id}
     pub(in crate::nm) fn plan_hash(&self)->&str {&self.plan_sha256}
+    pub(in crate::nm) fn lease_hash(&self)->&str {&self.lease_sha256}
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(!self.operation_id.is_nil() && hex(&self.plan_sha256,64) && hex(&self.lease_sha256,64),
             "CONFLICT: invalid delegation binding");Ok(())

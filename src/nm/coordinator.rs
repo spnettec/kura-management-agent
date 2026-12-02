@@ -17,7 +17,7 @@ pub(in crate::nm) mod imported;
 mod live_lock_tests;
 
 pub(super) const NAT_TABLE: &str = "yofc_nm";
-const NAT_COMMENT: &str = "yofc nm auto";
+pub(super) const NAT_COMMENT: &str = "yofc nm auto";
 const MANAGER: &str = NAME;
 const LIMIT: u64 = 1 << 20;
 const PROFILE_ACTION: &str = "profile";

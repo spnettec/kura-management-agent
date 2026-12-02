@@ -227,7 +227,8 @@ pub(crate) fn imported_boot_source(root: &Path) -> Result<(String, BootImage)> {
         }
         None => journal::initial(&document, &origin, &source)?,
     };
-    let image = BootImage::new(current)?;
+    let automatic_nat = crate::nm::ownership::AutomaticNatBoot::capture(root, &owner)?;
+    let image = BootImage::with_automatic_nat(current, automatic_nat)?;
     file.verify_binding()?;
     ensure!(owner == store.firewall_boot_lease(5, "FORBIDDEN: complete imported paired owner lease required")?,
         "CONFLICT: original imported lease changed during boot planning");

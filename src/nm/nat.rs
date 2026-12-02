@@ -2,7 +2,7 @@
 use super::*;
 use super::roles::NatPair;
 use std::collections::BTreeSet;
-#[derive(Clone,Deserialize,Serialize,PartialEq,Eq)]
+#[derive(Clone,Debug,Deserialize,Serialize,PartialEq,Eq)]
 #[serde(untagged,deny_unknown_fields)]
 pub(super) enum NatSet {
     Legacy {wan:String,lan:Vec<String>},
@@ -37,6 +37,23 @@ impl NatSet {
         let mut text=String::from("destroy table inet yofc_nm\ntable inet yofc_nm {\n  chain postrouting {\n    type nat hook postrouting priority srcnat; policy accept;\n");
         for pair in self.pairs()? {text.push_str(&format!("    iifname \"{}\" oifname \"{}\" masquerade comment \"yofc nm auto\"\n",pair.lan,pair.wan));}
         text.push_str("  }\n}\n");Ok(text)
+    }
+
+    pub(super) fn boot_commands(&self) -> Result<Vec<Value>> {
+        let mut commands = vec![
+            json!({"create":{"table":{"family":"inet","name":super::coordinator::NAT_TABLE}}}),
+            json!({"add":{"chain":{"family":"inet","table":super::coordinator::NAT_TABLE,
+                "name":"postrouting","type":"nat","hook":"postrouting","prio":100,"policy":"accept"}}}),
+        ];
+        for pair in self.pairs()? {
+            commands.push(json!({"add":{"rule":{"family":"inet","table":super::coordinator::NAT_TABLE,
+                "chain":"postrouting","comment":super::coordinator::NAT_COMMENT,"expr":[
+                    {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":pair.lan}},
+                    {"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":pair.wan}},
+                    {"masquerade":null}
+                ]}}}));
+        }
+        Ok(commands)
     }
 }
 #[cfg(test)]

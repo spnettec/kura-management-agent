@@ -1,6 +1,7 @@
 //! Check that the acknowledged imported snapshot contains a complete restore
 //! image. A new boot uses typed rules and never creates old transfer receipts.
 use super::*;
+use crate::nm::ownership::{self, AutomaticNatBoot};
 mod shared;
 mod independent;
 pub(crate) use independent::PublishedBaseline;
@@ -163,25 +164,47 @@ pub(crate) struct BootImage {
     source: CurrentSource,
     image: Image,
     image_sha256: String,
+    automatic_nat: Option<AutomaticNatBoot>,
 }
 
 impl BootImage {
+    #[cfg(test)]
     pub(in crate::nm) fn new(source: CurrentSource) -> Result<Self> {
+        Self::with_automatic_nat(source, None)
+    }
+
+    pub(in crate::nm) fn with_automatic_nat(
+        mut source: CurrentSource, automatic_nat: Option<AutomaticNatBoot>,
+    ) -> Result<Self> {
+        // The imported firewall and the NM coordinator have independent
+        // decision histories. Only a checked NM decision authorizes treating
+        // the previous typed automatic NAT view as a separate boot overlay.
+        if automatic_nat.is_some() {
+            let canonical = factory::canonical_source(&source.snapshot);
+            ownership::parse_kernel_nat(automatic_nat_entries(&canonical)?)?;
+            remove_automatic_nat(&mut source.snapshot);
+        }
         let image = Image::new(&source)?;
         // Keep the original exclusive image digest for existing receipts.
         let image_sha256 = if image.shared {
             digest(&json!({"kind":"shared","source":source.receipt,"managedImage":image.commands}))?
         } else { digest(&json!(image.commands))? };
-        Ok(Self { source, image, image_sha256 })
+        let image_sha256 = match &automatic_nat {
+            Some(authority) => digest(&json!({"importedImage":image_sha256,"automaticNat":authority}))?,
+            None => image_sha256,
+        };
+        Ok(Self { source, image, image_sha256, automatic_nat })
     }
 
     pub(crate) fn revision(&self) -> u64 { self.source.revision }
     pub(crate) fn source_sha256(&self) -> &str { &self.source.receipt }
     pub(crate) fn initialization_sha256(&self) -> &str { &self.source.anchor }
     pub(crate) fn image_sha256(&self) -> &str { &self.image_sha256 }
+    pub(crate) fn automatic_nat(&self) -> Option<&AutomaticNatBoot> { self.automatic_nat.as_ref() }
 
     pub(crate) fn forwarding_families(&self) -> Result<(bool, bool)> {
-        crate::firewall::original_forwarding_families(&self.source.policy)
+        let (ipv4, ipv6) = crate::firewall::original_forwarding_families(&self.source.policy)?;
+        Ok((ipv4 || self.automatic_nat.as_ref().is_some_and(AutomaticNatBoot::needs_forwarding), ipv6))
     }
 
     pub(crate) fn require_new_epoch(&self, boot: uuid::Uuid, device: u64, inode: u64) -> Result<()> {
@@ -197,7 +220,7 @@ impl BootImage {
     pub(crate) fn prepare(&self, observed: &Value) -> Result<PreparedBoot> {
         let observed = Snapshot::read(observed)?;
         let generation = observed.generation.context("CONFLICT: imported boot generation missing")?;
-        let (batch, shared) = if self.image.shared {
+        let (mut batch, shared) = if self.image.shared {
             let batch = self.image.shared_batch(&self.source.snapshot, &observed)?;
             let proof = SharedRestore { baseline_sha256: observed.digest()?, batch_sha256: digest(&batch)? };
             (batch, Some(proof))
@@ -206,6 +229,10 @@ impl BootImage {
                 "FORBIDDEN: exclusive imported boot requires an empty network namespace");
             (self.image.batch(generation), None)
         };
+        if let Some(authority) = &self.automatic_nat {
+            batch["nftables"].as_array_mut().context("CONFLICT: imported batch commands")?
+                .extend(authority.commands()?);
+        }
         raw::writer::encode(&batch)?;
         Ok(PreparedBoot { batch, generation, shared })
     }
@@ -218,10 +245,14 @@ impl BootImage {
     fn check_restored(&self, observed: &Value, generation: u32, shared: Option<&SharedRestore>) -> Result<(Value, CurrentSource)> {
         let mut rebound = self.source.clone();
         let canonical = canonical_source(observed)?;
-        let observed = Snapshot::read(&canonical)?;
+        let mut observed = Snapshot::read(&canonical)?;
         ensure!(observed.generation == Some(next_generation(generation)),
             "CONFLICT: imported boot readback is outside its committed generation");
         ensure!(self.image.shared == shared.is_some(), "CONFLICT: imported boot receipt restore mode differs from its parent");
+        if let Some(authority) = &self.automatic_nat {
+            authority.require_kernel(automatic_nat_entries(&canonical)?)?;
+            remove_automatic_nat(&mut observed);
+        }
         rebound.selected = if let Some(shared) = shared {
             self.image.shared_readback(&self.source.snapshot, &observed, generation, shared)?
         } else {
@@ -238,13 +269,18 @@ impl BootImage {
         } else {
             rebound.require_model()?;
         }
+        if self.automatic_nat.is_some() {
+            // Keep the full acknowledged kernel view in the current lineage.
+            rebound.snapshot = Snapshot::read(&canonical)?;
+        }
         Ok((canonical, rebound))
     }
 
     pub(in crate::nm) fn rebound(&self, receipt: &crate::firewall::ImportedBootReceipt, receipt_sha256: &str) -> Result<CurrentSource> {
         ensure!(self.initialization_sha256() == receipt.initialization_sha256
             && self.source_sha256() == receipt.source_sha256 && self.revision() == receipt.revision
-            && self.image_sha256() == receipt.image_sha256 && hex(receipt_sha256, 64),
+            && self.image_sha256() == receipt.image_sha256 && hex(receipt_sha256, 64)
+            && self.automatic_nat == receipt.automatic_nat,
             "CONFLICT: imported boot receipt differs from its settled parent policy");
         self.require_new_epoch(receipt.boot_id, receipt.net_device, receipt.net_inode)?;
         let (_, mut current) = self.check_restored(&receipt.readback, receipt.expected_generation, receipt.shared.as_ref())?;
@@ -265,6 +301,19 @@ impl BootImage {
             "chains":self.image.chain_count,"rules":self.image.rule_count,"wirePreflightBytes":wire.len(),"dispatched":false,
             "requiresExternalBaseline":self.image.shared,"foreignRules":self.image.foreign_rule_count}))
     }
+}
+
+fn automatic_nat_entries(value: &Value) -> Result<Vec<Value>> {
+    Ok(value["nftables"].as_array().context("CONFLICT: boot ruleset entries")?.iter()
+        .filter(|entry| ownership::is_automatic_nat_object(entry)).cloned().collect())
+}
+
+fn remove_automatic_nat(snapshot: &mut Snapshot) {
+    let owns_table = |chain: &Chain| chain.family == "inet" && chain.table == crate::nm::coordinator::NAT_TABLE;
+    snapshot.objects.retain(|entry| !ownership::is_automatic_nat_object(entry));
+    snapshot.rules.retain(|chain, _| !owns_table(chain));
+    snapshot.fingerprints.retain(|(chain, _), _| !owns_table(chain));
+    snapshot.payloads.retain(|(chain, _), _| !owns_table(chain));
 }
 
 pub(crate) fn validate_boot_readback(readback: &Value, generation: u32) -> Result<()> {
@@ -304,6 +353,37 @@ mod tests {
         assert!(!commands.contains("yofc_fwt_") && !commands.contains("yofc-t-") && !commands.contains("handle"));
         assert_eq!(image.commands.iter().filter(|v| v["add"]["chain"]["type"] == "route").count(), 2);
         assert_eq!(current.review_boot().unwrap(), review);
+    }
+
+    #[test]
+    fn confirmed_automatic_nat_uses_create_only_commands_in_the_imported_boot_generation() {
+        let source = current(false, false);
+        let empty = json!({"kernelGeneration":9,"nftables":[],"ruleFingerprints":[]});
+        let authority: AutomaticNatBoot = serde_json::from_value(json!({
+            "schemaVersion":1, "operationId":"11111111-1111-4111-8111-111111111111",
+            "receiptSha256":"a".repeat(64), "nat":{"wan":"wan0","lan":["lan0"]}
+        })).unwrap();
+        let base = BootImage::new(source.clone()).unwrap();
+        let image = BootImage::with_automatic_nat(source, Some(authority.clone())).unwrap();
+        let previous = base.prepare(&empty).unwrap();
+        let prepared = image.prepare(&empty).unwrap();
+        assert_ne!(base.image_sha256(), image.image_sha256());
+        assert_eq!(image.forwarding_families().unwrap().0, true);
+        assert_eq!(previous.generation, prepared.generation);
+        let original = previous.batch["nftables"].as_array().unwrap();
+        let expanded = prepared.batch["nftables"].as_array().unwrap();
+        assert_eq!(&expanded[..original.len()], original);
+        assert_eq!(expanded.len(), original.len() + 3);
+        assert_eq!(expanded[original.len()]["create"]["table"]["name"], "yofc_nm");
+        let mut observed_nat: Vec<_> = expanded[original.len()..].iter().map(|command|
+            command.as_object().unwrap().values().next().unwrap().clone()).collect();
+        authority.require_kernel(observed_nat.clone()).unwrap();
+        assert!(authority.require_kernel(Vec::new()).is_err());
+        observed_nat[2]["rule"]["expr"][0]["match"]["right"] = json!("foreign");
+        assert!(authority.require_kernel(observed_nat).is_err());
+        let occupied = json!({"kernelGeneration":9,"nftables":[
+            {"table":{"family":"inet","name":"yofc_nm","handle":91}}],"ruleFingerprints":[]});
+        assert!(image.prepare(&occupied).is_err());
     }
 
     #[test]

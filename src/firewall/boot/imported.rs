@@ -42,7 +42,7 @@ fn restore_under_guard(
     let completion = receipt_path(&path, boot_id);
     let metadata = fs::symlink_metadata(root)?;
     let intent = |generation, shared: Option<SharedRestore>| Intent {
-        schema_version: if shared.is_some() { 3 } else { 2 },
+        schema_version: if image.automatic_nat().is_some() { 4 } else if shared.is_some() { 3 } else { 2 },
         boot_id,
         scope: Scope {
             root_device: metadata.dev(), root_inode: metadata.ino(), net_device, net_inode,
@@ -54,6 +54,7 @@ fn restore_under_guard(
             image_sha256: image.image_sha256().into(),
             expected_generation: generation,
             shared,
+            automatic_nat: image.automatic_nat().cloned(),
         }),
     };
 
