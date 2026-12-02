@@ -3720,6 +3720,10 @@ class RetainedBusiness:
         finally:os.close(fd)
 
     def execute(self,image,directory,identity,initialization):
+        return self.execute_reader(image, identity, 'inspect-retained-state',
+                                   '--initialization-id', initialization, '--directory', str(directory))
+
+    def execute_reader(self, image, identity, *arguments):
         self.profile.asset('/usr/bin/setpriv',0o755,2*1024*1024)
         if not hasattr(os,'memfd_create'):
             raise RuntimeError('Retained source inspection requires the explicit Linux native profile')
@@ -3731,7 +3735,7 @@ class RetainedBusiness:
             groups=','.join(str(n) for n in sorted({identity['gid'],identity['readerGid']}))
             command=['/usr/bin/setpriv','--reuid='+str(identity['uid']),'--regid='+str(identity['gid']),
                 '--groups='+groups,'--bounding-set=-all','--inh-caps=-all','--ambient-caps=-all','--no-new-privs',
-                '/proc/self/fd/'+str(fd),'inspect-retained-state','--initialization-id',initialization,'--directory',str(directory)]
+                '/proc/self/fd/'+str(fd), *arguments]
             result=subprocess.run(command,pass_fds=[fd],cwd='/',env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LANG':'C.UTF-8'},
                                   capture_output=True,timeout=40)
             if result.returncode or len(result.stdout)>16384 or len(result.stderr)>8192:
@@ -3862,6 +3866,8 @@ class MaintenanceReview:
     def inspect(self):
         descriptor, initial = self.profile.namespace()
         pending, records = self.state(descriptor)
+        business = RetainedBusiness(SourceUpdate(self.profile))
+        nm = self.nm_state(business, descriptor)
         identity = None
         if records['identity'] is not None:
             receipt = self.document(records['identity'])
@@ -3885,19 +3891,32 @@ class MaintenanceReview:
                 raise RuntimeError('Unverified gateway remote decision')
         executions = None
         try:
-            report = RetainedBusiness(SourceUpdate(self.profile)).inspect(None, None, descriptor, initial['operationId'])
+            report = business.inspect(None, None, descriptor, initial['operationId'])
             executions = report['inventory']['executionStates']
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             # The live database may change while creating its read-only copy.
             pass
-        if (pending, records) != self.state(descriptor):
+        if (pending, records) != self.state(descriptor) or self.nm_state(business, descriptor) != nm:
             raise RuntimeError('Gateway maintenance state changed during review')
         current_descriptor, current_initial = self.profile.namespace()
         if (descriptor, initial) != (current_descriptor, current_initial):
             raise RuntimeError('Gateway installation changed during maintenance review')
         return {'schemaVersion': 1, 'initializationId': initial['operationId'],
                 'identity': identity, 'remoteEnabled': remote,
-                'transactions': pending, 'executions': executions}
+                'transactions': {**pending, **nm}, 'executions': executions}
+
+    @staticmethod
+    def nm_state(business, descriptor):
+        unverified = {'networkManager': 'UNVERIFIED', 'nmOwnership': 'UNVERIFIED'}
+        try:
+            image = business.image(None, None, descriptor)
+            value = business.execute_reader(image, descriptor, 'inspect-native-nm-maintenance')
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            return unverified
+        if (not isinstance(value, dict) or value.keys() != unverified.keys()
+                or any(state not in ('ABSENT', 'SETTLED', 'PENDING', 'UNVERIFIED') for state in value.values())):
+            return unverified
+        return value
 
 
 class RetainedRemoval:

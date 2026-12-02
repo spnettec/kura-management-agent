@@ -111,6 +111,20 @@ async fn run() -> Result<()> {
         println!("{}", serde_json::to_string(&report)?);
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    if args.get(1).map(String::as_str) == Some("inspect-native-nm-maintenance") {
+        ensure!(
+            args.len() == 2
+                && unsafe { libc::geteuid() } != 0
+                && unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) } == 1,
+            "FORBIDDEN: use the paired unprivileged native inspection"
+        );
+        println!(
+            "{}",
+            nm::maintenance_state(Path::new("/var/lib/kura-management-agent-runtime"))?
+        );
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("initialize-native-state") {
         ensure!(
             args.len() == 4 && args[2] == "--operation-id",

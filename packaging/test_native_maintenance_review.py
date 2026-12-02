@@ -25,6 +25,10 @@ class NativeMaintenanceReviewTests(unittest.TestCase):
         namespace = patch.object(profile, 'namespace', return_value=(descriptor, {'operationId': self.initialization}))
         namespace.start()
         self.addCleanup(namespace.stop)
+        nm = patch.object(self.review, 'nm_state',
+                          return_value={'networkManager': 'ABSENT', 'nmOwnership': 'ABSENT'})
+        self.nm = nm.start()
+        self.addCleanup(nm.stop)
 
     def record(self, path, value):
         target = self.state / path
@@ -53,6 +57,15 @@ class NativeMaintenanceReviewTests(unittest.TestCase):
         self.assertEqual(value['transactions']['renewal'], 'PENDING')
         self.assertEqual(value['transactions']['firewall'], 'ABSENT')
         self.assertNotIn('never project', json.dumps(value))
+
+    def test_original_nm_blockers_are_in_the_public_review(self):
+        self.nm.return_value = {'networkManager': 'PENDING', 'nmOwnership': 'UNVERIFIED'}
+        with patch.object(native.RetainedBusiness, 'inspect',
+                          return_value={'inventory': {'executionStates': {}}}):
+            value = self.review.inspect()
+        self.assertEqual(value['transactions']['networkManager'], 'PENDING')
+        self.assertEqual(value['transactions']['nmOwnership'], 'UNVERIFIED')
+        self.assertEqual(value['transactions']['network'], 'ABSENT')
 
     def test_unverified_execution_database_cannot_look_empty(self):
         with patch.object(native.RetainedBusiness, 'inspect', side_effect=RuntimeError('copy changed')):

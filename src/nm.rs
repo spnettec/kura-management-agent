@@ -24,6 +24,46 @@ const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const DBUS: &str = "org.freedesktop.DBus";
 const BUS_PATH: &str = "/org/freedesktop/DBus";
 
+/// Public maintenance categories, with admission decided by the original
+/// journal readers. This path has no bus client and cannot settle a transaction.
+#[cfg(target_os = "linux")]
+pub(crate) fn maintenance_state(root: &Path) -> Result<Value> {
+    use std::{fs::symlink_metadata, io::ErrorKind, os::unix::fs::MetadataExt};
+
+    let metadata = symlink_metadata(root)?;
+    ensure!(
+        metadata.is_dir()
+            && metadata.mode() & 0o7777 == 0o700
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.gid() == unsafe { libc::getegid() },
+        "FORBIDDEN: original native state directory required"
+    );
+    let present = |name: &str| match symlink_metadata(root.join(name)) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    };
+    let nm = present("nm")?;
+    let ownership = present("nm-ownership")? || present("nm-template")?;
+    if !nm && !ownership {
+        return Ok(json!({"networkManager":"ABSENT","nmOwnership":"ABSENT"}));
+    }
+    let guard = crate::system_change::Guard::observe_existing_shared_for(root, Duration::from_millis(25));
+    if guard.is_err() {
+        return Ok(json!({"networkManager":"UNVERIFIED","nmOwnership":"UNVERIFIED"}));
+    }
+    let classify = |exists: bool, admitted: Result<bool>| match admitted {
+        Ok(true) if exists => "SETTLED",
+        Ok(true) => "ABSENT",
+        Ok(false) => "PENDING",
+        Err(_) => "UNVERIFIED",
+    };
+    Ok(json!({
+        "networkManager":classify(nm, transaction::admission(root)),
+        "nmOwnership":classify(ownership, handover::admission(root))
+    }))
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct Config {

@@ -3430,6 +3430,45 @@ mod tests {
         assert!(error.to_string().starts_with("OUTCOME_UNKNOWN"), "{error}");
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn maintenance_uses_the_original_nm_journal_and_terminal_receipt() {
+        let mut fixture = Fixture::new(&["eth0"], &[("eth0", 4, 3)]);
+        let root = fixture.root.clone();
+        let read = || super::super::maintenance_state(&root).unwrap();
+        assert_eq!(read()["networkManager"], "ABSENT");
+        let plan = fixture.prepare(None).unwrap();
+        assert_eq!(read()["networkManager"], "PENDING");
+        assert_eq!(read()["nmOwnership"], "ABSENT");
+        assert_eq!(fixture.call_count("CheckpointCreate"), 0);
+        assert_eq!(fixture.call_count("Update2"), 0);
+        if let Some(output) = std::env::var_os("KURA_NM_MAINTENANCE_TEST_OUTPUT") {
+            // Optional acceptance export of an isolated test-generated plan.
+            // Contains a test-only token and stays under the private run directory.
+            let target = PathBuf::from(output);
+            crate::durable::directory(&target).unwrap();
+            crate::durable::directory(&target.join("intents")).unwrap();
+            let leaf = format!("{}.json", plan["operationId"].as_str().unwrap());
+            for relative in [PathBuf::from("transaction.json"), PathBuf::from("intents").join(leaf)] {
+                let raw = crate::durable::read(&fixture.root.join("nm").join(&relative), 1 << 20).unwrap().0;
+                crate::durable::publish_new(&target.join(relative), &raw, crate::durable::FileMetadata::private()).unwrap();
+            }
+        }
+        fixture.apply().unwrap();
+        assert_eq!(read()["networkManager"], "PENDING");
+        fixture.observe();
+        fixture.observe();
+        let token = plan["token"].as_str().unwrap();
+        assert_eq!(fixture.engine.rollback(json!({"token":token})).unwrap()["state"], "ROLLED_BACK");
+        assert_eq!(read()["networkManager"], "SETTLED");
+        let receipt = fixture.engine.receipt_path(fixture.journal().operation_id);
+        let retained = receipt.with_extension("held");
+        std::fs::rename(&receipt, &retained).unwrap();
+        assert_eq!(read()["networkManager"], "UNVERIFIED");
+        std::fs::rename(&retained, &receipt).unwrap();
+        assert_eq!(read()["networkManager"], "SETTLED");
+    }
+
     #[test]
     fn apply_uses_checkpoint_version_id_cas_reapply_and_composes_nat() {
         let mut f = Fixture::new(&["eth0", "eth1"], &[("eth0", 4, 3), ("eth1", 5, 4)]);
