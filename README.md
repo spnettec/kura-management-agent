@@ -70,6 +70,21 @@ python3 packaging/build.py nm-observer-deb --version <native-agent-version> \
 
 Agent 的本机管理 socket 使用 `network.nm.inspect` 查询实际来源。`network.nm.preview` 使用这一来源的 `sourceDigest` 和类型化提案做只读预览。预览要求受支持的持久有线连接。此配套包提供固定系统 D-Bus 的查读和预览。系统 NetworkManager 继续管理接口和配置。独立移除会停用 socket，保留管理员录入的接口范围。
 
+### Native Agent 接管围栏
+
+正式 `native-nonroot-v1` 现场由本机 Root 通过 `network.nm.writer.handover` 预览并准备原号。确认接管状态为 `PREPARED`，且原 Agent 与 Kura Main 注册仍有效后，用 writer 单元的固定主组 `kura-management` 发布围栏。先读回原号，发布一次后再读回。
+
+```sh
+sudo /usr/sbin/runuser --user root --group kura-management -- \
+  /usr/bin/yofc-management-agent observe-native-nm-fence "$operation_id"
+sudo /usr/sbin/runuser --user root --group kura-management -- \
+  /usr/bin/yofc-management-agent publish-native-nm-fence "$operation_id"
+sudo /usr/sbin/runuser --user root --group kura-management -- \
+  /usr/bin/yofc-management-agent observe-native-nm-fence "$operation_id"
+```
+
+`FENCED` 和 `markerPairVerified=true` 表示原计划的两份围栏已核验。此时仍需 Kura 排空、原启动归属和提交租约，才能准入 broker 写入。如发布结果丢失或已更换运行代，保留证据并使用只读命令核对原号。
+
 ## 契约文档（`docs/`）
 
 启动与交接：`controlled-startup-v1`、`guarded-normal-startup-v1`、`ordinary-boot-adoption-v1`、
