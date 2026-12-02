@@ -776,6 +776,7 @@ class SourceUpdate:
               'imported_remote_connection_confirmations', 'firewall_execution_authorities',
               'executions', 'execution_resolutions', 'native_profile_generation'}
     SOURCE_PAYLOAD = {'/usr/lib/systemd/system/kura-management-agent.service':'kura-management-agent.service',
+        '/usr/share/kura-management-agent/kura-nm-startup.conf':'kura-nm-startup.conf',
         **{'/usr/share/doc/kura-management-agent/'+name:name for name in [
             'agent.env.example','system-control.json.example','recovery.conf.example',
             'core-snapshot-validator.json.example','network.conf.example']}}

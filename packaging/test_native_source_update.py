@@ -249,6 +249,14 @@ class SourceUpdateTests(unittest.TestCase):
         self.assertEqual(self.update.candidate('/candidate.deb',digest),(self.pair,self.prerm))
         with self.assertRaisesRegex(RuntimeError,'checksum differs'):self.update.candidate('/candidate.deb','0'*64)
 
+    def test_incoming_native_nm_startup_template_must_match_manifest(self):
+        path = '/usr/share/kura-management-agent/kura-nm-startup.conf'
+        template = self.setup.path(path).read_bytes()
+        self.case.write(path, template + b'\n# unreviewed startup changes\n')
+        _, digest, _, _ = self.candidate_archive()
+        with self.assertRaisesRegex(RuntimeError, 'Incoming native code/unit/source pair differs'):
+            self.update.candidate('/candidate.deb', digest)
+
     def empty_package_database(self):
         self.case.write('/var/lib/dpkg/status','Package: fixture\nStatus: install ok installed\nArchitecture: all\n'
             'Maintainer: Fixture <fixture@example.invalid>\nVersion: 1\nDescription: Empty Core fixture\n\n')
