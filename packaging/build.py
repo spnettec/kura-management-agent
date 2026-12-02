@@ -332,6 +332,8 @@ def deb(binary, expected, architecture, version, destination, source_manifest, b
         *((PACKAGING / name, path.lstrip('/'), 0o644) for path, name in READER_FILES.items()),
         *((PACKAGING / name, path.lstrip('/'), 0o644) for path, name in NATIVE_FILES.items() if native),
     ]
+    if native:
+        entries.append((PACKAGING / 'kura-nm-startup.conf', 'usr/share/kura-management-agent/kura-nm-startup.conf', 0o644))
     if not native:
         unit_path = 'usr/lib/systemd/system/' + FIREWALL_BOOT_UNIT
         unit = PACKAGING / FIREWALL_BOOT_UNIT

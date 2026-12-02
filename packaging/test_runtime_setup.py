@@ -347,6 +347,51 @@ class NativeProfileTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'reviewed package template'):
                 peer.core(descriptor, bridge)
 
+    def test_kura_peer_accepts_only_the_packaged_nm_startup_wiring(self):
+        peer = native.KuraPeer(self.native)
+        descriptor = {'uid': 995, 'gid': 993, 'readerGid': 992}
+        bridge = {'coreLoaderSha256': '1' * 64, 'metadataSha256': '2' * 64}
+        self.account = SimpleNamespace(pw_name='kurad', pw_uid=997, pw_gid=994, pw_shell='/usr/sbin/nologin')
+        template = (PACKAGING / 'kura-nm-startup.conf').read_bytes()
+        self.write(peer.CORE_UNIT, 'fixture Core unit')
+        self.write(peer.NM_STARTUP_TEMPLATE, template)
+        self.write(peer.NM_STARTUP_DROP_IN, template)
+        self.write(peer.NM_STARTUP_ARGUMENTS, '-Dkura.home=/opt/eclipse/kura\n')
+        fields = ('LoadState=loaded\nFragmentPath=' + peer.CORE_UNIT + '\nUser=kurad\nGroup=kurad\n'
+                  'DropInPaths=' + peer.NM_STARTUP_DROP_IN + '\n')
+        effective = ('NeedDaemonReload=no\nEnvironment=KURA_JVM_ARGS_FILE=' + peer.NM_STARTUP_ARGUMENTS +
+                     '\nEnvironmentFiles=\nUnsetEnvironment=JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS _JAVA_OPTIONS\n')
+        ownership = 'kura-management-agent: ' + peer.NM_STARTUP_TEMPLATE
+
+        def systemctl(*args):
+            value = effective if 'NeedDaemonReload' in args[-1] else fields
+            return SimpleNamespace(stdout=value)
+
+        def dpkg(cmd, **kwargs):
+            return subprocess.CompletedProcess(cmd, 0, ownership if '-S' in cmd else 'installed')
+
+        with patch.object(self.setup, 'run', side_effect=dpkg), patch.object(
+                self.setup, 'systemctl', side_effect=systemctl), patch.object(
+                self.setup, 'guard_core_loader', return_value=self.setup.path('/opt/eclipse/kura')):
+            self.assertEqual(peer.core(descriptor, bridge)['coreUnitSha256'], self.native.asset(peer.CORE_UNIT))
+            original = effective
+            effective = original.replace('EnvironmentFiles=\n', '')
+            self.assertEqual(peer.core(descriptor, bridge)['coreUnitSha256'], self.native.asset(peer.CORE_UNIT))
+            for effective in [original.replace('Reload=no', 'Reload=yes'),
+                              original.replace('EnvironmentFiles=', 'EnvironmentFiles=/some/other/file'),
+                              original.replace('nm-owner.jvm.args', 'other.jvm.args'),
+                              original.replace(' _JAVA_OPTIONS', '')]:
+                with self.subTest(effective=effective), self.assertRaisesRegex(RuntimeError, 'synchronized systemd'):
+                    peer.core(descriptor, bridge)
+            effective = original
+            self.write(peer.NM_STARTUP_DROP_IN, template + b'\n')
+            with self.assertRaisesRegex(RuntimeError, 'reviewed package template'):
+                peer.core(descriptor, bridge)
+            self.write(peer.NM_STARTUP_DROP_IN, template)
+            ownership = 'other-package: ' + peer.NM_STARTUP_TEMPLATE
+            with self.assertRaisesRegex(RuntimeError, 'reviewed package template'):
+                peer.core(descriptor, bridge)
+
     def test_lost_database_or_key_cannot_become_a_fresh_profile(self):
         for name in ['results.sqlite', 'results.sqlite.plan-key']:
             with self.subTest(name=name):

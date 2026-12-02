@@ -20,6 +20,7 @@ from pathlib import Path
 import pwd
 import re
 import select
+import shlex
 import socket
 import sqlite3
 import stat
@@ -1930,6 +1931,10 @@ class KuraPeer:
     CORE_UNIT='/usr/lib/systemd/system/kura.service'
     NETWORKING_DROP_IN='/usr/lib/systemd/system/kura.service.d/kura-networking.conf'
     GENERATION_DROP_IN='/etc/systemd/system/kura.service.d/40-kura-key-generations.conf'
+    NM_STARTUP_DROP_IN='/etc/systemd/system/kura.service.d/60-kura-nm-startup.conf'
+    NM_STARTUP_TEMPLATE='/usr/share/kura-management-agent/kura-nm-startup.conf'
+    NM_STARTUP_TEMPLATE_SHA256='c60c93b40ef3df85c0e4a6977892b6740f706d8f152d4269f3c9c0c55212edd3'
+    NM_STARTUP_ARGUMENTS='/etc/kura-startup/nm-owner.jvm.args'
     GENERATION_TEMPLATE='share/key-management/key-generations.conf'
     GENERATION_DROP_IN_SHA256='1bd470f1d538623fb3c02201a52feb21f25b57e49bb7c2e7d45b8511802adb45'
     NETWORKING_TEMPLATE='/opt/eclipse/kura/libexec/addons/networking/kura-networking.conf'
@@ -2025,6 +2030,32 @@ class KuraPeer:
             raise RuntimeError('Effective Core capability scope changed with Networking')
         return template_sha
 
+    def nm_startup_drop_in(self):
+        # An opt-in copy of the packaged template is the only additional Core
+        # startup declaration this native peer review accepts.
+        path = self.NM_STARTUP_TEMPLATE
+        owned = self.legacy.run(['/usr/bin/dpkg-query', '-S', path], capture_output=True, text=True,
+                                env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C'})
+        expected = self.NM_STARTUP_TEMPLATE_SHA256
+        if (owned.returncode != 0 or owned.stdout.strip() != 'kura-management-agent: ' + path
+                or self.profile.asset(path, maximum=4096) != expected
+                or self.profile.asset(self.NM_STARTUP_DROP_IN, maximum=4096) != expected):
+            raise RuntimeError('Core NM startup drop-in differs from its reviewed package template')
+        self.profile.asset(self.NM_STARTUP_ARGUMENTS, maximum=65536)
+        effective = self.legacy.systemctl('show', 'kura.service', '--all',
+            '--property=NeedDaemonReload,Environment,EnvironmentFiles,UnsetEnvironment')
+        fields = {} if effective is None else dict(line.split('=', 1) for line in effective.stdout.splitlines() if '=' in line)
+        # Some systemd releases omit the empty EnvironmentFiles array.
+        fields.setdefault('EnvironmentFiles', '')
+        environment = shlex.split(fields.get('Environment', ''))
+        arg_files = [value for value in environment if value.startswith('KURA_JVM_ARGS_FILE=')]
+        unset = shlex.split(fields.get('UnsetEnvironment', ''))
+        if (set(fields) != {'NeedDaemonReload','Environment','EnvironmentFiles','UnsetEnvironment'}
+                or fields['NeedDaemonReload'] != 'no' or fields['EnvironmentFiles']
+                or arg_files != ['KURA_JVM_ARGS_FILE=' + self.NM_STARTUP_ARGUMENTS]
+                or sorted(unset) != ['JAVA_TOOL_OPTIONS','JDK_JAVA_OPTIONS','_JAVA_OPTIONS']):
+            raise RuntimeError('Core NM startup drop-in requires the synchronized systemd argument wiring')
+
     def core(self, descriptor=None, bridge=None):
         if descriptor is None:
             descriptor = self.profile.descriptor()
@@ -2043,7 +2074,7 @@ class KuraPeer:
         result=self.legacy.systemctl('show','kura.service','--property=LoadState,FragmentPath,DropInPaths,User,Group')
         fields={} if result is None else dict(line.split('=',1) for line in result.stdout.splitlines() if '=' in line)
         drop_ins = reviewed_dropins(fields.pop('DropInPaths', ''))
-        expected = {path for path in (self.NETWORKING_DROP_IN, self.GENERATION_DROP_IN)
+        expected = {path for path in (self.NETWORKING_DROP_IN, self.GENERATION_DROP_IN, self.NM_STARTUP_DROP_IN)
                     if os.path.lexists(self.legacy.path(path))}
         if (fields!={'LoadState':'loaded','FragmentPath':self.CORE_UNIT,'User':'kurad','Group':'kurad'}
                 or len(drop_ins) != len(expected) or set(drop_ins) != expected):
@@ -2054,6 +2085,8 @@ class KuraPeer:
         core_home=self.legacy.guard_core_loader(bridge['coreLoaderSha256'])
         if self.GENERATION_DROP_IN in expected:
             self.generation_drop_in(core_home)
+        if self.NM_STARTUP_DROP_IN in expected:
+            self.nm_startup_drop_in()
         networking=({'coreNetworkingDropInSha256':self.networking_drop_in(core_sha,core_home)}
                     if self.NETWORKING_DROP_IN in expected else {})
         return {'kuraUid':account.pw_uid,'kuraGid':group.gr_gid,
