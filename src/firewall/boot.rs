@@ -326,6 +326,8 @@ fn acknowledge_under_guard(root: &Path) -> Result<Value> {
 }
 
 pub(crate) fn admit(root: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    networking::admit(root)?;
     resolved_pending(&ledger(root))?;
     Ok(())
 }
@@ -528,6 +530,14 @@ pub(crate) fn native_boot(action: &str) -> Result<Value> {
         admit(root)?;
         return review_imported_boot(root);
     }
+    if action == "original-networking-baseline" {
+        let _guard = Guard::observe_existing_shared(root)?;
+        return networking::original(root);
+    }
+    if action == "publish-networking-baseline" {
+        let guard = Guard::acquire_existing_firewall_boot(root)?;
+        return networking::publish_baseline(root, &guard);
+    }
     ensure!(action == "restore", "INVALID_ARGUMENT: fixed native firewall boot action required");
 
     let guard = Guard::acquire_existing_firewall_boot(root)?;
@@ -613,6 +623,8 @@ pub(crate) fn restore() -> Result<Value> {
 }
 
 mod imported;
+#[cfg(target_os = "linux")]
+mod networking;
 
 #[cfg(test)]
 mod tests;

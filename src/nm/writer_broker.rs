@@ -225,7 +225,13 @@ pub(crate) fn maintenance() -> Result<Value> {
         "FORBIDDEN: Root NM writer audit required"
     );
     match writer_root()? {
-        Some(root) => super::maintenance_state(root),
+        Some(root) => {
+            let mut status = super::maintenance_state(root)?;
+            if crate::firewall::admit_boot_restore(root).is_err() {
+                status["nmOwnership"] = json!("PENDING");
+            }
+            Ok(status)
+        }
         None => Ok(json!({"networkManager":"ABSENT","nmOwnership":"ABSENT"})),
     }
 }

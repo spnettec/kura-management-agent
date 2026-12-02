@@ -3,7 +3,7 @@ use super::*;
 use crate::nm::handover::initialization::{BootImage, imported_boot_source};
 use std::time::{Duration, Instant};
 
-fn kernel_identity() -> Result<(Uuid, u64, u64)> {
+pub(super) fn kernel_identity() -> Result<(Uuid, u64, u64)> {
     let boot = current_boot_id()?;
     let namespace = fs::File::open("/proc/thread-self/ns/net")?;
     let metadata = namespace.metadata()?;

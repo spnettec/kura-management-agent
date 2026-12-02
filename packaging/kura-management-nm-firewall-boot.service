@@ -3,8 +3,8 @@ Description=Restore the original commissioned Kura NetworkManager firewall
 DefaultDependencies=no
 RequiresMountsFor=/var/lib/kura-management-nm-writer /etc/kura
 ConditionPathExists=/etc/kura/firewall-owner-agent
-Wants=network-pre.target
-After=local-fs.target systemd-sysctl.service nftables.service
+Wants=network-pre.target kura-networking-shared-firewall-boot.service
+After=local-fs.target systemd-sysctl.service nftables.service kura-networking-shared-firewall-boot.service
 Before=network-pre.target NetworkManager.service kura.service kura-management-agent-v2.service shutdown.target
 Conflicts=shutdown.target
 

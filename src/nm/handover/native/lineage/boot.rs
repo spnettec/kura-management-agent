@@ -2,6 +2,8 @@
 //! image. A new boot uses typed rules and never creates old transfer receipts.
 use super::*;
 mod shared;
+mod independent;
+pub(crate) use independent::PublishedBaseline;
 pub(crate) use shared::SharedRestore;
 
 struct Image {
@@ -302,6 +304,69 @@ mod tests {
         assert!(!commands.contains("yofc_fwt_") && !commands.contains("yofc-t-") && !commands.contains("handle"));
         assert_eq!(image.commands.iter().filter(|v| v["add"]["chain"]["type"] == "route").count(), 2);
         assert_eq!(current.review_boot().unwrap(), review);
+    }
+
+    #[test]
+    fn independent_publication_must_account_for_the_original_raw_rules_and_layout() {
+        let mut current = current(false, false);
+        let draft = crate::firewall::original_layout_draft(
+            &current.policy, &current.policy, &current.prefixes, &current.prefixes,
+        ).unwrap();
+        let key = Chain {family: "ip".into(), table: "mangle".into(), name: "prerouting-kura".into()};
+        let mut models = BTreeMap::new();
+        let mut terms = None;
+        for family in ["ipv4", "ipv6"] {
+            let mut model = String::new();
+            for table in draft["families"][family]["layout"]["tables"].as_array().unwrap() {
+                let name = table["name"].as_str().unwrap();
+                model.push_str(&format!("*{name}\n"));
+                for chain in table["chains"].as_array().unwrap() {
+                    model.push_str(&format!(":{} {} [0:0]\n",
+                        chain["name"].as_str().unwrap(), chain["policy"].as_str().unwrap_or("-")));
+                }
+                if family == "ipv4" && name == "mangle" {
+                    model.push_str("-A prerouting-kura -m conntrack --ctstate INVALID -j DROP\n");
+                }
+                model.push_str("COMMIT\n");
+            }
+            if family == "ipv4" {
+                let parsed = kura_firewall_policy::parse_rendered(&model).unwrap();
+                let compiled = kura_firewall_policy::compile_publication_layout("ip", &parsed).unwrap();
+                terms = Some(compiled[2].chains.iter().find(|chain| chain.name == key.name).unwrap().rules[0].clone());
+            }
+            models.insert(family.to_owned(), model);
+        }
+        let id = 8888_u64;
+        let mut payload = vec![2, 0, 0, 0];
+        for (kind, value) in [(1, b"mangle\0".as_slice()), (2, b"prerouting-kura\0"), (3, &id.to_be_bytes())] {
+            payload.extend(super::super::tests::attribute(kind, value));
+        }
+        let encoding = kura_firewall_policy::netlink::model_rule_attributes(&json!(terms.unwrap()), 2).unwrap();
+        let fields = kura_firewall_policy::netlink::checked_attributes(&encoding, &[4, 5]).unwrap();
+        payload.extend(super::super::tests::attribute(0x8004, fields[&4]));
+        let payload = payload.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let fingerprint = raw::fixture_fingerprint(&payload);
+        current.snapshot.rules.entry(key.clone()).or_default().push(json!({
+            "family":key.family, "table":key.table, "chain":key.name,
+            "handle":id, "expr":[{"drop":null}]
+        }));
+        current.snapshot.payloads.insert((key.clone(), id), payload);
+        current.snapshot.fingerprints.insert((key, id), fingerprint.sha256);
+        let image = BootImage::new(current).unwrap();
+        let observation = json!({"kernelGeneration":9,"nftables":[],"ruleFingerprints":[]});
+        let source = |models: BTreeMap<String, String>| {
+            let hashes = models.iter().map(|(name, model)| (name.clone(), durable::hash(model.as_bytes())))
+                .collect::<BTreeMap<_, _>>();
+            serde_json::from_value::<PublishedBaseline>(json!({
+                "schemaVersion":1,"rootScope":"a".repeat(64),"models":models,"modelSha256":hashes
+            })).unwrap()
+        };
+        let prepared = image.prepare_independent_baseline(&source(models.clone()), &observation).unwrap();
+        assert_eq!(prepared.generation, 9);
+        assert!(hex(&prepared.wire_sha256, 64));
+        let changed = models["ipv4"].replace("--ctstate INVALID", "--ctstate NEW");
+        models.insert("ipv4".into(), changed);
+        assert!(image.prepare_independent_baseline(&source(models), &observation).is_err());
     }
 
     #[test]

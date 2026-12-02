@@ -24,7 +24,9 @@ pub fn compile_layout<'a>(family: &str, layout: &'a Layout) -> Result<Vec<Compil
     compile_with(family, layout, false)
 }
 
-pub(crate) fn compile_publication_layout<'a>(
+/// Compile the exact clauses used by the original Networking publisher,
+/// including its xtables state-module aliases.
+pub fn compile_publication_layout<'a>(
     family: &str,
     layout: &'a Layout,
 ) -> Result<Vec<CompiledTable<'a>>> {

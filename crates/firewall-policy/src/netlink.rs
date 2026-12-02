@@ -757,7 +757,8 @@ fn uses_xt_state(terms: &Value) -> bool {
         .is_some_and(|list| list.iter().any(|term| term.get("xtState").is_some()))
 }
 
-pub(crate) fn model_rule_attributes(terms: &Value, family: u8) -> Result<Vec<u8>> {
+/// Compile expressions with the legacy publication's kernel compatibility context.
+pub fn model_rule_attributes(terms: &Value, family: u8) -> Result<Vec<u8>> {
     let legacy_nat = matches!(family, 2 | 10)
         && terms.as_array().is_some_and(|list| {
             list.iter().any(|t| {

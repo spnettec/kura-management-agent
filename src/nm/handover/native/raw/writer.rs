@@ -41,8 +41,12 @@ fn chain(v:&Value)->Result<Vec<u8>> {
     }
     Ok(out)
 }
-fn command(value:&Value,seq:u32,ack_flags:u16)->Result<Vec<u8>> {
+fn command(value:&Value,seq:u32,ack_flags:u16, legacy_model:bool)->Result<Vec<u8>> {
     ensure!(value.as_object().is_some_and(|v|v.len()==1),"INVALID_ARGUMENT: native command");let (action,object)=value.as_object().unwrap().iter().next().unwrap();ensure!(object.as_object().is_some_and(|v|v.len()==1),"INVALID_ARGUMENT: native command object");let (kind,v)=object.as_object().unwrap().iter().next().unwrap();let family=family(&v["family"])?;
+    if legacy_model {
+        ensure!(family!=1 && matches!((action.as_str(),kind.as_str()),("create","table")|("add","chain")|("add","rule"))
+            && v.get("originalRawRule").is_none(),"FORBIDDEN: shared boot publisher can only create typed original objects");
+    }
     let (number,flags,payload)=match (action.as_str(),kind.as_str()) {
         ("create"|"delete","table")=>{keys(v,&["family","name","comment"])?;let mut b=a(1,&z(&v["name"])?);if let Some(c)=v.get("comment"){ensure!(action=="create","INVALID_ARGUMENT: table delete comment");b.extend(a(6,&comment(c)?));}(if action=="create"{0}else{2},if action=="create"{0x600}else{0},b)},
         ("add","chain")=>(3,0x400,chain(v)?),
@@ -62,7 +66,13 @@ fn command(value:&Value,seq:u32,ack_flags:u16)->Result<Vec<u8>> {
                       if !attrs(&bytes[4..])?.iter().any(|(tag,_)|tag&0x3fff==5)
                           && let Some(proto)=original_context(&bytes)? {b.extend(creation_context(proto));}
                   }else{
-                      b.extend(rule_attributes(&v["expr"],family)?);
+                      if legacy_model {
+                          ensure!(action=="add" && v.get("handle").is_none() && v.get("comment").is_none(),
+                              "FORBIDDEN: boot publisher can only append original legacy declarations");
+                          b.extend(kura_firewall_policy::netlink::model_rule_attributes(&v["expr"],family)?);
+                      } else {
+                          b.extend(rule_attributes(&v["expr"],family)?);
+                      }
                       if let Some(c)=v.get("comment"){b.extend(a(7,&comment(c)?));}
                   }
             }else{ensure!(v.get("expr").is_none()&&v.get("originalRawRule").is_none()&&v.get("comment").is_none(),"INVALID_ARGUMENT: native deletion fields");}
@@ -79,9 +89,15 @@ pub(in crate::nm) fn encode(batch:&Value)->Result<(Vec<u8>,u32)> {
     encode_with_ack_flags(batch,0)
 }
 fn encode_with_ack_flags(batch:&Value,ack_flags:u16)->Result<(Vec<u8>,u32)> {
+    encode_batch(batch,ack_flags,false)
+}
+pub(in crate::nm::handover::native) fn encode_independent_baseline(batch:&Value)->Result<(Vec<u8>,u32)> {
+    encode_batch(batch,0,true)
+}
+fn encode_batch(batch:&Value,ack_flags:u16,legacy_model:bool)->Result<(Vec<u8>,u32)> {
     keys(batch,&["nftables","expectedGeneration"])?;let generation=u32v(&batch["expectedGeneration"])?;ensure!(generation>0,"FORBIDDEN: native kernel generation required");let commands=batch["nftables"].as_array().filter(|v|!v.is_empty()&&v.len()<=8192).context("INVALID_ARGUMENT: native batch commands")?;
     let mut bytes=message(16,1,FIRST,0,10,&a(1,&generation.to_be_bytes()));
-    for (i,cmd) in commands.iter().enumerate(){bytes.extend(command(cmd,FIRST+1+i as u32,ack_flags)?);ensure!(bytes.len()<=512*1024,"RESOURCE_EXHAUSTED: native encoded batch");}
+    for (i,cmd) in commands.iter().enumerate(){bytes.extend(command(cmd,FIRST+1+i as u32,ack_flags,legacy_model)?);ensure!(bytes.len()<=512*1024,"RESOURCE_EXHAUSTED: native encoded batch");}
     let end=FIRST+1+commands.len() as u32;bytes.extend(message(17,5,end,0,10,&[]));Ok((bytes,end))
 }
 /// The original encoding has no version field. Recognize its exact previous
