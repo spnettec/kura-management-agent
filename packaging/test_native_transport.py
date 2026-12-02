@@ -1,12 +1,15 @@
 """Explicit same-host transport configuration, without changing identity evidence."""
+from contextlib import closing
 import hashlib
 import json
 import os
+import sqlite3
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
 import uuid
 import test_retained_enrollment_source as fixture
+import test_retained_business_source as business_fixture
 native=fixture.native
 
 
@@ -22,6 +25,20 @@ class NativeTransportTests(unittest.TestCase):
         self.endpoint='https://'+host+':'+str(19444 if parsed.port!=19444 else 29444)
         self.before,self.summary=self.source.enrolled_snapshot(self.case.local)
         self.env=self.source.raw(native.V2_CONFIG+'/agent.env');self.sealed=self.case.case.sealed_files()
+        self.enterContext(patch.object(native.RetainedBusiness,'inspect',side_effect=self.empty_inventory))
+
+    def empty_inventory(self,package,package_sha,identity,initialization):
+        path=self.setup.path(native.V2_STATE+'/results.sqlite')
+        with closing(sqlite3.connect(path.as_uri()+'?mode=ro&immutable=1',uri=True)) as db:
+            counts={name:db.execute('SELECT count(*) FROM '+name).fetchone()[0] for name in self.source.TABLES}
+        raw=path.read_bytes()
+        return {'schemaVersion':1,'profile':'native-retained-state-inspection-v1',
+                'nativeUid':identity['uid'],'nativeGid':identity['gid'],'noNewPrivileges':True,
+                'inputFiles':{'results.sqlite':{'bytes':len(raw),'sha256':hashlib.sha256(raw).hexdigest()}},
+                'inventory':{'schemaVersion':1,'profile':'native-execution-inventory-v1',
+                             'initializationId':initialization,'tableCounts':counts,'executionStates':{},
+                             'unresolvedExecutions':0,'schemaSha256':'a'*64,'logicalSha256':'b'*64,
+                             'recordsChanged':False,'replayPerformed':False}}
 
     def assert_retained(self):
         state,summary=self.source.enrolled_snapshot(self.case.local,include_transport=False)
@@ -64,6 +81,22 @@ class NativeTransportTests(unittest.TestCase):
     def test_lost_publication_reply_never_replaces_the_original_config(self):self.interrupted(self.control.PUBLIC,'replace')
     def test_lost_current_pointer_reply_never_replaces_the_pointer(self):self.interrupted(self.control.CURRENT,'replace')
     def test_lost_result_reply_completes_only_original_publication(self):self.interrupted(self.control.record(self.operation,'result.json'),'immutable')
+
+    def test_original_v1_pending_and_result_remain_readable_without_a_new_business_probe(self):
+        def retain_v1(name,data):
+            self.assertEqual(name,self.control.PENDING)
+            ticket=json.loads(data)
+            ticket.pop('retainedBusiness')
+            ticket['schemaVersion']=1
+            self.source.immutable(name,self.profile.encode(ticket))
+            raise OSError('legacy intent retained')
+
+        with patch.object(self.control.source,'immutable',side_effect=retain_v1):
+            with self.assertRaisesRegex(OSError,'legacy intent retained'):self.configure()
+        with patch.object(native.RetainedBusiness,'inspect',side_effect=AssertionError('historical probe')):
+            self.assertEqual(self.control.complete(self.operation)['state'],'APPLIED')
+            self.assertEqual(self.control.status(self.operation)['currentReadiness'],'READY')
+            self.assert_retained()
 
     def test_pending_state_or_code_epoch_change_is_preserved_and_refused(self):
         real=self.control.source.immutable
@@ -152,6 +185,56 @@ class NativeTransportTests(unittest.TestCase):
         self.assertEqual(self.source.finish(self.case.case.f.pair)['state'],'APPLIED');self.profile.check()
         self.assertEqual(before,{str(p):hashlib.sha256(p.read_bytes()).hexdigest() for p in paths if p.is_file()})
         self.assertEqual(self.control.status(self.operation)['currentReadiness'],'READY');self.assert_retained()
+
+
+@unittest.skipUnless(os.geteuid()==0,'disposable Root Linux fixture required')
+class NativeTransportBusinessTests(unittest.TestCase):
+    def setUp(self):
+        self.case=business_fixture.RetainedBusinessSourceTests('runTest')
+        self.addCleanup(self.case.doCleanups)
+        original=fixture.RetainedEnrollmentSourceTests.setUp
+
+        def authorize_before_execution(case):
+            original(case)
+            native.KuraRemoteSwitch(case.profile).authorize(str(uuid.uuid4()))
+
+        with patch.object(fixture.RetainedEnrollmentSourceTests,'setUp',authorize_before_execution):
+            self.case.setUp()
+        self.control=native.NativeTransport(self.case.profile)
+        self.operation=str(uuid.uuid4())
+        self.endpoint='https://center.example.invalid:19444'
+
+    def terminal_inventory(self,*args):
+        report=self.case.inspection(*args)
+        report['inventory']['executionStates']={'SUCCEEDED':3}
+        report['inventory']['unresolvedExecutions']=0
+        return report
+
+    def test_migrate_port_with_terminal_execution_wal_preserves_original_inputs_and_ack(self):
+        original=self.control.source.replace
+
+        def lose_publication_reply(path,*args):
+            original(path,*args)
+            if path==self.control.PUBLIC:raise OSError('original publication reply lost')
+
+        with patch.object(native.RetainedBusiness,'execute',side_effect=self.terminal_inventory), \
+                patch.object(self.control.source,'replace',side_effect=lose_publication_reply):
+            with self.assertRaisesRegex(OSError,'publication reply lost'):
+                self.control.configure(self.operation,self.endpoint)
+        ticket=self.control.source.json(self.control.PENDING)
+        self.assertEqual(ticket['retainedBusiness']['inventory']['executionStates'],{'SUCCEEDED':3})
+        self.assertEqual(self.control.status(self.operation)['state'],'UNKNOWN')
+        with patch.object(native.RetainedBusiness,'execute',side_effect=self.terminal_inventory):
+            self.assertEqual(self.control.complete(self.operation)['currentReadiness'],'READY')
+        self.assertEqual(self.control.check()['endpoint'],self.endpoint)
+        self.case.assert_preserved()
+
+    def test_unsettled_execution_never_creates_transport_intent(self):
+        with self.assertRaisesRegex(RuntimeError,'Unsettled original executions'):
+            self.control.configure(self.operation,self.endpoint)
+        self.assertFalse(self.case.setup.path(self.control.PENDING).exists())
+        self.assertFalse(self.case.setup.path(self.control.PUBLIC).exists())
+        self.case.assert_preserved()
 
 
 if __name__=='__main__':unittest.main()

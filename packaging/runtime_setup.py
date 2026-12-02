@@ -3288,8 +3288,11 @@ class NativeTransport:
     def validate_ticket(self,ticket):
         keys={'schemaVersion','requestId','config','state','retainedEnrollment','identityAtConfiguration',
               'sourcePairAtConfiguration','initializationReceiptSha256'}
-        if (not isinstance(ticket,dict) or set(ticket)!=keys or type(ticket['schemaVersion']) is not int
-                or ticket['schemaVersion']!=1 or not isinstance(ticket['config'],dict)
+        if not isinstance(ticket,dict) or type(ticket.get('schemaVersion')) is not int:
+            raise RuntimeError('Invalid original transport intent')
+        version=ticket['schemaVersion']
+        if version==2:keys.add('retainedBusiness')
+        if (version not in (1,2) or set(ticket)!=keys or not isinstance(ticket['config'],dict)
                 or ticket['requestId']!=ticket['config'].get('requestId')):
             raise RuntimeError('Invalid original transport intent')
         config=self.validate_config(ticket['config']);anchors,_=self.anchors()
@@ -3300,7 +3303,18 @@ class NativeTransport:
         if (config['identityReceiptSha256']!=summary['identityReceiptSha256']
                 or config['minimumBindingGeneration']!=summary['bindingGeneration']):
             raise RuntimeError('Original transport identity summary changed')
+        if version==2:
+            self.settled_business(ticket['retainedBusiness'],ticket['identityAtConfiguration'],
+                                  config['initializationId'],ticket['state'])
         return config
+
+    @staticmethod
+    def settled_business(report,identity,initialization,state):
+        RetainedBusiness.report(report,identity,initialization,state)
+        inventory=report['inventory']
+        terminal={'SUCCEEDED','FAILED','EXPIRED','ROLLED_BACK','CANCELLED'}
+        if inventory['unresolvedExecutions'] or set(inventory['executionStates'])-terminal:
+            raise RuntimeError('Unsettled original executions block transport configuration')
 
     def expected_result(self,ticket):
         return {**{k:v for k,v in ticket.items() if k!='state'},
@@ -3346,8 +3360,8 @@ class NativeTransport:
         if os.path.lexists(self.legacy.path(KuraRemoteSwitch.PENDING)):
             raise RuntimeError('Original switch delegation remains pending')
 
-    def snapshot(self,local,summary=None):
-        return self.source.enrolled_snapshot(local,summary,include_transport=False)
+    def snapshot(self,local,summary=None,*,business=None):
+        return self.source.enrolled_snapshot(local,summary,include_transport=False,business=business)
 
     def status(self,operation):
         self.source.uuid(operation);pending=self.source.optional(self.PENDING)
@@ -3400,19 +3414,28 @@ class NativeTransport:
         if self.check() is not None:raise RuntimeError('Original transport configuration already exists')
         anchors,local=self.anchors();self.stopped(local)
         with self.source.package_locks():
-            self.profile.check();self.stopped(local);state,summary=self.snapshot(local);receipt,raw=self.receipt(local)
+            self.profile.check();self.stopped(local);receipt,raw=self.receipt(local)
+            original=receipt['material']['endpoint']
+            if self.address(original)!=self.address(endpoint):
+                raise RuntimeError('Transport configuration must retain its original HTTPS host')
+            if (urlsplit(original).port or 443)==(urlsplit(endpoint).port or 443):
+                raise RuntimeError('Transport port must differ from the registered port')
+            identity=self.profile.descriptor()
+            business={'identity':identity,'initializationId':anchors['initializationId']}
+            state,summary=self.snapshot(local,business=business)
+            self.settled_business(business['report'],identity,anchors['initializationId'],state)
             config={'schemaVersion':1,'profile':'native-transport-endpoint-v1','requestId':operation,**anchors,
-                    'gatewayId':receipt['material']['gatewayId'],'originalEndpoint':receipt['material']['endpoint'],
+                    'gatewayId':receipt['material']['gatewayId'],'originalEndpoint':original,
                     'endpoint':endpoint,'identityReceiptSha256':summary['identityReceiptSha256'],
                     'minimumBindingGeneration':summary['bindingGeneration'],'unitStarted':False,'remoteEnabled':False}
-            old_port=urlsplit(config['originalEndpoint']).port or 443
-            new_port=urlsplit(endpoint).port or 443
-            if old_port==new_port:
-                raise RuntimeError('Transport port must differ from the registered port')
             self.validate_config(config)
-            ticket={'schemaVersion':1,'requestId':operation,'config':config,'state':state,'retainedEnrollment':summary,
-                    'identityAtConfiguration':self.profile.descriptor(),'sourcePairAtConfiguration':self.source.optional(SourceUpdate.CURRENT),
+            if self.source.digest(raw)!=summary['identityReceiptSha256']:
+                raise RuntimeError('Original transport identity changed during inspection')
+            ticket={'schemaVersion':2,'requestId':operation,'config':config,'state':state,'retainedEnrollment':summary,
+                    'retainedBusiness':business['report'],'identityAtConfiguration':identity,
+                    'sourcePairAtConfiguration':self.source.optional(SourceUpdate.CURRENT),
                     'initializationReceiptSha256':self.source.digest(self.source.raw(V2_ADMIN+'/initialization.json'))}
+            self.validate_ticket(ticket)
             self.source.immutable(self.PENDING,self.profile.encode(ticket))
             self.profile.directory(self.RECORDS,0,0,0o700,True);self.profile.directory(self.RECORDS+'/'+operation,0,0,0o700,True)
             self.source.immutable(self.record(operation,'intent.json'),self.profile.encode(ticket))
@@ -3431,7 +3454,11 @@ class NativeTransport:
                 or self.source.optional(V2_IDENTITY,0o644)!=ticket['identityAtConfiguration']):
             raise RuntimeError('Original transport configuration code epoch changed')
         self.source.verify_chain(self.source.json(V2_ADMIN+'/initialization.json'),ticket['identityAtConfiguration'])
-        state,summary=self.snapshot(local,ticket['retainedEnrollment'])
+        business=None
+        if ticket['schemaVersion']==2:
+            business={'identity':ticket['identityAtConfiguration'],'initializationId':config['initializationId'],
+                      'report':ticket['retainedBusiness']}
+        state,summary=self.snapshot(local,ticket['retainedEnrollment'],business=business)
         if state!=ticket['state'] or summary!=ticket['retainedEnrollment']:
             raise RuntimeError('Original transport retained state changed')
         receipt,receipt_raw=self.receipt(local)
