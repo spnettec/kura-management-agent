@@ -1,6 +1,8 @@
 //! Own-table nftables transactions. Persistence, bounded child execution and
 //! system-change admission are shared with network and recovery.
 mod boot;
+#[cfg(target_os = "linux")]
+pub(crate) use boot::native_boot as native_nm_firewall_boot;
 pub(crate) use boot::{
     acknowledge_original as acknowledge_original_boot_restore, admit as admit_boot_restore,
     observe_original as observe_original_boot_restore, restore as restore_confirmed_boot,

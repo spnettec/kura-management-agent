@@ -175,6 +175,12 @@ async fn run() -> Result<()> {
         println!("{}", firewall::restore_confirmed_boot()?);
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    if args.get(1).map(String::as_str) == Some("native-nm-firewall-boot") {
+        ensure!(args.len() == 3, "INVALID_ARGUMENT: fixed native firewall boot action required");
+        println!("{}", firewall::native_nm_firewall_boot(&args[2])?);
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("firewall-restore-confirmed-status") {
         ensure!(args.len() == 2, "INVALID_ARGUMENT: original firewall restore status takes no arguments");
         println!("{}", firewall::observe_original_boot_restore()?);

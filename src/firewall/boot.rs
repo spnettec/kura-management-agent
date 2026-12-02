@@ -487,18 +487,67 @@ fn current_boot_id() -> Result<Uuid> {
     Ok(id)
 }
 
-fn canonical_root() -> Result<&'static Path> {
+fn canonical_root_at(root: &'static Path) -> Result<&'static Path> {
     ensure!(
         cfg!(target_os = "linux") && unsafe { libc::geteuid() } == 0,
         "FORBIDDEN: confirmed firewall restore requires the Linux Root actor"
     );
-    let root = Path::new(ROOT);
     for ancestor in root.ancestors().skip(1) {
         directory(ancestor, false)?;
     }
     directory(root, true)?;
     directory(&root.join("firewall"), true)?;
     Ok(root)
+}
+
+fn canonical_root() -> Result<&'static Path> {
+    canonical_root_at(Path::new(ROOT))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn native_boot(action: &str) -> Result<Value> {
+    use crate::nm::handover::initialization::{BootImage, rebind_imported_boot, review_imported_boot};
+    use std::time::{Duration, Instant};
+
+    ensure!(std::env::current_exe()? == Path::new("/usr/bin/yofc-management-agent"),
+        "FORBIDDEN: installed native firewall boot actor required");
+    let root = canonical_root_at(Path::new(crate::nm::writer_broker::STATE))?;
+    if action == "original" {
+        let _guard = Guard::observe_existing_shared(root)?;
+        return observe_under_guard(root, current_boot_id);
+    }
+    if action == "review" {
+        let _guard = Guard::observe_existing_shared(root)?;
+        admit(root)?;
+        return review_imported_boot(root);
+    }
+    ensure!(action == "restore", "INVALID_ARGUMENT: fixed native firewall boot action required");
+
+    let guard = Guard::acquire_existing_firewall_boot(root)?;
+    let firewall = Firewall::with_state(root.into(), root.join("firewall"), None);
+    let observe = || Ok(serde_json::from_str(&firewall.run_nft(&["-j","-p","list","ruleset"], None)?)?);
+    guard.require_original_exclusive(root)?;
+    // A current boot receipt is already an issued outcome. Finish only its
+    // metadata or verify the rebound source, even on a duplicate service job.
+    let boot = current_boot_id()?;
+    let response = if let Some(result) = rebind_imported_boot(root, observe)? {
+        result
+    } else {
+        imported::restore(&firewall)?;
+        guard.require_original_exclusive(root)?;
+        rebind_imported_boot(root, observe)?
+            .context("OUTCOME_UNKNOWN: current native boot receipt unavailable after restore")?
+    };
+    let live = BootImage::observe(observe, Instant::now() + Duration::from_secs(12))?;
+    let verified = super::initialized_kernel_source(root, &live)?;
+    ensure!(verified["kernelObservation"] == "confirmedBootRestoreAcknowledgement"
+        && verified["revision"].as_str().and_then(|value| value.parse::<u64>().ok())
+            == response["revision"].as_u64()
+        && response["bootId"] == json!(boot)
+        && current_boot_id()? == boot,
+        "CONFLICT: native firewall boot proof differs from the live imported source");
+    guard.require_original_exclusive(root)?;
+    Ok(response)
 }
 
 pub(crate) fn observe_original() -> Result<Value> {

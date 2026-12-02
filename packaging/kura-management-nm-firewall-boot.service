@@ -1,0 +1,39 @@
+[Unit]
+Description=Restore the original commissioned Kura NetworkManager firewall
+DefaultDependencies=no
+RequiresMountsFor=/var/lib/kura-management-nm-writer /etc/kura
+ConditionPathExists=/etc/kura/firewall-owner-agent
+Wants=network-pre.target
+After=local-fs.target systemd-sysctl.service nftables.service
+Before=network-pre.target NetworkManager.service kura.service kura-management-agent-v2.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+User=root
+Group=kura-management
+ExecStart=/usr/bin/yofc-management-agent native-nm-firewall-boot restore
+RemainAfterExit=yes
+TimeoutStartSec=60s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+ProtectSystem=strict
+ReadWritePaths=-/var/lib/kura-management-nm-writer/firewall
+InaccessiblePaths=-/etc/kura/credentials -/etc/kura/recovery-tls -/etc/kura-management-agent-runtime -/var/lib/kura-management-agent-runtime
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictSUIDSGID=yes
+LockPersonality=yes
+LimitCORE=0
+TasksMax=16
+MemoryMax=128M
+
+[Install]
+WantedBy=NetworkManager.service

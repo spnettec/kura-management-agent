@@ -59,6 +59,7 @@ def nm_observer_deb(version, destination, source_manifest):
         'usr/lib/systemd/system/kura-management-nm-observer@.service': 'kura-management-nm-observer@.service',
         'usr/lib/systemd/system/kura-management-nm-writer.socket': 'kura-management-nm-writer.socket',
         'usr/lib/systemd/system/kura-management-nm-writer@.service': 'kura-management-nm-writer@.service',
+        'usr/lib/systemd/system/kura-management-nm-firewall-boot.service': 'kura-management-nm-firewall-boot.service',
         'usr/share/doc/kura-management-nm-observer/config.json.example': 'nm-observer.json.example',
     }
     for name, source in files.items():
@@ -82,7 +83,9 @@ Description: NetworkManager brokers for the native Kura Agent
         'postinst': 'systemctl daemon-reload',
         'prerm': 'case "$1" in remove|deconfigure)\n'
                  '  systemctl stop kura-management-nm-observer.socket kura-management-nm-writer.socket\n'
+                 '  systemctl stop kura-management-nm-firewall-boot.service\n'
                  '  systemctl disable kura-management-nm-observer.socket kura-management-nm-writer.socket\n'
+                 '  systemctl disable kura-management-nm-firewall-boot.service\n'
                  'esac',
         'postrm': 'systemctl daemon-reload',
     }.items():
