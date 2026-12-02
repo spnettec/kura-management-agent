@@ -85,6 +85,8 @@ sudo /usr/sbin/runuser --user root --group kura-management -- \
 
 `FENCED` 和 `markerPairVerified=true` 表示原计划的两份围栏已核验。此时仍需 Kura 排空、原启动归属和提交租约，才能准入 broker 写入。如发布结果丢失或已更换运行代，保留证据并使用只读命令核对原号。
 
+围栏完成后，Root 可在同一本机 socket 对原 `operationId` 调用 `network.nm.writer.handover` 的 `nativeApply`。命令携带原 `confirmationToken`，实际注册 JVM 排空后才允许派发内核批次。用 `nativeOriginal` 读取原结果。核对 `nativeTransfer.state=APPLIED` 后，以原号和原确认字段调用 `initialize`，再用 `initializationOriginal` 核对策略回执。两项原号读取均不再次派发其副作用。策略 `initialization.state=COMMITTED` 后，接管主状态仍需完成启动归属和租约提交。
+
 ## 契约文档（`docs/`）
 
 启动与交接：`controlled-startup-v1`、`guarded-normal-startup-v1`、`ordinary-boot-adoption-v1`、
