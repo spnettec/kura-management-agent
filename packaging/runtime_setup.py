@@ -701,11 +701,11 @@ class RuntimeSetup:
         _,initial=self.namespace()
         return NativeTransport(self).inspect(initial['operationId'])
 
-    def transport_action(self,action,operation,initialization,endpoint=None):
+    def transport_action(self,action,operation,initialization,endpoint=None,previous=None):
         self.namespace(initialization)
         control=NativeTransport(self)
-        if action=='configure-native-transport-endpoint':return control.configure(operation,endpoint)
-        if endpoint is not None:raise RuntimeError('Unexpected transport endpoint selection')
+        if action=='configure-native-transport-endpoint':return control.configure(operation,endpoint,previous)
+        if endpoint is not None or previous is not None:raise RuntimeError('Unexpected transport endpoint selection')
         methods={'complete-native-transport-endpoint':control.complete,'native-transport-endpoint-status':control.status}
         if action not in methods:raise RuntimeError('Fixed native transport action required')
         return methods[action](operation)
@@ -3253,7 +3253,8 @@ class NativeTransport:
               'nativeUid','controlGid','gatewayId','originalEndpoint','endpoint','identityReceiptSha256',
               'minimumBindingGeneration','unitStarted','remoteEnabled'}
         if (not isinstance(config,dict) or set(config)!=keys or type(config['schemaVersion']) is not int
-                or config['schemaVersion']!=1 or config['profile']!='native-transport-endpoint-v1'
+                or config['schemaVersion'] not in (1,2)
+                or config['profile']!='native-transport-endpoint-v'+str(config['schemaVersion'])
                 or any(type(config[k]) is not int or not 0<config[k]<4294967295 for k in ['nativeUid','controlGid'])
                 or type(config['minimumBindingGeneration']) is not int or not 0<config['minimumBindingGeneration']<9223372036854775808
                 or config['unitStarted'] is not False or config['remoteEnabled'] is not False
@@ -3262,7 +3263,7 @@ class NativeTransport:
             raise RuntimeError('Invalid original transport configuration schema')
         for key in ['requestId','initializationId','peerAuthorizationId']:SourceUpdate.uuid(config[key])
         if (NativeTransport.address(config['originalEndpoint'])!=NativeTransport.address(config['endpoint'])
-                or config['originalEndpoint'].rstrip('/')==config['endpoint'].rstrip('/')):
+                or config['schemaVersion']==1 and config['originalEndpoint'].rstrip('/')==config['endpoint'].rstrip('/')):
             raise RuntimeError('Transport configuration must retain its original HTTPS host')
         return config
 
@@ -3291,21 +3292,26 @@ class NativeTransport:
         if not isinstance(ticket,dict) or type(ticket.get('schemaVersion')) is not int:
             raise RuntimeError('Invalid original transport intent')
         version=ticket['schemaVersion']
-        if version==2:keys.add('retainedBusiness')
-        if (version not in (1,2) or set(ticket)!=keys or not isinstance(ticket['config'],dict)
+        if version>=2:keys.add('retainedBusiness')
+        if version==3:keys.add('previousPublication')
+        if (version not in (1,2,3) or set(ticket)!=keys or not isinstance(ticket['config'],dict)
                 or ticket['requestId']!=ticket['config'].get('requestId')):
             raise RuntimeError('Invalid original transport intent')
         config=self.validate_config(ticket['config']);anchors,_=self.anchors()
-        if (any(config[k]!=v for k,v in anchors.items())
+        if (config['schemaVersion']!=(2 if version==3 else 1) or any(config[k]!=v for k,v in anchors.items())
                 or ticket['initializationReceiptSha256']!=self.source.digest(self.source.raw(V2_ADMIN+'/initialization.json'))):
             raise RuntimeError('Original transport installation or peer scope changed')
         summary=RetainedEnrollment.summary(ticket['retainedEnrollment'])
         if (config['identityReceiptSha256']!=summary['identityReceiptSha256']
                 or config['minimumBindingGeneration']!=summary['bindingGeneration']):
             raise RuntimeError('Original transport identity summary changed')
-        if version==2:
+        if version>=2:
             self.settled_business(ticket['retainedBusiness'],ticket['identityAtConfiguration'],
                                   config['initializationId'],ticket['state'])
+        if version==3:
+            previous=self.validate_pointer(ticket['previousPublication'])
+            if previous['requestId']==config['requestId']:
+                raise RuntimeError('Transport publication cannot replace itself')
         return config
 
     @staticmethod
@@ -3321,23 +3327,44 @@ class NativeTransport:
                 'stateFingerprintSha256':self.source.digest(self.profile.encode(ticket['state']).encode()),
                 'unitStarted':False,'remoteEnabled':False}
 
-    def original(self):
-        pointer=self.source.optional(self.CURRENT)
+    @staticmethod
+    def validate_pointer(pointer):
         if (not isinstance(pointer,dict) or set(pointer)!={'schemaVersion','requestId','sha256'}
-                or type(pointer['schemaVersion']) is not int or pointer['schemaVersion']!=1):
+                or type(pointer['schemaVersion']) is not int or pointer['schemaVersion']!=1
+                or not isinstance(pointer['sha256'],str) or not re.fullmatch('[a-f0-9]{64}',pointer['sha256'])):
             raise RuntimeError('Original transport publication proof is missing')
-        operation=self.source.uuid(pointer['requestId']);ticket=self.source.json(self.record(operation,'intent.json'))
-        self.validate_ticket(ticket);raw=self.source.raw(self.record(operation,'result.json'));result=self.legacy.reader_json(raw)
-        if (result!=self.expected_result(ticket) or pointer['sha256']!=self.source.digest(raw)
+        SourceUpdate.uuid(pointer['requestId'])
+        return pointer
+
+    def published(self,operation):
+        ticket=self.source.json(self.record(operation,'intent.json'));self.validate_ticket(ticket)
+        raw=self.source.raw(self.record(operation,'result.json'));result=self.legacy.reader_json(raw)
+        pointer={'schemaVersion':1,'requestId':operation,'sha256':self.source.digest(raw)}
+        if (ticket['requestId']!=operation or result!=self.expected_result(ticket)
                 or self.source.json(self.record(operation,'published.json'))!={'schemaVersion':1,'requestId':operation,
                     'resultSha256':pointer['sha256'],'publicSha256':self.source.digest(self.profile.encode(ticket['config']).encode())}):
             raise RuntimeError('Original transport result or publication proof changed')
-        return result
+        return result,pointer
+
+    def history(self,pointer):
+        seen=set()
+        while pointer is not None:
+            operation=self.validate_pointer(pointer)['requestId']
+            if operation in seen:
+                raise RuntimeError('Cyclic original transport publication history')
+            seen.add(operation)
+            result,actual=self.published(operation)
+            if actual!=pointer:
+                raise RuntimeError('Original transport result or publication proof changed')
+            yield result
+            pointer=result.get('previousPublication')
 
     def check(self):
         self.no_orphan()
-        if self.source.optional(self.CURRENT) is None:return None
-        result=self.original();config=result['config'];anchors,local=self.anchors()
+        pointer=self.source.optional(self.CURRENT)
+        if pointer is None:return None
+        current=list(self.history(pointer))[0]
+        config=current['config'];_,local=self.anchors()
         value,raw=self.receipt(local);generation=value['bindingGeneration'];material=value['material']
         if (self.source.optional(self.PUBLIC,0o644)!=config or material['gatewayId']!=config['gatewayId']
                 or generation<config['minimumBindingGeneration']
@@ -3350,10 +3377,18 @@ class NativeTransport:
         if os.path.lexists(self.legacy.path(self.PENDING)):raise RuntimeError('Original transport publication remains pending')
         config=self.check()
         if config is None:return []
-        folder=self.RECORDS+'/'+config['requestId'];names={'intent.json','result.json','published.json'}
-        if {p.name for p in self.legacy.path(folder).iterdir()}!=names:
-            raise RuntimeError('Unreviewed original transport proof assets')
-        return [self.legacy.path(n) for n in [self.RECORDS,folder,self.PUBLIC,self.CURRENT]+[folder+'/'+n for n in sorted(names)]]
+        history=list(self.history(self.source.json(self.CURRENT)))
+        folders={result['requestId'] for result in history}
+        if {p.name for p in self.legacy.path(self.RECORDS).iterdir()}!=folders:
+            raise RuntimeError('Unreviewed original transport publication directory')
+        assets=[self.RECORDS,self.PUBLIC,self.CURRENT]
+        names={'intent.json','result.json','published.json'}
+        for operation in sorted(folders):
+            folder=self.RECORDS+'/'+operation
+            if {p.name for p in self.legacy.path(folder).iterdir()}!=names:
+                raise RuntimeError('Unreviewed original transport proof assets')
+            assets.extend([folder,*(folder+'/'+n for n in sorted(names))])
+        return [self.legacy.path(n) for n in assets]
 
     def stopped(self,local):
         KuraRemoteSwitch(self.profile).stopped(local)
@@ -3365,17 +3400,14 @@ class NativeTransport:
 
     def status(self,operation):
         self.source.uuid(operation);pending=self.source.optional(self.PENDING)
-        if pending is not None and pending.get('requestId')!=operation:raise RuntimeError('Preserve the original transport UUID')
         result=self.source.optional(self.record(operation,'result.json'));ack=self.source.optional(self.record(operation,'published.json'))
         if result is None or ack is None:
+            if pending is not None and pending.get('requestId')!=operation:
+                raise RuntimeError('Preserve the original transport UUID')
             if pending is not None or self.source.optional(self.record(operation,'intent.json')) is not None:
                 return {'schemaVersion':1,'requestId':operation,'state':'UNKNOWN','replayed':False}
             raise RuntimeError('Original transport configuration not found')
-        ticket=self.source.json(self.record(operation,'intent.json'));self.validate_ticket(ticket)
-        if (result!=self.expected_result(ticket) or ack!={'schemaVersion':1,'requestId':operation,
-                'resultSha256':self.source.digest(self.source.raw(self.record(operation,'result.json'))),
-                'publicSha256':self.source.digest(self.profile.encode(ticket['config']).encode())}):
-            raise RuntimeError('Original transport completion receipt changed')
+        self.published(operation)
         ready='REFUSED'
         try:
             self.profile.check();current=self.check()
@@ -3403,23 +3435,29 @@ class NativeTransport:
         return {'initializationId':initialization,'state':state,'requestId':None,
                 'originalEndpoint':endpoint,'endpoint':endpoint}
 
-    def configure(self,operation,endpoint):
+    def configure(self,operation,endpoint,previous=None):
         self.source.uuid(operation);self.address(endpoint)
+        if previous is not None:self.source.uuid(previous)
         if os.path.lexists(self.legacy.path(self.PENDING)) or os.path.lexists(self.legacy.path(self.record(operation,'intent.json'))):
             original=self.source.optional(self.PENDING) or self.source.json(self.record(operation,'intent.json'))
-            if original.get('requestId')!=operation or original.get('config',{}).get('endpoint')!=endpoint:
+            if (original.get('requestId')!=operation or original.get('config',{}).get('endpoint')!=endpoint
+                    or (original.get('previousPublication') or {}).get('requestId')!=previous):
                 raise RuntimeError('Original transport request parameters changed')
             return self.status(operation)
         self.profile.check()
-        if self.check() is not None:raise RuntimeError('Original transport configuration already exists')
         anchors,local=self.anchors();self.stopped(local)
         with self.source.package_locks():
-            self.profile.check();self.stopped(local);receipt,raw=self.receipt(local)
+            self.profile.check();self.stopped(local);current=self.check()
+            prior=self.source.optional(self.CURRENT)
+            if (current or {}).get('requestId')!=previous:
+                raise RuntimeError('Review the current transport operation before replacement')
+            receipt,raw=self.receipt(local)
             original=receipt['material']['endpoint']
             if self.address(original)!=self.address(endpoint):
                 raise RuntimeError('Transport configuration must retain its original HTTPS host')
-            if (urlsplit(original).port or 443)==(urlsplit(endpoint).port or 443):
-                raise RuntimeError('Transport port must differ from the registered port')
+            selected=current['endpoint'] if current else original
+            if (urlsplit(selected).port or 443)==(urlsplit(endpoint).port or 443):
+                raise RuntimeError('Transport port must differ from the current port')
             identity=self.profile.descriptor()
             business={'identity':identity,'initializationId':anchors['initializationId']}
             state,summary=self.snapshot(local,business=business)
@@ -3428,13 +3466,15 @@ class NativeTransport:
                     'gatewayId':receipt['material']['gatewayId'],'originalEndpoint':original,
                     'endpoint':endpoint,'identityReceiptSha256':summary['identityReceiptSha256'],
                     'minimumBindingGeneration':summary['bindingGeneration'],'unitStarted':False,'remoteEnabled':False}
-            self.validate_config(config)
             if self.source.digest(raw)!=summary['identityReceiptSha256']:
                 raise RuntimeError('Original transport identity changed during inspection')
             ticket={'schemaVersion':2,'requestId':operation,'config':config,'state':state,'retainedEnrollment':summary,
                     'retainedBusiness':business['report'],'identityAtConfiguration':identity,
                     'sourcePairAtConfiguration':self.source.optional(SourceUpdate.CURRENT),
                     'initializationReceiptSha256':self.source.digest(self.source.raw(V2_ADMIN+'/initialization.json'))}
+            if prior is not None:
+                config.update(schemaVersion=2,profile='native-transport-endpoint-v2')
+                ticket.update(schemaVersion=3,previousPublication=prior)
             self.validate_ticket(ticket)
             self.source.immutable(self.PENDING,self.profile.encode(ticket))
             self.profile.directory(self.RECORDS,0,0,0o700,True);self.profile.directory(self.RECORDS+'/'+operation,0,0,0o700,True)
@@ -3455,7 +3495,7 @@ class NativeTransport:
             raise RuntimeError('Original transport configuration code epoch changed')
         self.source.verify_chain(self.source.json(V2_ADMIN+'/initialization.json'),ticket['identityAtConfiguration'])
         business=None
-        if ticket['schemaVersion']==2:
+        if ticket['schemaVersion']>=2:
             business={'identity':ticket['identityAtConfiguration'],'initializationId':config['initializationId'],
                       'report':ticket['retainedBusiness']}
         state,summary=self.snapshot(local,ticket['retainedEnrollment'],business=business)
@@ -3466,17 +3506,31 @@ class NativeTransport:
                 or config['minimumBindingGeneration']!=receipt['bindingGeneration']
                 or config['identityReceiptSha256']!=self.source.digest(receipt_raw)):
             raise RuntimeError('Original transport configuration does not match its retained identity')
+        previous=ticket.get('previousPublication')
+        previous_config=None
+        if previous is not None:
+            history=list(self.history(previous))
+            if operation in {entry['requestId'] for entry in history}:
+                raise RuntimeError('Cyclic original transport publication history')
+            previous_config=history[0]['config']
+            if (previous_config['gatewayId']!=config['gatewayId']
+                    or (urlsplit(previous_config['endpoint']).port or 443)==(urlsplit(config['endpoint']).port or 443)):
+                raise RuntimeError('Original transport predecessor differs from the requested change')
+        raw=self.profile.encode(self.expected_result(ticket)).encode()
+        pointer={'schemaVersion':1,'requestId':operation,'sha256':self.source.digest(raw)}
+        current=self.source.optional(self.CURRENT)
+        public=self.source.optional(self.PUBLIC,0o644)
+        if (current not in (previous,pointer) or public not in (previous_config,config)
+                or current==pointer and public!=config):
+            raise RuntimeError('Current transport publication changed during original operation')
         # The global intent precedes the private index. Filling a missing index
         # is permitted only with that exact original intent and untouched state.
         self.profile.directory(self.RECORDS,0,0,0o700,True);self.profile.directory(self.RECORDS+'/'+operation,0,0,0o700,True)
         self.source.immutable(self.record(operation,'intent.json'),self.profile.encode(ticket))
         if self.source.json(self.record(operation,'intent.json'))!=ticket:raise RuntimeError('Original transport intent differs')
-        raw=self.profile.encode(self.expected_result(ticket)).encode();self.source.immutable(self.record(operation,'result.json'),raw)
-        if self.source.optional(self.PUBLIC,0o644) not in [None,config]:raise RuntimeError('Current transport public configuration changed')
-        if self.source.optional(self.PUBLIC,0o644)!=config:self.source.replace(self.PUBLIC,self.profile.encode(config).encode(),0o644)
-        pointer={'schemaVersion':1,'requestId':operation,'sha256':self.source.digest(raw)}
-        if self.source.optional(self.CURRENT) not in [None,pointer]:raise RuntimeError('Current transport pointer changed')
-        if self.source.optional(self.CURRENT)!=pointer:self.source.replace(self.CURRENT,self.profile.encode(pointer).encode(),0o600)
+        self.source.immutable(self.record(operation,'result.json'),raw)
+        self.source.replace(self.PUBLIC,self.profile.encode(config).encode(),0o644,resume_companion=True)
+        self.source.replace(self.CURRENT,self.profile.encode(pointer).encode(),0o600,resume_companion=True)
         self.source.immutable(self.record(operation,'published.json'),self.profile.encode({'schemaVersion':1,'requestId':operation,
             'resultSha256':pointer['sha256'],'publicSha256':self.source.digest(self.profile.encode(config).encode())}))
         self.check();self.legacy.path(self.PENDING).unlink()
@@ -4906,7 +4960,9 @@ def main():
     for name in ['configure-native-transport-endpoint','complete-native-transport-endpoint','native-transport-endpoint-status']:
         transport=actions.add_parser(name);transport.add_argument('--request-id',required=True)
         transport.add_argument('--initialization-id',required=True)
-        if name=='configure-native-transport-endpoint':transport.add_argument('--endpoint',required=True)
+        if name=='configure-native-transport-endpoint':
+            transport.add_argument('--endpoint',required=True)
+            transport.add_argument('--previous-request-id')
     for name in ('configure-configuration-write', 'configuration-write-status'):
         config_write = actions.add_parser(name)
         config_write.add_argument('--initialization-id', required=True)
@@ -5022,7 +5078,8 @@ def main():
         elif args.action=='inspect-native-transport-endpoint':
             print(json.dumps(setup.inspect_transport()))
         elif args.action in ['configure-native-transport-endpoint','complete-native-transport-endpoint','native-transport-endpoint-status']:
-            print(json.dumps(setup.transport_action(args.action,args.request_id,args.initialization_id,getattr(args,'endpoint',None))))
+            print(json.dumps(setup.transport_action(args.action,args.request_id,args.initialization_id,
+                getattr(args,'endpoint',None),getattr(args,'previous_request_id',None))))
         elif args.action in ('configure-configuration-write', 'configuration-write-status'):
             enabled = args.enabled == 'yes' if args.action == 'configure-configuration-write' else None
             print(json.dumps(setup.configuration_write_action(args.initialization_id, enabled)))

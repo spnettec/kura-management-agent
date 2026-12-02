@@ -58,7 +58,7 @@ class NativeTransportTests(unittest.TestCase):
         self.configure();path=self.setup.path(self.control.PUBLIC);before=path.stat()
         self.assertEqual(self.configure()['state'],'APPLIED')
         with self.assertRaisesRegex(RuntimeError,'parameters changed'):self.control.configure(self.operation,self.endpoint+'/')
-        with self.assertRaisesRegex(RuntimeError,'already exists'):self.control.configure(str(uuid.uuid4()),self.endpoint)
+        with self.assertRaisesRegex(RuntimeError,'Review the current transport'):self.control.configure(str(uuid.uuid4()),self.endpoint)
         self.assertEqual(before,path.stat());self.assert_retained()
 
     def interrupted(self,target,method):
@@ -176,7 +176,56 @@ class NativeTransportTests(unittest.TestCase):
 
     def test_changed_result_bytes_cannot_report_original_applied_fate(self):
         self.configure();p=self.setup.path(self.control.record(self.operation,'result.json'));p.write_bytes(p.read_bytes()+b' ')
-        with self.assertRaisesRegex(RuntimeError,'completion receipt changed'):self.control.status(self.operation)
+        with self.assertRaisesRegex(RuntimeError,'result or publication proof changed'):self.control.status(self.operation)
+
+    def test_return_to_registered_port_preserves_history_and_refuses_a_stale_reviewer(self):
+        self.configure()
+        original=self.source.json(self.control.CURRENT)
+        files={p:p.read_bytes() for p in self.control.proof_assets()
+               if p.is_file() and self.operation in str(p)}
+        operation=str(uuid.uuid4())
+        with self.assertRaisesRegex(RuntimeError,'Review the current transport'):
+            self.control.configure(operation,self.original,str(uuid.uuid4()))
+        self.assertEqual(self.control.configure(operation,self.original,self.operation)['currentReadiness'],'READY')
+        self.assertEqual(self.control.check()['endpoint'],self.original)
+        self.assertEqual(self.source.json(self.control.record(operation,'intent.json'))['previousPublication'],original)
+        self.assertEqual(self.control.status(self.operation)['state'],'APPLIED')
+        self.assertEqual(self.control.status(self.operation)['currentReadiness'],'REFUSED')
+        self.assertEqual(len(self.control.proof_assets()),11)
+        self.assertEqual(files,{p:p.read_bytes() for p in files})
+        self.assert_retained()
+
+    def test_interrupted_replacement_resumes_only_the_reviewed_predecessor(self):
+        self.configure()
+        operation=str(uuid.uuid4())
+        replace=self.control.source.replace
+
+        def lose_reply(path,*args,**kwargs):
+            replace(path,*args,**kwargs)
+            if path==self.control.PUBLIC:raise OSError('after replacing the public port')
+
+        with patch.object(self.control.source,'replace',side_effect=lose_reply):
+            with self.assertRaisesRegex(OSError,'replacing the public port'):
+                self.control.configure(operation,self.original,self.operation)
+        self.assertEqual(self.control.status(operation)['state'],'UNKNOWN')
+        self.assertEqual(self.control.status(self.operation)['state'],'APPLIED')
+        with self.assertRaisesRegex(RuntimeError,'original outcome'):
+            self.profile.check()
+        with self.assertRaisesRegex(RuntimeError,'original transport'):
+            self.control.complete(str(uuid.uuid4()))
+        self.assertEqual(self.control.complete(operation)['currentReadiness'],'READY')
+        self.assertEqual(self.control.check()['endpoint'],self.original)
+        self.assert_retained()
+
+    def test_modified_predecessor_blocks_current_release_and_preservation(self):
+        self.configure()
+        self.control.configure(str(uuid.uuid4()),self.original,self.operation)
+        file=self.setup.path(self.control.record(self.operation,'result.json'))
+        file.write_bytes(file.read_bytes()+b' ')
+        with self.assertRaisesRegex(RuntimeError,'result or publication proof changed'):
+            self.profile.check()
+        with self.assertRaisesRegex(RuntimeError,'result or publication proof changed'):
+            self.control.proof_assets()
 
     def test_source_evolution_preserves_original_transport_and_switch_proofs(self):
         self.configure();paths=self.control.proof_assets()+self.switch.proof_assets()
@@ -213,8 +262,8 @@ class NativeTransportBusinessTests(unittest.TestCase):
     def test_migrate_port_with_terminal_execution_wal_preserves_original_inputs_and_ack(self):
         original=self.control.source.replace
 
-        def lose_publication_reply(path,*args):
-            original(path,*args)
+        def lose_publication_reply(path,*args,**kwargs):
+            original(path,*args,**kwargs)
             if path==self.control.PUBLIC:raise OSError('original publication reply lost')
 
         with patch.object(native.RetainedBusiness,'execute',side_effect=self.terminal_inventory), \

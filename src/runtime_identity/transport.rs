@@ -87,9 +87,10 @@ impl TransportEndpoint {
         receipt: &[u8],
     ) -> Result<String> {
         ensure!(
-            self.schema_version == 1
-                && self.profile == "native-transport-endpoint-v1"
-                && self.initialization_id == peer.initialization_id
+            matches!(
+                (self.schema_version, self.profile.as_str()),
+                (1, "native-transport-endpoint-v1") | (2, "native-transport-endpoint-v2")
+            ) && self.initialization_id == peer.initialization_id
                 && self.peer_authorization_id == peer.request_id
                 && self.native_uid == identity.uid
                 && self.control_gid == identity.gid
@@ -129,8 +130,9 @@ impl TransportEndpoint {
         }
         ensure!(
             endpoint_host(&self.original_endpoint)? == endpoint_host(&self.endpoint)?
-                && self.original_endpoint.trim_end_matches('/')
-                    != self.endpoint.trim_end_matches('/')
+                && (self.schema_version == 2
+                    || self.original_endpoint.trim_end_matches('/')
+                        != self.endpoint.trim_end_matches('/'))
                 && [
                     self.original_endpoint.trim_end_matches('/'),
                     self.endpoint.trim_end_matches('/')
@@ -294,6 +296,33 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+    #[test]
+    fn a_replacement_can_return_to_the_registered_port_without_changing_identity() {
+        let (identity, peer, mut value) = fixture();
+        value["endpoint"] = value["originalEndpoint"].clone();
+        let select = |data| {
+            serde_json::from_value::<TransportEndpoint>(data)
+                .unwrap()
+                .select(
+                    &identity,
+                    &peer,
+                    "https://center.invalid:18443",
+                    "retained-gateway",
+                    1,
+                    b"original receipt",
+                )
+        };
+        assert!(select(value.clone()).is_err());
+        value["schemaVersion"] = 2.into();
+        assert!(select(value.clone()).is_err());
+        value["profile"] = "native-transport-endpoint-v2".into();
+        assert_eq!(
+            select(value.clone()).unwrap(),
+            "https://center.invalid:18443"
+        );
+        value["endpoint"] = "https://different.invalid:18443".into();
+        assert!(select(value).is_err());
     }
     #[test]
     fn independently_validated_renewal_retains_only_the_same_gateway_and_center_route() {
