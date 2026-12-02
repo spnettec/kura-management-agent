@@ -173,7 +173,7 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
     };
     let id = template::operation(operation)?;
     let method = match phase.as_str() {
-        "original" | "seal" | "stopped-source" | "retire" | "retirement-original" => None,
+        "original" | "seal" | "stopped-source" | "retire" | "retirement-original" | "retired-inverse-review" => None,
         "prepare" => Some("network.nm.ownership.startup.prepare"),
         "verify" => Some("network.nm.ownership.startup.verify"),
         "stop" => Some("network.nm.ownership.startup.stop"),
@@ -204,6 +204,17 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
             }
             if phase == "retirement-original" {
                 return store.retirement_original(&journal, &plan);
+            }
+            if phase == "retired-inverse-review" {
+                let retired = store.retirement_original(&journal, &plan)?;
+                let transfer = plan.baseline.native_transfer.as_ref().context("CONFLICT: original native transfer missing")?;
+                let mut coordinator = Coordinator::observer(broker::open_reviewed_scope()?, root);
+                coordinator.use_native_startup_profile();
+                let mut review = coordinator.review_retired_inverse(transfer)?;
+                ensure!(retired == store.retirement_original(&journal, &plan)?, "CONFLICT: retirement changed during inverse review");
+                review["retirementSha256"] = retired["retirementSha256"].clone();
+                review["state"] = json!("RETIRED_INVERSE_REVIEWED");
+                return Ok(review);
             }
             store.require_unretired()?;
             if phase == "stopped-source" || phase == "retire" {

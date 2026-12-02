@@ -4,6 +4,28 @@ use super::*;
 
 impl Coordinator {
     #[cfg(target_os = "linux")]
+    pub(in crate::nm) fn review_retired_inverse(&self, transfer: &handover::native::Transfer) -> Result<Value> {
+        let deadline = Instant::now() + Duration::from_secs(35);
+        self.require_retirement_children_settled(deadline)?;
+        let snapshot = Snapshot::take(&self.root)?;
+        let (context, mut result) = self.imported_stopped_context(&snapshot, deadline, |_, kernel| {
+            snapshot.retired_inverse_review(transfer, kernel)
+        })?;
+        ensure!(context.active.binding.operation() == transfer.operation_id
+            && context.active.baseline.native_transfer.as_ref() == Some(transfer),
+            "CONFLICT: inverse transfer belongs to another original owner");
+        let proof = Verified { context };
+        self.recheck_imported_authority(&snapshot, &proof, deadline)?;
+        self.require_retirement_children_settled(deadline)?;
+        let RuntimeAuthority::Stopped { challenge, .. } = &proof.context.authority else {
+            anyhow::bail!("FORBIDDEN: retired inverse requires the stopped original owner");
+        };
+        result["physicalEpoch"] = serde_json::to_value(challenge.epoch())?;
+        result["cohortDigest"] = json!(proof.cohort());
+        Ok(result)
+    }
+
+    #[cfg(target_os = "linux")]
     pub(in crate::nm) fn review_stopped_retirement(&self, operation: uuid::Uuid) -> Result<Value> {
         let deadline = Instant::now() + Duration::from_secs(35);
         self.require_retirement_children_settled(deadline)?;

@@ -101,6 +101,9 @@ Core 完全停止后，本机 Root 可使用同一安装版的 `native-nm-startu
 
 本机 Root 使用同一原号和确认令牌调用 `native-nm-startup <原接管 ID> retire`。实际 Core 全停、当前来源通过核验、NM 子事务已归档、NetworkManager 检查点清零且导入策略历史已结算后，命令发布一次保留原记录的退役回执。退役阻止本机 writer 和已接管 Core 再次启动。NetworkManager 持续运行，冷启仍按原确认回执恢复防火墙保护。遇到输出丢失时，使用 `retirement-original` 沿原号读取退役回执。
 
+退役后可用同一原号和令牌执行 `native-nm-startup <原接管 ID> retired-inverse-review`。该命令在共享锁内核对原退役回执、当前已停 Core、NetworkManager 和防火墙来源，并按当前规则句柄编码逆向批次。返回值包含启动代、内核代际、命令数、批次及线格式 SHA-256。审查期间内核规则保持原状。
+
+
 ## 契约文档（`docs/`）
 
 启动与交接：`controlled-startup-v1`、`guarded-normal-startup-v1`、`ordinary-boot-adoption-v1`、

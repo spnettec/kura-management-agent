@@ -907,8 +907,12 @@ impl Local {
                             let ambiguous = recovery_write || native_handover_write || (imported && !f.method.ends_with(".review"));
                             let result = tokio::time::timeout(budget,
                                   async {
+                                      #[cfg(target_os = "linux")]
+                                      let native_firewall_view = local.native_nm_observer && f.method == "firewall.kura.view";
+                                      #[cfg(not(target_os = "linux"))]
+                                      let native_firewall_view = false;
                                       if matches!(f.method.as_str(),"network.nm.template.deposit"|"network.nm.template.confirmed"|"network.nm.template.chunk")
-                                          || (local.native_nm_observer && f.method == "firewall.kura.view") {
+                                          || native_firewall_view {
                                           local.nm_core_request(&f,peer,registered,epoch).await
                                       }
                                       else {local.local_request(&f, peer, registered).await}

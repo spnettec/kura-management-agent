@@ -542,3 +542,6 @@ pub(crate) use boot::{BootImage, PublishedBaseline, SharedRestore, validate_boot
 
 #[cfg(all(test, target_os = "linux"))]
 mod kernel_tests;
+
+#[cfg(any(target_os = "linux", test))]
+mod retired;
