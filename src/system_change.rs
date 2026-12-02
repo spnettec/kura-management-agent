@@ -103,6 +103,20 @@ impl Guard {
         Ok(Self { file })
     }
 
+    /// A local administrative caller keeps this exact open description locked across
+    /// Core publication. Validate the inherited Linux flock without taking a new one.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn borrowed_retired_inverse(root: &Path, raw: i32) -> Result<Self> {
+        use std::os::fd::FromRawFd;
+        ensure!(raw > 2, "INVALID_ARGUMENT: inherited system-change descriptor");
+        let duplicate = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 3) };
+        ensure!(duplicate >= 0, "CONFLICT: unavailable handback descriptor");
+        let guard = Self { file: unsafe { File::from_raw_fd(duplicate) } };
+        guard.require_original_exclusive(root)?;
+        Self::admit(root, Subsystem::RetiredInverse)?;
+        Ok(guard)
+    }
+
     fn open_existing(root: &Path) -> Result<File> {
         let file = OpenOptions::new()
             .read(true)

@@ -173,7 +173,7 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
     };
     let id = template::operation(operation)?;
     let method = match phase.as_str() {
-        "retired-handback-source" | "original" | "seal" | "stopped-source" | "retire" | "retirement-original" | "retired-inverse-review" | "retired-inverse-prepare" | "retired-inverse-apply" | "retired-inverse-original" => None,
+        "retired-handback-source-fd" | "retired-handback-source" | "original" | "seal" | "stopped-source" | "retire" | "retirement-original" | "retired-inverse-review" | "retired-inverse-prepare" | "retired-inverse-apply" | "retired-inverse-original" => None,
         "prepare" => Some("network.nm.ownership.startup.prepare"),
         "verify" => Some("network.nm.ownership.startup.verify"),
         "stop" => Some("network.nm.ownership.startup.stop"),
@@ -184,12 +184,15 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
         _ => anyhow::bail!("INVALID_ARGUMENT: fixed native startup phase required"),
     };
     let inverse_digest = matches!(phase.as_str(), "retired-inverse-prepare" | "retired-inverse-apply");
-    ensure!(rest.len() == usize::from(phase == "seal" || phase == "retired-handback-source" || inverse_digest),
+    let borrowed = phase == "retired-handback-source-fd";
+    let handback = phase == "retired-handback-source" || borrowed;
+    ensure!(rest.len() == usize::from(phase == "seal" || handback || inverse_digest) + usize::from(borrowed),
         "INVALID_ARGUMENT: unexpected native startup arguments");
     let expected = if inverse_digest {
         ensure!(hex(&rest[0], 64), "INVALID_ARGUMENT: expected a reviewed SHA-256");
         Some(rest[0].clone())
     } else { None };
+    let descriptor = if borrowed { Some(rest[1].parse::<i32>().context("INVALID_ARGUMENT: original lock descriptor")?) } else { None };
     let phase = phase.clone();
     let rest_id = rest.first().cloned();
     let request = rest.first().map(PathBuf::from);
@@ -198,7 +201,9 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
         let root = writer_broker::writer_root()?.context("UNSUPPORTED: original native NM writer Root is absent")?;
         let store = Store::new(root);
         {
-            let guard = if inverse_digest || phase == "retired-handback-source" {
+            let guard = if let Some(fd) = descriptor {
+                Guard::borrowed_retired_inverse(root, fd)?
+            } else if inverse_digest || handback {
                 Guard::acquire_existing_for(root, Subsystem::RetiredInverse, Duration::from_secs(3))?
             } else if phase == "retire" {
                 Guard::acquire_existing_for(root, Subsystem::NmOwnership, Duration::from_secs(3))?
@@ -214,7 +219,7 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
             if phase == "retirement-original" {
                 return store.retirement_original(&journal, &plan);
             }
-            if phase == "retired-handback-source" {
+            if handback {
                 let matrix = template::operation(rest_id.as_deref().context("INVALID_ARGUMENT: original NM transaction required")?)?;
                 let retired = store.retirement_original(&journal, &plan)?;
                 let transfer = plan.baseline.native_transfer.as_ref().context("CONFLICT: original native transfer missing")?;
