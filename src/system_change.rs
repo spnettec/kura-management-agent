@@ -1,9 +1,9 @@
 //! A single OS-backed admission boundary for network, firewall, recovery and
 //! online Kura writes. Persistent unresolved journals survive releasing the lock.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
-    fs::{File, OpenOptions},
-    os::unix::{fs::OpenOptionsExt, io::AsRawFd},
+    fs::{File, Metadata, OpenOptions},
+    os::unix::{fs::{MetadataExt, OpenOptionsExt}, io::AsRawFd},
     path::Path,
 };
 
@@ -21,7 +21,9 @@ pub enum Subsystem {
     SystemControl,
 }
 pub struct Guard {
-    _file: File,
+    // Closing the final copy releases the flock. A duplicate handed to a
+    // worker must keep the phase locked if the originating process exits.
+    file: File,
 }
 
 impl Guard {
@@ -44,7 +46,7 @@ impl Guard {
             unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
             "CONFLICT: Core boot maintenance is executing"
         );
-        Ok(Self { _file: file })
+        Ok(Self { file })
     }
     pub fn acquire(root: &Path, caller: Subsystem) -> Result<Self> {
         let guard = Self::observe(root)?;
@@ -93,17 +95,19 @@ impl Guard {
             unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) } == 0,
             "CONFLICT: another system change is executing"
         );
-        Ok(Self { _file: file })
+        Ok(Self { file })
     }
 
     fn open_existing(root: &Path) -> Result<File> {
-        use std::os::unix::fs::MetadataExt;
-
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(root.join("system-change.lock"))?;
-        let metadata = file.metadata()?;
+        Self::validate_file(&file.metadata()?)?;
+        Ok(file)
+    }
+
+    fn validate_file(metadata: &Metadata) -> Result<()> {
         ensure!(
             metadata.is_file()
                 && metadata.nlink() == 1
@@ -111,7 +115,37 @@ impl Guard {
                 && metadata.mode() & 0o7777 == 0o600,
             "FORBIDDEN: unsafe original system-change lock"
         );
-        Ok(file)
+        Ok(())
+    }
+
+    /// Verify the exact already-exclusive open file description and the current
+    /// name. The independently opened contender must see the lock held first;
+    /// a merely open descriptor cannot establish authority by acquiring it here.
+    pub(crate) fn require_original_exclusive(&self, root: &Path) -> Result<()> {
+        let owned = self.file.metadata()?;
+        Self::validate_file(&owned)?;
+        let contender = Self::open_existing(root).context("CONFLICT: original system-change lock unavailable")?;
+        let named = contender.metadata()?;
+        ensure!(
+            (named.dev(), named.ino()) == (owned.dev(), owned.ino()),
+            "CONFLICT: original system-change lock replaced"
+        );
+        let shared = unsafe { libc::flock(contender.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+        ensure!(
+            shared < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock,
+            "CONFLICT: original system-change lock is not exclusive"
+        );
+        ensure!(
+            unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+            "CONFLICT: different holder of system-change lock"
+        );
+        let current = std::fs::symlink_metadata(root.join("system-change.lock"))?;
+        Self::validate_file(&current)?;
+        ensure!(
+            (current.dev(), current.ino()) == (owned.dev(), owned.ino()),
+            "CONFLICT: original system-change lock replaced"
+        );
+        Ok(())
     }
 
     /// Serialize a coherent observation without admitting a system write. This
@@ -122,7 +156,7 @@ impl Guard {
             unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
             "CONFLICT: another system change is executing"
         );
-        Ok(Self { _file: file })
+        Ok(Self { file })
     }
     /// Wait for a coherent original-outcome query that can settle already-issued evidence.
     pub(crate) fn observe_exclusive_for(root: &Path, timeout: std::time::Duration) -> Result<Self> {
@@ -141,7 +175,7 @@ impl Guard {
         let started = std::time::Instant::now();
         loop {
             if unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) } == 0 {
-                return Ok(Self { _file: file });
+                return Ok(Self { file });
             }
             let error = std::io::Error::last_os_error();
             if !matches!(error.raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) {
@@ -164,8 +198,9 @@ impl Guard {
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(root.join("system-change.lock"))?;
+        Self::validate_file(&file.metadata()?)?;
         Ok(file)
     }
     fn admit(root: &Path, caller: Subsystem) -> Result<()> {
@@ -270,17 +305,73 @@ impl Guard {
     }
 }
 
-impl Drop for Guard {
-    fn drop(&mut self) {
-        unsafe {
-            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn original_lock_proof_rejects_shared_and_replaced_files() {
+        let root = std::env::temp_dir().join(format!("original-system-lock-{}", uuid::Uuid::new_v4()));
+        let writer = Guard::observe(&root).unwrap();
+        writer.require_original_exclusive(&root).unwrap();
+        let same_inode = Guard { file: Guard::open_existing(&root).unwrap() };
+        let error = same_inode.require_original_exclusive(&root).unwrap_err();
+        assert_eq!(error.to_string(), "CONFLICT: different holder of system-change lock");
+        drop(writer);
+        let shared = Guard::observe_existing_shared(&root).unwrap();
+        assert!(shared.require_original_exclusive(&root).is_err());
+        drop(shared);
+
+        let writer = Guard::observe(&root).unwrap();
+        let original = root.join("system-change.lock");
+        std::fs::rename(&original, root.join("prior.lock")).unwrap();
+        let replacement = Guard::observe(&root).unwrap();
+        let error = writer.require_original_exclusive(&root).unwrap_err();
+        assert!(error.to_string().contains("original system-change lock replaced"), "{error}");
+        replacement.require_original_exclusive(&root).unwrap();
+        drop(replacement);
+        drop(writer);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inherited_lock_remains_exclusive_until_the_last_open_description_closes() {
+        use std::{
+            os::unix::process::CommandExt,
+            process::{Command, Stdio},
+        };
+
+        let root = std::env::temp_dir().join(format!("inherited-system-lock-{}", uuid::Uuid::new_v4()));
+        let guard = Guard::observe(&root).unwrap();
+        let descriptor = guard.file.as_raw_fd();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "read -r release"]).stdin(Stdio::piped());
+        unsafe {
+            command.pre_exec(move || {
+                // The executable fixture holds the same open file description.
+                // dup2 also clears FD_CLOEXEC on the recipient's descriptor.
+                let inherited = 9;
+                if descriptor == inherited {
+                    if libc::fcntl(descriptor, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                } else if libc::dup2(descriptor, inherited) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut holder = command.spawn().unwrap();
+        drop(guard);
+        let excluded = Guard::observe_existing_shared(&root).is_err();
+        drop(holder.stdin.take());
+        assert!(holder.wait().unwrap().code().is_some());
+        assert!(excluded, "a separate writer entered while the worker still held the lock");
+        Guard::observe(&root).unwrap().require_original_exclusive(&root).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn early_firewall_attaches_to_the_existing_lock_without_reinitializing_it() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};

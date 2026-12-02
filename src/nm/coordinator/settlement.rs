@@ -220,7 +220,7 @@ impl Coordinator {
         };
         Ok(nat_equal(actual.as_ref(),expected.as_ref()) && self.ensure_firewall_binding(journal).is_ok())
     }
-    fn restore_nat(&self, journal: &mut transaction::Journal, deadline: Instant) -> Result<NatRestoration> {
+    fn restore_nat(&self, guard: &Guard, journal: &mut transaction::Journal, deadline: Instant) -> Result<NatRestoration> {
         let baseline = journal.nat_before.as_ref().context("CONFLICT: NAT baseline missing")?;
         let before: Option<NatSet> = serde_json::from_value(baseline.get("nat").context("CONFLICT: NAT baseline shape")?.clone())?;
         let actual = match self.nat_observation(deadline)? {
@@ -238,12 +238,14 @@ impl Coordinator {
             Some(nat) => nat.render()?,
             None => format!("destroy table inet {NAT_TABLE}\n"),
         };
+        guard.require_original_exclusive(&self.root)?;
         let result = self.run_nft_until(&["-f","-"],Some(&text),deadline);
         result.map_err(|_| anyhow::anyhow!("OUTCOME_UNKNOWN: NAT restoration response unconfirmed"))?;
         let restored = self.observed_nat(deadline)?;
         Ok(if nat_equal(restored.as_ref(),before.as_ref()) {NatRestoration::Ready} else {NatRestoration::Unsafe})
     }
-    pub(super) fn rollback_settle(&self, journal: &mut transaction::Journal, deadline: Instant) -> Result<()> {
+    /// Restore and verify the original profiles and owned NAT before recording a terminal result.
+    pub(super) fn rollback_settle(&self, guard: &Guard, journal: &mut transaction::Journal, deadline: Instant) -> Result<()> {
         ownership::ensure_baseline(&self.root,journal.nat_before.as_ref().context("CONFLICT: NAT baseline missing")?)?;
         let owner = self.bound_owner(journal,deadline)?;
         let restored = match self.checkpoint_scope(journal,&owner,true,deadline)? {
@@ -254,7 +256,7 @@ impl Coordinator {
                 journal.rollback_dispatched = true;
                 self.save(journal)?;
                 let path = journal.checkpoint_path.as_deref().context("CONFLICT: original checkpoint missing")?;
-                self.mutate(&owner, Mutation::RollbackCheckpoint(path), deadline)
+                self.mutate(guard, &owner, Mutation::RollbackCheckpoint(path), deadline)
                     .map_err(|_| anyhow::anyhow!("OUTCOME_UNKNOWN: checkpoint rollback response unconfirmed"))?;
                 self.restored_after_rollback(journal, deadline)?
             }
@@ -269,13 +271,16 @@ impl Coordinator {
             anyhow::bail!("CONFLICT: rollback state not restored");
         }
         self.bound_owner(journal, deadline)?;
-        match self.restore_nat(journal,deadline)? {
-            NatRestoration::Ready => self.finish(journal,transaction::State::RolledBack),
+        match self.restore_nat(guard,journal,deadline)? {
+            NatRestoration::Ready => {
+                guard.require_original_exclusive(&self.root)?;
+                self.finish(journal,transaction::State::RolledBack)
+            }
             NatRestoration::Pending => anyhow::bail!("OUTCOME_UNKNOWN: original NAT restoration pending; no resend"),
             NatRestoration::Unsafe => {self.blocked(journal,"rollback-nat-mismatch")?;anyhow::bail!("CONFLICT: NAT restoration unproven");}
         }
     }
-    fn complete_confirm(&self, journal: &mut transaction::Journal, deadline: Instant, prevalidated: bool) -> Result<Value> {
+    fn complete_confirm(&self, guard: &Guard, journal: &mut transaction::Journal, deadline: Instant, prevalidated: bool) -> Result<Value> {
         ownership::confirmation(&self.root,journal)?;
         let owner = self.bound_owner(journal,deadline)?;
         match self.checkpoint_scope(journal,&owner,false,deadline)? {
@@ -288,7 +293,7 @@ impl Coordinator {
                 journal.checkpoint_destroy_dispatched = true;
                 self.save(journal)?;
                 let path = journal.checkpoint_path.as_deref().context("CONFLICT: original checkpoint missing")?;
-                self.mutate(&owner, Mutation::DestroyCheckpoint(path), deadline)
+                self.mutate(guard, &owner, Mutation::DestroyCheckpoint(path), deadline)
                     .map_err(|_| anyhow::anyhow!("OUTCOME_UNKNOWN: checkpoint confirmation response unconfirmed"))?;
             }
             Scope::Gone => {}
@@ -296,10 +301,11 @@ impl Coordinator {
         // Required after either destroy acknowledgement or observed absence:
         // an expired checkpoint may have restored the source after the decision.
         if !self.candidate_state(journal,deadline)? {return self.blocked(journal,"confirm-candidate-mismatch");}
+        guard.require_original_exclusive(&self.root)?;
         self.finish(journal,transaction::State::Committed)?;
         Ok(json!({"operationId":journal.operation_id.to_string(),"state":"COMMITTED","action":"confirmed"}))
     }
-    pub(super) fn confirm_settle(&self, journal: &mut transaction::Journal, deadline: Instant) -> Result<Value> {
+    pub(super) fn confirm_settle(&self, guard: &Guard, journal: &mut transaction::Journal, deadline: Instant) -> Result<Value> {
         ownership::ensure_baseline(&self.root,journal.nat_before.as_ref().context("CONFLICT: NAT baseline missing")?)?;
         let owner = self.bound_owner(journal,deadline)?;
         ensure!(matches!(self.checkpoint_scope(journal,&owner,false,deadline)?,Scope::Safe), "CONFLICT: owned checkpoint absent or changed");
@@ -307,9 +313,9 @@ impl Coordinator {
         journal.confirmed_decision = true;
         journal.state = transaction::State::ConfirmDecided;
         self.save(journal)?;
-        self.complete_confirm(journal,deadline,true)
+        self.complete_confirm(guard,journal,deadline,true)
     }
-    pub(super) fn recover_settle(&self) -> Result<Value> {
+    pub(super) fn recover_settle(&self, guard: &Guard) -> Result<Value> {
         let Some(mut journal) = self.journal()? else {return Ok(json!({"state":"NONE","action":"none"}));};
         if journal.state.terminal() || journal.state == transaction::State::RecoveryRequired {
             return Ok(json!({"state":serde_json::to_value(&journal.state)?,"action":"none"}));
@@ -330,13 +336,13 @@ impl Coordinator {
         }
         if journal.state == transaction::State::ConfirmDecided {
             if !journal.confirmed_decision {return self.blocked(&mut journal,"confirmation-decision-missing");}
-            return self.complete_confirm(&mut journal,deadline,false);
+            return self.complete_confirm(guard,&mut journal,deadline,false);
         }
         if journal.state == transaction::State::WaitConfirm && now() < journal.deadline_ms.unwrap_or(0) {
             return Ok(json!({"state":"WAIT_CONFIRM","action":"none"}));
         }
         let expired = journal.state == transaction::State::WaitConfirm;
-        match self.rollback_settle(&mut journal,deadline) {
+        match self.rollback_settle(guard,&mut journal,deadline) {
             Ok(()) => Ok(json!({"state":"ROLLED_BACK","action":if expired {"expired-rollback"} else {"checkpoint-rollback"}})),
             Err(_) if journal.state == transaction::State::RecoveryRequired => Ok(json!({"state":"RECOVERY_REQUIRED","action":"rollback-unproven"})),
             Err(error) => Err(error),

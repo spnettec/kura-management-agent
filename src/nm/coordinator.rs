@@ -13,6 +13,8 @@ use yofc_management_protocol::v1::{ErrorCode, Operation, ReadCommand, TaskResult
 pub(super) mod settlement;
 mod delegation;
 pub(in crate::nm) mod imported;
+#[cfg(all(test, target_os = "linux"))]
+mod live_lock_tests;
 
 pub(super) const NAT_TABLE: &str = "yofc_nm";
 const NAT_COMMENT: &str = "yofc nm auto";
@@ -184,9 +186,10 @@ impl Coordinator {
     fn save(&self, journal: &transaction::Journal) -> Result<()> {
         crate::durable::json(&self.journal_path(), journal)
     }
-    fn write<T>(&self, action: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
-        let _guard = Guard::acquire(&self.root, Subsystem::Nm)?;
-        action(self)
+    fn write<T>(&self, action: impl FnOnce(&Self, &Guard) -> Result<T>) -> Result<T> {
+        let guard = Guard::acquire(&self.root, Subsystem::Nm)?;
+        guard.require_original_exclusive(&self.root)?;
+        action(self, &guard)
     }
     fn publish_main_intent(&self, intent: &transaction::IntentHeader) -> Result<String> {
         let bytes = serde_json::to_vec(intent)?;
@@ -410,7 +413,7 @@ impl Coordinator {
         let guid = self.source.wire.server_guid(deadline)?;
         self.source.call_pinned((owner, path, interface), method, arguments, guid.as_deref(), deadline)
     }
-    fn mutate(&self, owner: &str, mutation: Mutation<'_>, deadline: Instant) -> Result<Value> {
+    fn mutate(&self, guard: &Guard, owner: &str, mutation: Mutation<'_>, deadline: Instant) -> Result<Value> {
         ensure!(Instant::now() < deadline, "TIMEOUT: NM write deadline");
         let journal = self.journal()?.context("CONFLICT: NM mutation journal missing")?;
         let original = journal.nm_identity.as_ref().context("CONFLICT: original NM bus binding missing")?;
@@ -418,10 +421,9 @@ impl Coordinator {
             original.identity.service_owner == owner && self.source.binding(deadline)? == *original,
             "CONFLICT: original NM service instance changed"
         );
-        self.source.wire.call(
-            &mutation.into_call(original)?,
-            deadline,
-        )
+        let call = mutation.into_call(original)?;
+        guard.require_original_exclusive(&self.root)?;
+        self.source.wire.call(&call, deadline)
     }
     fn owner(&self, deadline: Instant) -> Result<String> {
         Ok(self.source.identity(deadline)?.service_owner)
@@ -722,7 +724,7 @@ impl Coordinator {
         Ok(())
     }
     pub(super) fn prepare(&self, value: Value) -> Result<Value> {
-        self.write(|this| this.prepare_inner(value))
+        self.write(|this, _| this.prepare_inner(value))
     }
     fn prepare_inner(&self, value: Value) -> Result<Value> {
         // The admission reader fails closed on malformed evidence of any kind;
@@ -848,7 +850,7 @@ impl Coordinator {
     /// Explicitly retain a settled transaction's evidence under nm/history so
     /// a new proposal can start. Never runs on unresolved or malformed state.
     pub(super) fn archive(&self) -> Result<Value> {
-        self.write(|this| {
+        self.write(|this, _| {
             transaction::admission(&this.root)?;
             let Some(journal) = this.journal()? else {
                 anyhow::bail!("CONFLICT: no NM transaction to archive");
@@ -898,9 +900,9 @@ impl Coordinator {
 // ---------------------------------------------------------------------------
 impl Coordinator {
     pub(super) fn apply(&self) -> Result<Value> {
-        self.write(|this| this.apply_inner())
+        self.write(Self::apply_inner)
     }
-    fn apply_inner(&self) -> Result<Value> {
+    fn apply_inner(&self, guard: &Guard) -> Result<Value> {
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut journal = self.journal()?.context("CONFLICT: no NM transaction")?;
         // A retained dispatch intent cannot prove whether its call reached NM
@@ -955,6 +957,7 @@ impl Coordinator {
                     );
                     let values = fields(
                         self.mutate(
+                            guard,
                             &owner,
                             Mutation::CreateCheckpoint { devices, timeout_seconds: seconds },
                             deadline,
@@ -1037,6 +1040,7 @@ impl Coordinator {
                             .filter(|v| *v > 0)
                             .context("CONFLICT: NM applied profile intent version")?;
                         self.mutate(
+                            guard,
                             &owner,
                             Mutation::UpdateProfile { path, settings: &payload_settings, version: cas },
                             deadline,
@@ -1044,6 +1048,7 @@ impl Coordinator {
                             "OUTCOME_UNKNOWN: NM profile update response unconfirmed"
                         ))?;
                         self.mutate(
+                            guard,
                             &owner,
                             Mutation::ReapplyDevice { path: device, settings: &profile["applied"], applied_version },
                             deadline,
@@ -1114,6 +1119,7 @@ impl Coordinator {
                     self.ensure_role_binding(&journal,deadline)?;
                     self.require_forwarding(nat.as_ref())?;
                     if applies {
+                        guard.require_original_exclusive(&self.root)?;
                         self.apply_text(text, deadline).map_err(|_| anyhow::anyhow!(
                             "OUTCOME_UNKNOWN: automatic NAT response unconfirmed"))?;
                     }
@@ -1138,29 +1144,29 @@ impl Coordinator {
 // ---------------------------------------------------------------------------
 impl Coordinator {
     pub(super) fn confirm(&self, value: Value) -> Result<Value> {
-        self.write(|this| this.confirm_inner(value))
+        self.write(|this, guard| this.confirm_inner(guard, value))
     }
-    fn confirm_inner(&self, value: Value) -> Result<Value> {
+    fn confirm_inner(&self, guard: &Guard, value: Value) -> Result<Value> {
         let input: TokenInput = serde_json::from_value(value)
             .map_err(|_| anyhow::anyhow!("INVALID_ARGUMENT: NM confirmation"))?;
-        self.confirm_with(&input.token)
+        self.confirm_with(guard, &input.token)
     }
-    fn confirm_with(&self, token: &str) -> Result<Value> {
+    fn confirm_with(&self, guard: &Guard, token: &str) -> Result<Value> {
         let mut journal = self.journal()?.context("CONFLICT: no NM transaction")?;
         ensure!(journal.state == transaction::State::WaitConfirm, "CONFLICT: NM transaction state");
         ensure!(now() < journal.deadline_ms.unwrap_or(0), "CONFLICT: NM confirmation window expired");
         ensure!(journal.token.as_deref() == Some(token), "FORBIDDEN: token");
-        self.confirm_settle(&mut journal, Instant::now() + Duration::from_secs(20))
+        self.confirm_settle(guard, &mut journal, Instant::now() + Duration::from_secs(20))
     }
     pub(super) fn rollback(&self, value: Value) -> Result<Value> {
-        self.write(|this| this.rollback_inner(value))
+        self.write(|this, guard| this.rollback_inner(guard, value))
     }
-    fn rollback_inner(&self, value: Value) -> Result<Value> {
+    fn rollback_inner(&self, guard: &Guard, value: Value) -> Result<Value> {
         let input: TokenInput = serde_json::from_value(value)
             .map_err(|_| anyhow::anyhow!("INVALID_ARGUMENT: NM rollback"))?;
-        self.rollback_with(&input.token)
+        self.rollback_with(guard, &input.token)
     }
-    fn rollback_with(&self, token: &str) -> Result<Value> {
+    fn rollback_with(&self, guard: &Guard, token: &str) -> Result<Value> {
         let mut journal = self.journal()?.context("CONFLICT: no NM transaction")?;
         ensure!(
             !journal.state.terminal() && journal.state != transaction::State::RecoveryRequired,
@@ -1171,18 +1177,13 @@ impl Coordinator {
             "CONFLICT: confirmation already decided"
         );
         ensure!(journal.token.as_deref() == Some(token), "FORBIDDEN: token");
-        self.rollback_running(&mut journal)?;
+        self.rollback_settle(guard, &mut journal, Instant::now() + Duration::from_secs(20))?;
         Ok(json!({"operationId":journal.operation_id.hyphenated().to_string(),
             "state":serde_json::to_value(&journal.state)?}))
     }
-    /// Restore original profile fields and the captured owned NAT baseline.
-    /// Fresh readback must prove both before a terminal receipt is written.
-    fn rollback_running(&self, journal: &mut transaction::Journal) -> Result<()> {
-        self.rollback_settle(journal, Instant::now() + Duration::from_secs(20))
-    }
     /// Adjudicate original intents; never replay an unknown forward write.
     pub(super) fn recover(&self) -> Result<Value> {
-        self.write(|this| this.recover_settle())
+        self.write(Self::recover_settle)
     }
     pub(super) fn status(&self) -> Result<Value> {
         let journal = self.journal()?;
@@ -1369,7 +1370,7 @@ impl Coordinator {
         let command = command.clone();
         let authority = authority.to_owned();
         let connection = connection.to_owned();
-        self.write(move |this| {
+        self.write(move |this, guard| {
             let mut entered = false;
             let result = (|| -> Result<Value> {
                 match Operation::try_from(command.operation)? {
@@ -1393,7 +1394,7 @@ impl Coordinator {
                         });
                         this.save(&journal)?; // bind before applying
                         entered = true;
-                        this.apply_inner()?;
+                        this.apply_inner(guard)?;
                         let mut journal = this.journal()?.context("CONFLICT: NM journal")?;
                         journal.remote_binding.as_mut().unwrap().applied_at_ms = now();
                         this.save(&journal)?;
@@ -1446,9 +1447,9 @@ impl Coordinator {
                         this.save(&journal)?; // action identity before any side effect
                         entered = true;
                         if confirm {
-                            this.confirm_with(&action.confirmation_token)?;
+                            this.confirm_with(guard, &action.confirmation_token)?;
                         } else {
-                            this.rollback_with(&action.confirmation_token)?;
+                            this.rollback_with(guard, &action.confirmation_token)?;
                         }
                         let journal = this.journal()?.context("CONFLICT: NM journal")?;
                         this.archive_remote(&journal)?;
@@ -3789,6 +3790,24 @@ mod tests {
         assert_eq!(error.to_string(), "CONFLICT: NM applied version");
         assert!(f.engine.journal().unwrap().is_none());
         assert_eq!(f.call_count("CheckpointCreate"), 0);
+    }
+
+    #[test]
+    fn replacing_the_held_system_change_lock_cannot_dispatch_a_checkpoint() {
+        let mut f = Fixture::new(&["eth0"], &[("eth0", 4, 3)]);
+        let prepared = f.prepare(None).unwrap();
+        let guard = Guard::acquire(&f.root, Subsystem::Nm).unwrap();
+        std::fs::rename(f.root.join("system-change.lock"), f.root.join("original.lock")).unwrap();
+        let replacement = Guard::observe(&f.root).unwrap();
+        f.observe();
+        let error = f.engine.apply_inner(&guard).unwrap_err();
+        assert!(error.to_string().contains("original system-change lock replaced"), "{error}");
+        assert_eq!(f.call_count("CheckpointCreate"), 0);
+        assert_eq!(f.call_count("Update2"), 0);
+        assert_eq!(f.engine.status().unwrap()["transaction"]["operationId"], prepared["operationId"]);
+        assert_eq!(f.journal_state(), "CHECKPOINT_INTENT");
+        assert!(!transaction::admission(&f.root).unwrap());
+        replacement.require_original_exclusive(&f.root).unwrap();
     }
 
     #[test]
