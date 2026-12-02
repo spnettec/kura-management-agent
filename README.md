@@ -41,7 +41,7 @@ cargo clippy --locked --all-targets -- -D warnings
 
 ## 打包与安装
 
-`packaging/build.py` 有两个子命令，均要求显式输入与校验值：
+`packaging/build.py` 的源材料、Agent 和 NetworkManager 观察包入口如下。
 
 ```bash
 python3 packaging/build.py source --protocol <protocol.crate> --sha256 <SHA256> --destination <dir>
@@ -49,6 +49,8 @@ python3 packaging/build.py deb --binary <agent> --sha256 <SHA256> --architecture
   --version <version> --destination <dir> --source-manifest <manifest> \
   --bridge-bundle <bundle> --bridge-sha256 <SHA256> --core-loader-sha256 <SHA256> \
   --runtime-profile legacy-root-v1|native-nonroot-v1
+python3 packaging/build.py nm-observer-deb --version <native-agent-version> \
+  --destination <dir> --source-manifest <manifest>
 ```
 
 - 安装只配置账号与载荷：不启动 agent、不注册网关、不接管网卡、不改网络配置；网络写入需单独授权。
@@ -57,6 +59,16 @@ python3 packaging/build.py deb --binary <agent> --sha256 <SHA256> --architecture
   状态机拒绝（如未注册即 bind 返回 FORBIDDEN）。
 - 两种运行时 profile（`legacy-root-v1`、`native-nonroot-v1`）、保留/清除语义、防火墙与离线恢复见
   [packaging/README.md](packaging/README.md)。
+
+### NetworkManager 查读与预览
+
+`kura-management-nm-observer` 依赖同版本的 `native-nonroot-v1` Agent。安装后由本机管理员创建 Root 所有、权限为 0600 的 `/etc/kura-management-nm-observer/config.json`，审核 `interfaces` 后显式启动 `kura-management-nm-observer.socket`。
+
+```json
+{"schemaVersion":1,"interfaces":["eth0"]}
+```
+
+Agent 的本机管理 socket 使用 `network.nm.inspect` 查询实际来源。`network.nm.preview` 使用这一来源的 `sourceDigest` 和类型化提案做只读预览。预览要求受支持的持久有线连接。此配套包提供固定系统 D-Bus 的查读和预览。系统 NetworkManager 继续管理接口和配置。独立移除会停用 socket，保留管理员录入的接口范围。
 
 ## 契约文档（`docs/`）
 
