@@ -87,6 +87,8 @@ sudo /usr/sbin/runuser --user root --group kura-management -- \
 
 围栏完成后，Root 可在同一本机 socket 对原 `operationId` 调用 `network.nm.writer.handover` 的 `nativeApply`。命令携带原 `confirmationToken`，实际注册 JVM 排空后才允许派发内核批次。用 `nativeOriginal` 读取原结果。核对 `nativeTransfer.state=APPLIED` 后，以原号和原确认字段调用 `initialize`，再用 `initializationOriginal` 核对策略回执。两项原号读取均不再次派发其副作用。策略 `initialization.state=COMMITTED` 后，接管主状态仍需完成启动归属和租约提交。
 
+已注册的 Kura JVM 在双围栏和策略初始化完成后，可以通过 `network.nm.template.confirmed`、`network.nm.template.chunk` 和 `firewall.kura.view` 从同一个 native writer Root 读取原模板及确认策略。读取绑定原接管计划、密文摘要和当前注册连接。模板和防火墙视图均为只读。
+
 ## 契约文档（`docs/`）
 
 启动与交接：`controlled-startup-v1`、`guarded-normal-startup-v1`、`ordinary-boot-adoption-v1`、
