@@ -97,7 +97,7 @@ impl Coordinator {
         let header: transaction::IntentHeader = serde_json::from_slice(&bytes)?;
         let valid = crate::durable::hash(&bytes) == journal.intent_sha256
             && header.nm_identity == journal.nm_identity && header.nat_before == journal.nat_before
-            && journal.nm_identity.as_ref().is_some_and(|expected| expected.identity == observed.identity)
+            && journal.nm_identity.as_ref() == Some(&observed)
             && journal.nat_before.is_some();
         if !valid {
             self.blocked(journal, "original-nm-identity-unproven")?;
@@ -106,7 +106,7 @@ impl Coordinator {
         Ok(observed.identity.service_owner)
     }
     fn checkpoint(&self, owner: &str, path: &str, deadline: Instant) -> Result<Option<Checkpoint>> {
-        let value = self.call(owner,path,PROPERTIES,"GetAll",
+        let value = self.read_on(owner,path,PROPERTIES,"GetAll",
             &[json!({"type":"s","data":"org.freedesktop.NetworkManager.Checkpoint"})],deadline)?;
         let parsed = (|| -> Result<Checkpoint> {
             let values = fields(value,"a{sv}",1)?;
@@ -124,7 +124,7 @@ impl Coordinator {
     fn checkpoint_scope(&self, journal: &transaction::Journal, owner: &str, rollback: bool, deadline: Instant) -> Result<Scope> {
         let Some(path) = journal.checkpoint_path.as_deref() else {return Ok(Scope::Unsafe);};
         object_path(&json!(path),"Checkpoint")?;
-        let value = self.call(owner,ROOT,PROPERTIES,"Get",
+        let value = self.read_on(owner,ROOT,PROPERTIES,"Get",
             &[json!({"type":"s","data":MANAGER}),json!({"type":"s","data":"Checkpoints"})],deadline)?;
         let values = fields(value,"v",1)?;
         let live = variant(&values[0],"ao")?.as_array().context("CONFLICT: checkpoint list")?;
@@ -234,8 +234,8 @@ impl Coordinator {
                 journal.state = transaction::State::RollbackRunning;
                 journal.rollback_dispatched = true;
                 self.save(journal)?;
-                let path = journal.checkpoint_path.clone().unwrap();
-                self.call(&owner,ROOT,MANAGER,"CheckpointRollback",&[json!({"type":"o","data":path})],deadline)
+                let path = journal.checkpoint_path.as_deref().context("CONFLICT: original checkpoint missing")?;
+                self.mutate(&owner, Mutation::RollbackCheckpoint(path), deadline)
                     .map_err(|_| anyhow::anyhow!("OUTCOME_UNKNOWN: checkpoint rollback response unconfirmed"))?;
             }
             Scope::Gone => {journal.state = transaction::State::RollbackRunning;self.save(journal)?;}
@@ -262,8 +262,8 @@ impl Coordinator {
                 }
                 journal.checkpoint_destroy_dispatched = true;
                 self.save(journal)?;
-                self.call(&owner,ROOT,MANAGER,"CheckpointDestroy",
-                    &[json!({"type":"o","data":journal.checkpoint_path})],deadline)
+                let path = journal.checkpoint_path.as_deref().context("CONFLICT: original checkpoint missing")?;
+                self.mutate(&owner, Mutation::DestroyCheckpoint(path), deadline)
                     .map_err(|_| anyhow::anyhow!("OUTCOME_UNKNOWN: checkpoint confirmation response unconfirmed"))?;
             }
             Scope::Gone => {}

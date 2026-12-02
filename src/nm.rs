@@ -15,6 +15,7 @@ mod nat;
 pub(crate) mod roles;
 pub(crate) mod ownership;
 mod bus_guid;
+mod mutation;
 mod preview;
 pub(crate) mod transaction;
 

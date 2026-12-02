@@ -3,6 +3,7 @@
 //! guard held with the NM owner kind; lost results stay UNKNOWN and recovery
 //! is an adjudication over the original intent plus fresh observation.
 use super::*;
+use super::mutation::{CONFIRM_SECONDS, CONNECTION, Mutation};
 use crate::system_change::{Guard, Subsystem};
 use prost::Message;
 use rand_core::{OsRng, RngCore};
@@ -15,9 +16,7 @@ pub(in crate::nm) mod imported;
 
 pub(super) const NAT_TABLE: &str = "yofc_nm";
 const NAT_COMMENT: &str = "yofc nm auto";
-const CONNECTION: &str = "org.freedesktop.NetworkManager.Settings.Connection";
-const DEVICE: &str = "org.freedesktop.NetworkManager.Device";
-const MANAGER: &str = "org.freedesktop.NetworkManager";
+const MANAGER: &str = NAME;
 const LIMIT: u64 = 1 << 20;
 const PROFILE_ACTION: &str = "profile";
 const CHECKPOINT_ACTION: &str = "checkpoint";
@@ -399,7 +398,7 @@ impl Coordinator {
             })
             .collect()
     }
-    fn call(
+    fn read_on(
         &self,
         owner: &str,
         path: &str,
@@ -408,26 +407,19 @@ impl Coordinator {
         arguments: &[Value],
         deadline: Instant,
     ) -> Result<Value> {
+        let guid = self.source.wire.server_guid(deadline)?;
+        self.source.call_pinned((owner, path, interface), method, arguments, guid.as_deref(), deadline)
+    }
+    fn mutate(&self, owner: &str, mutation: Mutation<'_>, deadline: Instant) -> Result<Value> {
         ensure!(Instant::now() < deadline, "TIMEOUT: NM write deadline");
-        let expected_server_guid = if matches!(method, "CheckpointCreate" | "Update2" | "Reapply" | "CheckpointRollback" | "CheckpointDestroy") {
-            let journal = self.journal()?.context("CONFLICT: NM mutation journal missing")?;
-            let expected = journal.nm_identity.as_ref().context("CONFLICT: original NM bus binding missing")?;
-            let observed = self.source.binding(deadline)?;
-            ensure!(observed.identity == expected.identity && observed.identity.service_owner == owner,
-                "CONFLICT: original NM service instance changed");
-            Some(observed.server_guid)
-        } else {
-            self.source.wire.server_guid(deadline)?
-        };
+        let journal = self.journal()?.context("CONFLICT: NM mutation journal missing")?;
+        let original = journal.nm_identity.as_ref().context("CONFLICT: original NM bus binding missing")?;
+        ensure!(
+            original.identity.service_owner == owner && self.source.binding(deadline)? == *original,
+            "CONFLICT: original NM service instance changed"
+        );
         self.source.wire.call(
-            &BusCall {
-                destination: owner.into(),
-                path: path.into(),
-                interface: interface.into(),
-                method: method.into(),
-                arguments: arguments.to_vec(),
-                  expected_server_guid,
-            },
+            &mutation.into_call(original)?,
             deadline,
         )
     }
@@ -444,7 +436,7 @@ impl Coordinator {
     }
     fn profile_settings(&self, owner: &str, path: &str, deadline: Instant) -> Result<Value> {
         Ok(fields(
-            self.call(owner, path, CONNECTION, "GetSettings", &[], deadline)?,
+            self.read_on(owner, path, CONNECTION, "GetSettings", &[], deadline)?,
             "a{sa{sv}}",
             1,
         )?
@@ -754,7 +746,7 @@ impl Coordinator {
         let mut input: PrepareInput = serde_json::from_value(value)
             .map_err(|_| anyhow::anyhow!("INVALID_ARGUMENT: NM coordinator proposal"))?;
         ensure!(
-            (30..=300).contains(&input.confirm_seconds),
+            CONFIRM_SECONDS.contains(&input.confirm_seconds),
             "INVALID_ARGUMENT: confirmation window"
         );
         // The writer minimum is the version-id contract, not the preview's
@@ -954,13 +946,7 @@ impl Coordinator {
                     let seconds = payload["timeoutSeconds"]
                         .as_u64()
                         .context("CONFLICT: NM checkpoint intent")?;
-                    let devices = payload["devices"]
-                        .as_array()
-                        .filter(|devices| !devices.is_empty())
-                        .context("CONFLICT: NM checkpoint devices missing")?;
-                    for device in devices {
-                        object_path(device, "Devices")?;
-                    }
+                    let devices = payload["devices"].as_array().context("CONFLICT: NM checkpoint devices missing")?;
                     self.ensure_firewall_binding(&journal)?;
                     let owner = self.owner(deadline)?;
                     ensure!(
@@ -968,18 +954,9 @@ impl Coordinator {
                         "CONFLICT: unexpected NM checkpoint appeared"
                     );
                     let values = fields(
-                        self.call(
+                        self.mutate(
                             &owner,
-                            super::ROOT,
-                            MANAGER,
-                            "CheckpointCreate",
-                            &[
-                                json!({"type":"ao","data":devices}),
-                                json!({"type":"u","data":seconds}),
-                                // NM >= 1.24 takes a flags word; zero keeps the
-                                // documented rollback-only behavior.
-                                json!({"type":"u","data":0}),
-                            ],
+                            Mutation::CreateCheckpoint { devices, timeout_seconds: seconds },
                             deadline,
                         )?,
                         "o",
@@ -1055,30 +1032,20 @@ impl Coordinator {
                             profile["settings"].clone(),
                             &profile["edited"],
                         );
-                        self.call(
+                        let applied_version = profile["appliedVersion"]
+                            .as_u64()
+                            .filter(|v| *v > 0)
+                            .context("CONFLICT: NM applied profile intent version")?;
+                        self.mutate(
                             &owner,
-                            path,
-                            CONNECTION,
-                            "Update2",
-                            &[
-                                json!({"type":"a{sa{sv}}","data":payload_settings}),
-                                json!({"type":"u","data":0}),
-                                json!({"type":"a{sv}","data":{"version-id":{"type":"t","data":cas}}}),
-                            ],
+                            Mutation::UpdateProfile { path, settings: &payload_settings, version: cas },
                             deadline,
                         ).map_err(|_| anyhow::anyhow!(
                             "OUTCOME_UNKNOWN: NM profile update response unconfirmed"
                         ))?;
-                        self.call(
+                        self.mutate(
                             &owner,
-                            device,
-                            DEVICE,
-                            "Reapply",
-                            &[
-                                json!({"type":"a{sa{sv}}","data":profile["applied"]}),
-                                json!({"type":"t","data":profile["appliedVersion"]}),
-                                json!({"type":"u","data":0}),
-                            ],
+                            Mutation::ReapplyDevice { path: device, settings: &profile["applied"], applied_version },
                             deadline,
                         ).map_err(|_| anyhow::anyhow!(
                             "OUTCOME_UNKNOWN: NM reapply response unconfirmed"
@@ -1594,6 +1561,7 @@ mod tests {
         checkpoint_devices: Mutex<BTreeMap<String, Vec<String>>>,
         checkpoint_created: Mutex<BTreeMap<String, i64>>,
         bus_id: Mutex<String>,
+        server_guid: Mutex<String>,
         owner: Mutex<String>,
         applied: Mutex<Option<Value>>,
         applied_version: Mutex<u64>,
@@ -1657,7 +1625,7 @@ mod tests {
     }
     impl Wire for FakeWire {
         fn server_guid(&self, _: Instant) -> Result<Option<String>> {
-            Ok(Some("c".repeat(32)))
+            Ok(Some(self.server_guid.lock().unwrap().clone()))
         }
         fn call(&self, call: &BusCall, _: Instant) -> Result<Value> {
             self.calls.lock().unwrap().push((
@@ -1667,7 +1635,7 @@ mod tests {
                 call.method.clone(),
             ));
               if matches!(call.method.as_str(), "CheckpointCreate" | "Update2" | "Reapply" | "CheckpointRollback" | "CheckpointDestroy") {
-                  ensure!(call.expected_server_guid.as_deref() == Some("c".repeat(32).as_str()), "CONFLICT: missing server authentication binding");
+                  ensure!(call.expected_server_guid.as_deref() == Some(self.server_guid.lock().unwrap().as_str()), "CONFLICT: missing server authentication binding");
                   ensure!(call.destination == *self.owner.lock().unwrap(), "CONFLICT: stale NM unique destination");
               }
             match call.method.as_str() {
@@ -1819,6 +1787,7 @@ mod tests {
                 checkpoint_devices: Mutex::new(BTreeMap::new()),
                 checkpoint_created: Mutex::new(BTreeMap::new()),
                 bus_id: Mutex::new("a".repeat(32)),
+                server_guid: Mutex::new("c".repeat(32)),
                 owner: Mutex::new(":1.7".into()),
                 applied: Mutex::new(None),
                 applied_version: Mutex::new(1),
@@ -3788,6 +3757,41 @@ mod tests {
     }
 
     #[test]
+    fn original_handshake_guid_is_required_even_with_the_same_reported_bus_id_and_owner() {
+        let mut prepared = Fixture::new(&["eth0"], &[("eth0", 4, 3)]);
+        prepared.prepare(None).unwrap();
+        *prepared.wire.server_guid.lock().unwrap() = "d".repeat(32);
+        let error = prepared.apply().unwrap_err();
+        assert!(error.to_string().contains("original NM service instance changed"), "{error}");
+        assert_eq!(prepared.call_count("CheckpointCreate"), 0);
+        assert_eq!(prepared.call_count("Update2"), 0);
+
+        let mut running = Fixture::new(&["eth0"], &[("eth0", 4, 3)]);
+        running.prepare(None).unwrap();
+        *running.wire.fail_update2.lock().unwrap() = true;
+        running.apply().unwrap_err();
+        let original = running.wire.checkpoints.lock().unwrap().clone();
+        *running.wire.server_guid.lock().unwrap() = "d".repeat(32);
+        assert_eq!(running.engine.recover().unwrap()["state"], "RECOVERY_REQUIRED");
+        assert_eq!(running.call_count("CheckpointRollback"), 0);
+        assert_eq!(running.call_count("CheckpointDestroy"), 0);
+        assert_eq!(*running.wire.checkpoints.lock().unwrap(), original);
+        assert!(!transaction::admission(&running.root).unwrap());
+    }
+
+    #[test]
+    fn preparation_rejects_zero_applied_version_before_a_checkpoint_can_be_created() {
+        let mut f = Fixture::new(&["eth0"], &[("eth0", 4, 3)]);
+        f.source_digest();
+        *f.wire.applied.lock().unwrap() = Some(settings());
+        *f.wire.applied_version.lock().unwrap() = 0;
+        let error = f.prepare(None).unwrap_err();
+        assert_eq!(error.to_string(), "CONFLICT: NM applied version");
+        assert!(f.engine.journal().unwrap().is_none());
+        assert_eq!(f.call_count("CheckpointCreate"), 0);
+    }
+
+    #[test]
     fn checkpoint_recovery_contract_newer_overlapping_foreign_checkpoint_is_not_destroyed() {
         let mut f = Fixture::new(&["eth0"], &[("eth0", 4, 3)]);
         f.prepare(None).unwrap();
@@ -3935,13 +3939,20 @@ mod tests {
 
     #[test]
     fn update2_version_id_argument_binds_the_observed_profile_version() {
-        // Direct grammar check: the third Update2 argument repeats version-id
-        // with the explicit variant type, and never zero.
-        let args = vec![
-            json!({"type":"a{sa{sv}}","data":{"ipv4":{"method":{"type":"s","data":"manual"}}}}),
-            json!({"type":"u","data":0}),
-            json!({"type":"a{sv}","data":{"version-id":{"type":"t","data":7}}}),
-        ];
+        let binding = BusBinding {
+            identity: Identity { bus_id: "a".repeat(32), service_owner: ":1.7".into() },
+            server_guid: "c".repeat(32),
+        };
+        let settings = settings();
+        let call = Mutation::UpdateProfile {
+            path: "/org/freedesktop/NetworkManager/Settings/3",
+            settings: &settings,
+            version: 7,
+        }.into_call(&binding).unwrap();
+        assert_eq!(call.method, "Update2");
+        assert_eq!(call.arguments[1], json!({"type":"u","data":65}));
+        assert_eq!(call.expected_server_guid.as_ref(), Some(&binding.server_guid));
+        let args = call.arguments;
         let mut tokens = Vec::new();
         for argument in &args {
             let kind = argument["type"].as_str().unwrap();
