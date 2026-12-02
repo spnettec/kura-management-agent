@@ -173,7 +173,7 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
     };
     let id = template::operation(operation)?;
     let method = match phase.as_str() {
-        "original" | "seal" | "stopped-source" => None,
+        "original" | "seal" | "stopped-source" | "retire" | "retirement-original" => None,
         "prepare" => Some("network.nm.ownership.startup.prepare"),
         "verify" => Some("network.nm.ownership.startup.verify"),
         "stop" => Some("network.nm.ownership.startup.stop"),
@@ -191,16 +191,29 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
         let root = writer_broker::writer_root()?.context("UNSUPPORTED: original native NM writer Root is absent")?;
         let store = Store::new(root);
         {
-            let _guard = Guard::observe_existing_shared_for(root, Duration::from_secs(3))?;
+            let guard = if phase == "retire" {
+                Guard::acquire_existing_for(root, Subsystem::NmOwnership, Duration::from_secs(3))?
+            } else {
+                Guard::observe_existing_shared_for(root, Duration::from_secs(3))?
+            };
             let (journal, plan) = store.load()?.context("NOT_FOUND: original native NM startup parent")?;
             Store::authorize(&journal, &approval.confirmation_token, &plan, ACTOR)?;
             ensure!(journal.operation_id == id, "FORBIDDEN: original native NM startup operation required");
             if phase == "original" {
                 return store.status();
             }
-            if phase == "stopped-source" {
+            if phase == "retirement-original" {
+                return store.retirement_original(&journal, &plan);
+            }
+            store.require_unretired()?;
+            if phase == "stopped-source" || phase == "retire" {
                 let mut coordinator = Coordinator::observer(broker::open_reviewed_scope()?, root);
                 coordinator.use_native_startup_profile();
+                if phase == "retire" {
+                    let source = coordinator.review_stopped_retirement(id)?;
+                    guard.require_original_exclusive(root)?;
+                    return store.retire_native(&journal, &plan, source);
+                }
                 return coordinator.review_stopped_source(id);
             }
             store.native_epoch(&journal).context("OUTCOME_UNKNOWN: original native startup physical epoch unavailable")?

@@ -233,6 +233,7 @@ impl Guard {
     }
     fn admit(root: &Path, caller: Subsystem) -> Result<()> {
         if caller != Subsystem::FirewallBoot {
+            crate::nm::handover::require_unretired_native(root)?;
             crate::firewall::admit_boot_restore(root)?;
         }
         // The ownership controller validates its exact original record before

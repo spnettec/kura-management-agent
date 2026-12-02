@@ -19,6 +19,8 @@ pub(crate) use root_fence::{observe_native as observe_native_root_fence, publish
 pub(super) use root_fence::running_program_sha;
 pub(in crate::nm) mod native;
 mod native_store;
+#[cfg(target_os = "linux")]
+mod retirement;
 pub(crate) mod initialization;
 use crate::durable::{self, FileMetadata};
 use std::{
@@ -785,6 +787,7 @@ impl Store {
     }
     #[cfg(target_os = "linux")]
     pub(super) fn require_initialized_core_views(&self) -> Result<()> {
+        self.require_unretired()?;
         let (journal, plan) = self.mirror_source()?;
         ensure!(plan.schema_version == 5, "UNSUPPORTED: original native ownership plan required");
         self.require_initialization_ready(&journal, &plan)
@@ -951,12 +954,42 @@ pub(crate) fn admission(root: &Path) -> Result<bool> {
     })
 }
 
+/// The native retirement decision fences future effects independently of
+/// the immutable original journals, which remain available to recovery readers.
+pub(crate) fn require_unretired_native(root: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if root == Path::new(super::writer_broker::STATE) {
+        let store = Store::new(root);
+        store.require_unretired()?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = root;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::system_change::{Guard, Subsystem};
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct Fixture { root: PathBuf, store: Store, id: uuid::Uuid, token: String, source: Baseline }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn incomplete_native_retirement_fences_mutations_without_rewriting_original_history() {
+        let f = Fixture::new();
+        let before = f.store.status().unwrap();
+        let (journal, plan) = f.store.load().unwrap().unwrap();
+        assert!(f.store.require_unretired().is_ok());
+        assert!(f.store.retirement_original(&journal, &plan).unwrap_err().to_string().starts_with("NOT_FOUND"));
+        let marker = f.store.root.join("retirement.json");
+        durable::publish_new(&marker, b"torn", FileMetadata::private()).unwrap();
+        assert!(f.store.require_unretired().is_err());
+        assert!(f.store.retirement_original(&journal, &plan).is_err());
+        assert_eq!(fs::read(marker).unwrap(), b"torn");
+        assert_eq!(f.store.status().unwrap(), before);
+    }
+
     impl Fixture {
         fn new() -> Self {
             Self::with_template(false)

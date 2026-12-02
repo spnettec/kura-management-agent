@@ -328,6 +328,7 @@ fn ownership_review(request: Request, lock: &File, uid: u32) -> Result<Value> {
             Duration::from_millis(150),
         )?)
     };
+    super::handover::require_unretired_native(root)?;
     let Some((active, original)) = super::handover::Store::new(root).active_owner()? else {
         ensure!(
             !effect,

@@ -3,6 +3,22 @@
 use super::*;
 
 impl Coordinator {
+    #[cfg(target_os = "linux")]
+    pub(in crate::nm) fn review_stopped_retirement(&self, operation: uuid::Uuid) -> Result<Value> {
+        let deadline = Instant::now() + Duration::from_secs(35);
+        self.require_retirement_children_settled(deadline)?;
+        let proof = self.review_stopped_source(operation)?;
+        self.require_retirement_children_settled(deadline)?;
+        Ok(proof)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn require_retirement_children_settled(&self, deadline: Instant) -> Result<()> {
+        ensure!(self.journal()?.is_none(), "CONFLICT: archive the original NM transaction before retirement");
+        ensure!(self.checkpoints(deadline)?.is_empty(), "CONFLICT: settle NetworkManager checkpoints before retirement");
+        Ok(())
+    }
+
     /// The fixed local Root entry point holds the original shared guard across
     /// authentication and this entire read. No live JVM or mutation is needed.
     #[cfg(target_os = "linux")]

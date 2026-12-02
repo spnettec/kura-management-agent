@@ -99,6 +99,8 @@ sudo /usr/sbin/runuser --user root --group kura-management -- \
 
 Core 完全停止后，本机 Root 可使用同一安装版的 `native-nm-startup <原接管 ID> stopped-source` 核对当前来源。运行时使用原主组 `kura-management`，从标准输入提交和 `original` 相同的 `confirmationToken` JSON。通过时返回 `STOPPED_SOURCE_VERIFIED` 以及策略修订、来源和运行证明摘要。审查看护原启动回执、两道围栏、实际已停单元、当前内核代和 NetworkManager 状态，接受已经按原回执正式重建的启动代。该命令只读，返回 `kernelEffect=false` 与 `ownerGrant=false`。
 
+本机 Root 使用同一原号和确认令牌调用 `native-nm-startup <原接管 ID> retire`。实际 Core 全停、当前来源通过核验、NM 子事务已归档、NetworkManager 检查点清零且导入策略历史已结算后，命令发布一次保留原记录的退役回执。退役阻止本机 writer 和已接管 Core 再次启动。NetworkManager 持续运行，冷启仍按原确认回执恢复防火墙保护。遇到输出丢失时，使用 `retirement-original` 沿原号读取退役回执。
+
 ## 契约文档（`docs/`）
 
 启动与交接：`controlled-startup-v1`、`guarded-normal-startup-v1`、`ordinary-boot-adoption-v1`、

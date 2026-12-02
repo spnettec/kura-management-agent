@@ -253,6 +253,7 @@ pub(crate) fn rebind_imported_boot(root: &Path, observe: impl FnOnce() -> Result
 /// still uses the physical epoch in which the original transfer was applied.
 #[cfg(target_os = "linux")]
 pub(crate) fn require_native_core_boot(root: &Path) -> Result<Value> {
+    super::require_unretired_native(root)?;
     let epoch = native::epoch::Epoch::capture()?;
     let result = require_native_core_boot_at(root, &Store::new(root), &epoch)?;
     epoch.require(&native::epoch::Epoch::capture()?)?;
