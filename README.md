@@ -89,6 +89,14 @@ sudo /usr/sbin/runuser --user root --group kura-management -- \
 
 已注册的 Kura JVM 在双围栏和策略初始化完成后，可以通过 `network.nm.template.confirmed`、`network.nm.template.chunk` 和 `firewall.kura.view` 从同一个 native writer Root 读取原模板及确认策略。读取绑定原接管计划、密文摘要和当前注册连接。模板和防火墙视图均为只读。
 
+### Native Core 启动交接与 NetworkManager 写入
+
+使用支持 `KURA_NM_STARTUP_ARGS` 的 Core 正式包及与之配对的 Agent、Networking 和同版 observer 包。Core 的 vendor 单元选择固定文件 `/etc/kura-startup/nm-owner.jvm.args`，目录为 Root:Root 0755，文件为 Root:Root 0644、单链接。准备原接管前，该文件提供 Kura home、现场自己的 ordinary profile ID 和 ordinary verification 开关。封存后，Core 启动需要该原文件或按同原号发布的后继。使用 vendor 单元随包提供的入口。
+
+确认 `nativeTransfer.state=APPLIED` 和 `initialization.state=COMMITTED` 后，在本机以主组 `kura-management` 启动 `yofc-management-agent native-nm-startup`，传入原接管 ID 和阶段。与实际 Main 关联的 `seal` 接收一份权限为 0600 的原启动参数清单，其中要固定 vendor 单元、有效 drop-in、JVM 参数文件、启动脚本、配置生成器和两份启动凭据脚本。按原号依次完成 `prepare`、`verify`、`stop`、`publish`、`start`、`complete` 和 `activate`。确认字段经标准输入提交，保留原回执。每次出现输出丢失或未知状态时，使用同原号的 `original` 核对。
+
+`network.nm.writer.review` 返回 `CURRENT_CORE_VERIFIED` 后，同一只已注册的 Core 和原租约可以通过本机 `network.nm.writer.execute` 调用类型化事务。用 `source` 取得当前来源摘要后提交 `prepare`，后续 `apply`、`confirm`、`rollback`、`recover` 或 `archive` 传入对应的原事务 ID。NetworkManager 持有实际检查点并应用持久配置。R116 的实机证据及完整调用见 Console 仓的 `docs/checkpoints/20261201/nm-native-startup-r116/`。
+
 ## 契约文档（`docs/`）
 
 启动与交接：`controlled-startup-v1`、`guarded-normal-startup-v1`、`ordinary-boot-adoption-v1`、
