@@ -682,10 +682,10 @@ class Setup:
             raise RuntimeError('Original local settings differ')
         target = self.bound_local_settings(self.parse_settings(original.decode()),
                                            self.identity_settings(record['endpoint'], record['gatewayId']))
-        self.publish_local_import(record, parts, target)
+        self.publish_local_import(record, parts, target, resume=True)
         return {'operationId': operation, 'state': 'COMPLETE'}
 
-    def publish_local_import(self, record, parts, settings):
+    def publish_local_import(self, record, parts, settings, *, resume=False):
         config = self.path(CONFIG)
         target = self.serialize(settings).encode()
         if hashlib.sha256(target).hexdigest() != record['targetEnv']:
@@ -711,13 +711,21 @@ class Setup:
         if final_env and missing:
             raise RuntimeError('Final settings precede identity publication')
         if staged_env.exists():
-            if (missing or final_env or
-                    self.reader_file(CONFIG+'/.agent.env.transfer-new', mode=0o600) != target):
+            if missing or final_env or not resume:
                 raise RuntimeError('Incomplete local settings publication requires review')
-            # A process may stop after writing the target but before its fsync or rename.
-            with staged_env.open('rb') as staged:
+            fd = os.open(staged_env, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+            with os.fdopen(fd, 'r+b') as staged:
+                raw = self.read_stable_file(staged, mode=0o600, limit=len(target))
+                if raw and raw != target:
+                    raise RuntimeError('Incomplete local settings publication requires review')
+                # The original writer may have stopped directly after creating the file.
+                if not raw:
+                    staged.write(target)
+                    staged.flush()
                 os.fsync(staged.fileno())
-            os.replace(staged_env, config/'agent.env')
+                if not os.path.samestat(os.fstat(staged.fileno()), staged_env.lstat()):
+                    raise RuntimeError('Staged local settings changed')
+                os.replace(staged_env, config/'agent.env')
             final_env = True
         for name in missing:
             self.put_durable(config/name, env if name == backup else parts[name])
@@ -983,17 +991,21 @@ class Setup:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
                      | getattr(os, 'O_NOATIME', 0))
         with os.fdopen(fd, 'rb') as stream:
-            before = os.fstat(stream.fileno())
-            if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or before.st_gid not in allowed_gids
-                    or stat.S_IMODE(before.st_mode) != mode or before.st_nlink != 1 or before.st_size > limit):
-                raise RuntimeError('Unsafe native enrollment reader file')
-            raw = stream.read(limit + 1)
-            after = os.fstat(stream.fileno())
-            identity = lambda m: (m.st_dev, m.st_ino, m.st_uid, m.st_gid, m.st_mode,
-                                  m.st_nlink, m.st_size, m.st_mtime_ns, m.st_ctime_ns)
-            if len(raw) != before.st_size or identity(before) != identity(after):
-                raise RuntimeError('Native enrollment reader file changed')
-            return raw
+            return self.read_stable_file(stream, mode=mode, limit=limit, allowed_gids=allowed_gids)
+
+    @staticmethod
+    def read_stable_file(stream, *, mode, limit, allowed_gids=(0,)):
+        before = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0 or before.st_gid not in allowed_gids
+                or stat.S_IMODE(before.st_mode) != mode or before.st_nlink != 1 or before.st_size > limit):
+            raise RuntimeError('Unsafe native enrollment reader file')
+        raw = stream.read(limit + 1)
+        after = os.fstat(stream.fileno())
+        identity = lambda m: (m.st_dev, m.st_ino, m.st_uid, m.st_gid, m.st_mode,
+                              m.st_nlink, m.st_size, m.st_mtime_ns, m.st_ctime_ns)
+        if len(raw) != before.st_size or identity(before) != identity(after):
+            raise RuntimeError('Native enrollment reader file changed')
+        return raw
 
     @staticmethod
     def reader_json(raw):

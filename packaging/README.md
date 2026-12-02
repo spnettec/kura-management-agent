@@ -160,9 +160,10 @@ service and choose **Read original import record** in Cockpit. Compare the
 operation ID, endpoint and fingerprint to the original registration. **Finish
 original import** uses that ID and the retained archive. It accepts an exact
 prefix of published files and preserves the original settings backup and remote
-decision. After all identity files are published, a complete root-private settings
-temporary matching the original target can be synced and published on resume.
-A changed gateway, different archive, unexpected file or partial settings
+decision. After all identity files are published, resume can publish a complete
+root-private settings temporary that matches the original target. If it is still
+empty, resume writes the verified original target before publishing. A changed
+gateway, different archive, unexpected file or nonempty incomplete settings
 temporary requires investigation. Older v1 markers and backup-only records
 have no recoverable v2 operation ID. Keep their original evidence.
 New gateway enrollment still uses the Kura-generated CSR and external CA.

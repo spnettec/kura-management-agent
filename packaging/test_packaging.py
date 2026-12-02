@@ -657,7 +657,18 @@ class IdentityTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'Incomplete local settings publication'):
                 self.setup.finish_local_import(operation)
             self.assertEqual(incomplete, self.snapshot())
-            staged.write_bytes(expected)
+            staged.write_bytes(b'')
+            alias = config/'staged-alias'
+            os.link(staged, alias)
+            unsafe = self.snapshot()
+            with self.assertRaisesRegex(RuntimeError, 'Unsafe native enrollment reader file'):
+                self.setup.finish_local_import(operation)
+            self.assertEqual(unsafe, self.snapshot())
+            alias.unlink()
+            with patch.object(setup_module.os, 'replace', side_effect=InterruptedError('settings staged again')):
+                with self.assertRaisesRegex(InterruptedError, 'settings staged again'):
+                    self.setup.finish_local_import(operation)
+            self.assertEqual(staged.read_bytes(), expected)
             self.assertEqual(self.setup.finish_local_import(operation)['state'], 'COMPLETE')
             self.assertFalse(staged.exists())
             completed = self.snapshot()
