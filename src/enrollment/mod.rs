@@ -11,6 +11,8 @@ use std::{
 };
 use tokio::sync::watch;
 mod crypto;
+mod endpoint;
+pub(crate) use endpoint::verify_transport_authority;
 pub(crate) mod reader;
 mod renewal;
 pub(crate) use renewal::{RenewInput, inspect_retained};

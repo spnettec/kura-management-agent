@@ -144,9 +144,9 @@ class NativeTransportTests(unittest.TestCase):
                     self.profile.transport_action(action,self.operation,str(uuid.uuid4()),self.endpoint if method=='configure' else None)
                 invoked.assert_not_called()
 
-    def test_address_cannot_change_host_scheme_credentials_path_or_query(self):
+    def test_address_cannot_include_other_schemes_credentials_paths_or_queries(self):
         host=urlsplit(self.original).hostname
-        for address in ['http://'+host+':19444','https://elsewhere.invalid:19444','https://user@'+host+':19444',
+        for address in ['http://'+host+':19444','https://user@'+host+':19444',
                         'https://'+host+':19444/path','https://'+host+':19444?q=1','https://'+host+':19444#fragment',
                         'https://'+host+':0','https://'+host+':','https://'+host+':65536',self.original]:
             with self.subTest(address=address),self.assertRaises(RuntimeError):self.control.configure(self.operation,address)
@@ -158,7 +158,7 @@ class NativeTransportTests(unittest.TestCase):
         self.assertEqual(before['state'], 'UNCONFIGURED')
         self.assertEqual(before['originalEndpoint'], before['endpoint'])
         alias = before['originalEndpoint'].replace('center.example.invalid', 'CENTER.EXAMPLE.INVALID')
-        with self.assertRaisesRegex(RuntimeError, 'port must differ'):
+        with self.assertRaisesRegex(RuntimeError, 'address must differ'):
             self.control.configure(self.operation, alias)
         self.assertEqual(self.control.inspect(initial), before)
         self.configure()
@@ -167,6 +167,44 @@ class NativeTransportTests(unittest.TestCase):
         self.assertEqual(after['requestId'], self.operation)
         self.assertEqual(after['originalEndpoint'], before['originalEndpoint'])
         self.assertEqual(after['endpoint'], self.endpoint)
+        self.assert_retained()
+
+    def test_bad_tls_proof_does_not_create_an_intent_or_clear_the_predecessor(self):
+        self.configure()
+        before={path:path.read_bytes() for path in self.control.proof_assets() if path.is_file()}
+        operation=str(uuid.uuid4())
+        with patch.object(self.control,'prove_authority',side_effect=RuntimeError('key mismatch')):
+            result=self.control.configure(operation,'https://other.example.invalid',self.operation)
+        self.assertEqual(result['state'],'REJECTED')
+        self.assertEqual(result['reason'],'TLS_AUTHORITY_UNVERIFIED')
+        self.assertFalse(self.setup.path(self.control.PENDING).exists())
+        self.assertEqual(before,{path:path.read_bytes() for path in before})
+
+    def test_cross_host_completion_keeps_the_original_proof_after_interruption(self):
+        self.configure()
+        target='https://new.example.invalid:'+str(urlsplit(self.endpoint).port)
+        operation=str(uuid.uuid4())
+        proof={'currentEndpoint':self.endpoint,'targetEndpoint':target,'serverKeySha256':'a'*64}
+        original=self.source.json(self.control.CURRENT)
+        publish=self.control.source.immutable
+
+        def lose_reply(path,*args,**kwargs):
+            publish(path,*args,**kwargs)
+            if path==self.control.PENDING:
+                raise OSError('proof recorded before interruption')
+
+        with patch.object(self.control,'prove_authority',return_value=proof) as verify, \
+                patch.object(self.control.source,'immutable',side_effect=lose_reply):
+            with self.assertRaisesRegex(OSError,'proof recorded'):
+                self.control.configure(operation,target,self.operation)
+            verify.assert_called_once_with(self.profile.descriptor(),self.endpoint,target)
+
+        with patch.object(self.control,'prove_authority',side_effect=AssertionError('do not repeat proof')):
+            self.assertEqual(self.control.complete(operation)['currentReadiness'],'READY')
+        intent=self.source.json(self.control.record(operation,'intent.json'))
+        self.assertEqual(intent['previousPublication'],original)
+        self.assertEqual(intent['serverAuthority'],proof)
+        self.assertEqual(self.control.check()['endpoint'],target)
         self.assert_retained()
 
     def test_schema_extra_fields_booleans_and_unsealed_flags_are_refused(self):

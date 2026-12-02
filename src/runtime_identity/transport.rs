@@ -23,12 +23,14 @@ struct TransportEndpoint {
     remote_enabled: bool,
 }
 
-fn endpoint_host(value: &str) -> Result<String> {
+pub(crate) fn endpoint_host(value: &str) -> Result<String> {
     ensure!(
         value.len() <= 512
             && value.is_ascii()
             && !value.trim_end_matches('/').ends_with(':')
-            && !value.bytes().any(|b| b.is_ascii_whitespace()),
+            && !value
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || matches!(b, b'?' | b'#' | b'\\')),
         "INVALID_ARGUMENT: transport HTTPS endpoint"
     );
     let parsed = tonic::transport::Endpoint::from_shared(value.to_owned())?;
@@ -89,7 +91,9 @@ impl TransportEndpoint {
         ensure!(
             matches!(
                 (self.schema_version, self.profile.as_str()),
-                (1, "native-transport-endpoint-v1") | (2, "native-transport-endpoint-v2")
+                (1, "native-transport-endpoint-v1")
+                    | (2, "native-transport-endpoint-v2")
+                    | (3, "native-transport-endpoint-v3")
             ) && self.initialization_id == peer.initialization_id
                 && self.peer_authorization_id == peer.request_id
                 && self.native_uid == identity.uid
@@ -128,9 +132,11 @@ impl TransportEndpoint {
                 "INVALID_ARGUMENT: original transport proof digest"
             );
         }
+        let original_host = endpoint_host(&self.original_endpoint)?;
+        let selected_host = endpoint_host(&self.endpoint)?;
         ensure!(
-            endpoint_host(&self.original_endpoint)? == endpoint_host(&self.endpoint)?
-                && (self.schema_version == 2
+            (self.schema_version == 3 || original_host == selected_host)
+                && (self.schema_version != 1
                     || self.original_endpoint.trim_end_matches('/')
                         != self.endpoint.trim_end_matches('/'))
                 && [
@@ -138,7 +144,7 @@ impl TransportEndpoint {
                     self.endpoint.trim_end_matches('/')
                 ]
                 .contains(&original.trim_end_matches('/')),
-            "FORBIDDEN: configured transport must retain the original HTTPS host"
+            "FORBIDDEN: configured transport differs from the original HTTPS authority"
         );
         // Later, independently validated renewal generations may retain the same
         // gateway/center route; this never changes their identity or certificate.
@@ -296,6 +302,28 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+    #[test]
+    fn cross_hostname_requires_the_new_root_profile_and_keeps_the_registered_binding() {
+        let (identity, peer, mut value) = fixture();
+        let target = "https://new.invalid:18443";
+        value["endpoint"] = serde_json::json!(target);
+        let select = |value| {
+            serde_json::from_value::<TransportEndpoint>(value)
+                .unwrap()
+                .select(
+                    &identity,
+                    &peer,
+                    "https://center.invalid:18443",
+                    "retained-gateway",
+                    1,
+                    b"original receipt",
+                )
+        };
+        assert!(select(value.clone()).is_err());
+        value["schemaVersion"] = serde_json::json!(3);
+        value["profile"] = serde_json::json!("native-transport-endpoint-v3");
+        assert_eq!(select(value).unwrap(), target);
     }
     #[test]
     fn a_replacement_can_return_to_the_registered_port_without_changing_identity() {

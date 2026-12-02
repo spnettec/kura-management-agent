@@ -154,6 +154,11 @@ async fn run() -> Result<()> {
         println!("{}", enrollment::inspect_retained()?);
         return Ok(());
     }
+    if args.get(1).map(String::as_str) == Some("verify-retained-transport-authority") {
+        ensure!(args.len() == 4, "INVALID_ARGUMENT: current and proposed HTTPS endpoint required");
+        println!("{}", enrollment::verify_transport_authority(&args[2], &args[3]).await?);
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     if args.get(1).map(String::as_str) == Some("inspect-native-nm-maintenance") {
         ensure!(

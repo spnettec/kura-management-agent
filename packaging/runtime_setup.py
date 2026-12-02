@@ -3239,7 +3239,9 @@ class NativeTransport:
     @staticmethod
     def address(value):
         try:
-            if not isinstance(value,str) or not 1<=len(value)<=512 or any(not 33<=ord(c)<=126 for c in value):raise ValueError()
+            if (not isinstance(value,str) or not 1<=len(value)<=512 or any(not 33<=ord(c)<=126 for c in value)
+                    or any(c in value for c in '?#\\')):
+                raise ValueError()
             parsed=urlsplit(value)
             if (parsed.scheme!='https' or not parsed.hostname or parsed.netloc.endswith(':') or parsed.username is not None or parsed.password is not None
                     or parsed.path not in ['','/'] or parsed.query or parsed.fragment
@@ -3247,13 +3249,17 @@ class NativeTransport:
             return parsed.hostname.lower()
         except ValueError:raise RuntimeError('Fixed HTTPS transport host and port required') from None
 
+    @classmethod
+    def authority(cls,value):
+        return cls.address(value),urlsplit(value).port or 443
+
     @staticmethod
     def validate_config(config):
         keys={'schemaVersion','profile','requestId','initializationId','peerAuthorizationId','peerAuthorizationResultSha256',
               'nativeUid','controlGid','gatewayId','originalEndpoint','endpoint','identityReceiptSha256',
               'minimumBindingGeneration','unitStarted','remoteEnabled'}
         if (not isinstance(config,dict) or set(config)!=keys or type(config['schemaVersion']) is not int
-                or config['schemaVersion'] not in (1,2)
+                or config['schemaVersion'] not in (1,2,3)
                 or config['profile']!='native-transport-endpoint-v'+str(config['schemaVersion'])
                 or any(type(config[k]) is not int or not 0<config[k]<4294967295 for k in ['nativeUid','controlGid'])
                 or type(config['minimumBindingGeneration']) is not int or not 0<config['minimumBindingGeneration']<9223372036854775808
@@ -3262,7 +3268,8 @@ class NativeTransport:
                 or any(not isinstance(config[k],str) or not re.fullmatch('[a-f0-9]{64}',config[k]) for k in ['peerAuthorizationResultSha256','identityReceiptSha256'])):
             raise RuntimeError('Invalid original transport configuration schema')
         for key in ['requestId','initializationId','peerAuthorizationId']:SourceUpdate.uuid(config[key])
-        if (NativeTransport.address(config['originalEndpoint'])!=NativeTransport.address(config['endpoint'])
+        original=NativeTransport.address(config['originalEndpoint']);selected=NativeTransport.address(config['endpoint'])
+        if (config['schemaVersion']!=3 and original!=selected
                 or config['schemaVersion']==1 and config['originalEndpoint'].rstrip('/')==config['endpoint'].rstrip('/')):
             raise RuntimeError('Transport configuration must retain its original HTTPS host')
         return config
@@ -3295,12 +3302,13 @@ class NativeTransport:
             raise RuntimeError('Invalid original transport intent')
         version=ticket['schemaVersion']
         if version>=2:keys.add('retainedBusiness')
-        if version==3:keys.add('previousPublication')
-        if (version not in (1,2,3) or set(ticket)!=keys or not isinstance(ticket['config'],dict)
+        if version>=3:keys.add('previousPublication')
+        if version==4:keys.add('serverAuthority')
+        if (version not in (1,2,3,4) or set(ticket)!=keys or not isinstance(ticket['config'],dict)
                 or ticket['requestId']!=ticket['config'].get('requestId')):
             raise RuntimeError('Invalid original transport intent')
         config=self.validate_config(ticket['config']);anchors,_=self.anchors()
-        if (config['schemaVersion']!=(2 if version==3 else 1) or any(config[k]!=v for k,v in anchors.items())
+        if (config['schemaVersion']!=max(1,version-1) or any(config[k]!=v for k,v in anchors.items())
                 or ticket['initializationReceiptSha256']!=self.source.digest(self.source.raw(V2_ADMIN+'/initialization.json'))):
             raise RuntimeError('Original transport installation or peer scope changed')
         summary=RetainedEnrollment.summary(ticket['retainedEnrollment'],allow_renewed=True)
@@ -3310,11 +3318,33 @@ class NativeTransport:
         if version>=2:
             self.settled_business(ticket['retainedBusiness'],ticket['identityAtConfiguration'],
                                   config['initializationId'],ticket['state'])
-        if version==3:
+        if version==3 or version==4 and ticket['previousPublication'] is not None:
             previous=self.validate_pointer(ticket['previousPublication'])
             if previous['requestId']==config['requestId']:
                 raise RuntimeError('Transport publication cannot replace itself')
+        if version==4:
+            proof=self.validate_authority(ticket['serverAuthority'],config['endpoint'])
+            if len({self.address(address) for address in (config['originalEndpoint'],config['endpoint'],proof['currentEndpoint'])})<2:
+                raise RuntimeError('Unexpected cross-host transport proof')
         return config
+
+    @classmethod
+    def validate_authority(cls,proof,target):
+        if (not isinstance(proof,dict) or set(proof)!={'currentEndpoint','targetEndpoint','serverKeySha256'}
+                or proof['targetEndpoint']!=target or not isinstance(proof['serverKeySha256'],str)
+                or not re.fullmatch('[a-f0-9]{64}',proof['serverKeySha256'])
+                or cls.authority(proof['currentEndpoint'])==cls.authority(target)):
+            raise RuntimeError('Invalid original center TLS proof')
+        return proof
+
+    def prove_authority(self,identity,current,target):
+        inspector=RetainedBusiness(self.source)
+        image=inspector.image(None,None,identity)
+        proof=inspector.execute_reader(image,identity,'verify-retained-transport-authority',current,target)
+        self.validate_authority(proof,target)
+        if proof['currentEndpoint']!=current:
+            raise RuntimeError('Original effective endpoint changed during the TLS proof')
+        return proof
 
     @staticmethod
     def settled_business(report,identity,initialization,state):
@@ -3455,11 +3485,9 @@ class NativeTransport:
                 raise RuntimeError('Review the current transport operation before replacement')
             receipt,raw=self.receipt(local)
             original=receipt['material']['endpoint']
-            if self.address(original)!=self.address(endpoint):
-                raise RuntimeError('Transport configuration must retain its original HTTPS host')
             selected=current['endpoint'] if current else original
-            if (urlsplit(selected).port or 443)==(urlsplit(endpoint).port or 443):
-                raise RuntimeError('Transport port must differ from the current port')
+            if self.authority(selected)==self.authority(endpoint):
+                raise RuntimeError('Transport address must differ from the current address')
             identity=self.profile.descriptor()
             business={'identity':identity,'initializationId':anchors['initializationId']}
             state,summary=self.snapshot(local,business=business)
@@ -3477,6 +3505,14 @@ class NativeTransport:
             if prior is not None:
                 config.update(schemaVersion=2,profile='native-transport-endpoint-v2')
                 ticket.update(schemaVersion=3,previousPublication=prior)
+            if len({self.address(address) for address in (original,selected,endpoint)})>1:
+                try:
+                    proof=self.prove_authority(identity,selected,endpoint)
+                except (RuntimeError,OSError,subprocess.TimeoutExpired):
+                    return {'schemaVersion':1,'requestId':operation,'state':'REJECTED',
+                            'reason':'TLS_AUTHORITY_UNVERIFIED','replayed':False}
+                config.update(schemaVersion=3,profile='native-transport-endpoint-v3')
+                ticket.update(schemaVersion=4,previousPublication=prior,serverAuthority=proof)
             self.validate_ticket(ticket)
             self.source.immutable(self.PENDING,self.profile.encode(ticket))
             self.profile.directory(self.RECORDS,0,0,0o700,True);self.profile.directory(self.RECORDS+'/'+operation,0,0,0o700,True)
@@ -3516,8 +3552,12 @@ class NativeTransport:
                 raise RuntimeError('Cyclic original transport publication history')
             previous_config=history[0]['config']
             if (previous_config['gatewayId']!=config['gatewayId']
-                    or (urlsplit(previous_config['endpoint']).port or 443)==(urlsplit(config['endpoint']).port or 443)):
+                    or self.authority(previous_config['endpoint'])==self.authority(config['endpoint'])):
                 raise RuntimeError('Original transport predecessor differs from the requested change')
+        if ticket['schemaVersion']==4:
+            expected=previous_config['endpoint'] if previous_config is not None else config['originalEndpoint']
+            if ticket['serverAuthority']['currentEndpoint']!=expected:
+                raise RuntimeError('Original TLS proof differs from the transport predecessor')
         raw=self.profile.encode(self.expected_result(ticket)).encode()
         pointer={'schemaVersion':1,'requestId':operation,'sha256':self.source.digest(raw)}
         current=self.source.optional(self.CURRENT)

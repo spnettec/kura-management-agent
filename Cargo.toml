@@ -16,6 +16,8 @@ anyhow = "1"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 tonic = { version = "0.14", features = ["tls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 prost = "0.14"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
