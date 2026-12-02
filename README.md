@@ -111,6 +111,8 @@ Core 完全停止后，本机 Root 可使用同一安装版的 `native-nm-startu
 | `retired-inverse-apply <reviewSha256>` | 在原排他锁内核对同一份准备记录，持久记录派发意图，再向内核提交受代际约束的批次。回执 `RETIRED_INVERSE_APPLIED` 包含实际代际、恢复的规则数、保留的规则数和内核摘要。 |
 | `retired-inverse-original` | 沿原号只读查询首次执行的结果。返回 `OUTCOME_UNKNOWN` 时保留原件。在原启动代可用原摘要重复调用 apply，已派发的批次只能通过实际回读核定。 |
 
+若派发记录已落盘，进程中断后仍读到审查时的内核代际，`retired-inverse-original` 返回 `OUTCOME_UNKNOWN`。此时沿原号调用 apply 只核对实际回读，代际仍缺少一次提交时退出 1。保留该 Root、原接管号、派发文件和围栏。下次启动恢复最后确认的防火墙与 NAT，旧代未决记录可继续查询。
+
 原逆向完成后，下次启动先发布 Networking 共享基线并恢复已确认策略，再按本次启动的实际句柄恢复原规则，独立自动 NAT 继续生效。历史原号查询仍返回首次执行回执。退役围栏继续生效，后续所有权交接需另行完成。
 
 
