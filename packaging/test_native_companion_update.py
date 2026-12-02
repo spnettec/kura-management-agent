@@ -320,29 +320,33 @@ class CompanionUpdateTests(unittest.TestCase):
         transport=native.NativeTransport(self.profile)
         switch_id,transport_id=str(uuid4()),str(uuid4())
         self.assertEqual(switch.authorize(switch_id)['state'],'APPLIED')
-        self.assertEqual(transport.configure(transport_id,'https://center.example.invalid:19444')['state'],'APPLIED')
         self.setup.path('/run').mkdir(mode=0o755,exist_ok=True)
         database=self.setup.path(native.V2_STATE+'/results.sqlite')
-        with closing(sqlite3.connect(database)) as db:
-            db.execute('INSERT INTO executions(command_id) VALUES(?)',(str(uuid4()),))
-            db.commit()
+        expected_count=0
 
         def inspect_copy(image,directory,identity,initialization):
             self.assertEqual(initialization,self.initialization)
             copied=directory/'results.sqlite'
             with closing(sqlite3.connect(copied)) as db:
                 counts={name:db.execute('SELECT count(*) FROM '+name).fetchone()[0] for name in self.source.TABLES}
-            self.assertEqual(counts['executions'],1)
+            self.assertEqual(counts['executions'],expected_count)
             raw=copied.read_bytes()
             return {'schemaVersion':1,'profile':'native-retained-state-inspection-v1','nativeUid':identity['uid'],
                 'nativeGid':identity['gid'],'noNewPrivileges':True,
                 'inputFiles':{'results.sqlite':{'bytes':len(raw),'sha256':self.source.digest(raw)}},
                 'inventory':{'schemaVersion':1,'profile':'native-execution-inventory-v1','initializationId':initialization,
-                    'tableCounts':counts,'executionStates':{'UNKNOWN':1},'unresolvedExecutions':1,
+                    'tableCounts':counts,'executionStates':{'UNKNOWN':expected_count} if expected_count else {},
+                    'unresolvedExecutions':expected_count,
                     'schemaSha256':'e'*64,'logicalSha256':'f'*64,'recordsChanged':False,'replayPerformed':False}}
 
         with patch.object(native.RetainedBusiness,'image',return_value=b'reviewed test image') as read_image, \
                 patch.object(native.RetainedBusiness,'execute',side_effect=inspect_copy):
+            self.assertEqual(transport.configure(transport_id,'https://center.example.invalid:19444')['state'],'APPLIED')
+            with closing(sqlite3.connect(database)) as db:
+                db.execute('INSERT INTO executions(command_id) VALUES(?)',(str(uuid4()),))
+                db.commit()
+            expected_count=1
+            read_image.reset_mock()
             self.preserves_data=False
             with self.assertRaisesRegex(RuntimeError,'same-home data handoff'):
                 self.prepare(material_id,enrollment.request)
