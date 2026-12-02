@@ -1,4 +1,4 @@
-//! Fixed entry point for checking a native writer's lock and original ownership.
+//! Fixed local entry point for the native NetworkManager transaction coordinator.
 use crate::{
     core_validation,
     enrollment::reader::receive_descriptors,
@@ -12,6 +12,7 @@ use std::{
     fs::{self, File},
     io::{ErrorKind, Read, Write},
     net::Shutdown,
+    os::unix::fs::MetadataExt,
     os::{fd::FromRawFd, unix::net::UnixStream},
     path::Path,
     time::{Duration, Instant},
@@ -19,9 +20,66 @@ use std::{
 use uuid::Uuid;
 
 const SOCKET: &str = "/run/kura-management-nm-writer.sock";
+pub(crate) const STATE: &str = "/var/lib/kura-management-nm-writer";
 const LEGACY_STATE: &str = "/var/lib/kura-management-agent";
 const FRAME_LIMIT: usize = 64 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Serialize, Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(super) enum Command {
+    Source {},
+    Prepare { proposal: Value },
+    Apply { operation_id: Uuid },
+    Confirm { operation_id: Uuid, token: String },
+    Rollback { operation_id: Uuid, token: String },
+    Status {},
+    Recover { operation_id: Uuid },
+    Archive { operation_id: Uuid },
+}
+
+impl Command {
+    pub(super) fn operation(&self) -> Option<Uuid> {
+        match self {
+            Self::Source {} | Self::Prepare { .. } | Self::Status {} => None,
+            Self::Apply { operation_id }
+            | Self::Confirm { operation_id, .. }
+            | Self::Rollback { operation_id, .. }
+            | Self::Recover { operation_id }
+            | Self::Archive { operation_id } => Some(*operation_id),
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.operation().is_some_and(|id| id.is_nil()),
+            "INVALID_ARGUMENT: original NM transaction required"
+        );
+        if let Self::Confirm { token, .. } | Self::Rollback { token, .. } = self {
+            ensure!(
+                token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "INVALID_ARGUMENT: original NM confirmation token required"
+            );
+        }
+        Ok(())
+    }
+
+    fn may_write(&self) -> bool {
+        !matches!(self, Self::Source {} | Self::Status {})
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DelegatedRequest {
+    handover_operation_id: Uuid,
+    command: Command,
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "camelCase", deny_unknown_fields)]
@@ -36,6 +94,14 @@ enum Request {
         #[serde(rename = "originalBindingSha256")]
         original_binding_sha256: String,
         owner: Box<super::roles::Owner>,
+    },
+    Execute {
+        #[serde(rename = "handoverOperationId")]
+        handover_operation_id: Uuid,
+        #[serde(rename = "originalBindingSha256")]
+        original_binding_sha256: String,
+        owner: Box<super::roles::Owner>,
+        command: Command,
     },
 }
 
@@ -86,39 +152,121 @@ fn frame(payload: &impl Serialize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn ownership_review(request: Request) -> Result<Value> {
-    let id = match &request {
+fn writer_root() -> Result<Option<&'static Path>> {
+    let root = Path::new(STATE);
+    match fs::symlink_metadata(root) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o7777 == 0o700,
+                "FORBIDDEN: protected original NM writer Root required"
+            );
+            Ok(Some(root))
+        }
+    }
+}
+
+pub(crate) fn maintenance() -> Result<Value> {
+    ensure!(
+        unsafe { libc::geteuid() } == 0,
+        "FORBIDDEN: Root NM writer audit required"
+    );
+    match writer_root()? {
+        Some(root) => super::maintenance_state(root),
+        None => Ok(json!({"networkManager":"ABSENT","nmOwnership":"ABSENT"})),
+    }
+}
+
+fn owner_binding(
+    root: &Path,
+    active: &super::handover::Active,
+    original: &super::roles::Owner,
+    expected: &str,
+    owner: &super::roles::Owner,
+) -> Result<()> {
+    ensure!(
+        crate::durable::hash(&serde_json::to_vec(&active.binding)?) == expected,
+        "CONFLICT: original Kura broker lease changed"
+    );
+    let firewall = crate::firewall::core_confirmed_witness(root)?;
+    owner.require_current_owner(
+        &active.binding,
+        original,
+        firewall.revision,
+        &firewall.source_digest,
+    )
+}
+
+fn ownership_review(request: Request, lock: &File, uid: u32) -> Result<Value> {
+    let (id, effect) = match &request {
         Request::Review {
             handover_operation_id,
         }
         | Request::ConfirmCurrent {
             handover_operation_id,
             ..
-        } => *handover_operation_id,
+        } => (*handover_operation_id, false),
+        Request::Execute {
+            handover_operation_id,
+            command,
+            ..
+        } => {
+            command.validate()?;
+            (*handover_operation_id, true)
+        }
     };
     ensure!(
         !id.is_nil(),
         "INVALID_ARGUMENT: original Kura handover operation required"
     );
-    let root = Path::new(LEGACY_STATE);
+    let root = match writer_root()? {
+        Some(root) => root,
+        None if !effect => Path::new(LEGACY_STATE),
+        None => anyhow::bail!("UNSUPPORTED: commissioned native NM ownership is absent"),
+    };
     match fs::symlink_metadata(root.join("nm-ownership")) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(projection("ABSENT")),
-        Err(error) => return Err(error.into()),
+        Err(error) if error.kind() == ErrorKind::NotFound && !effect => {
+            return Ok(projection("ABSENT"));
+        }
+        Err(error) => {
+            return Err(error).context("UNSUPPORTED: original NM ownership records unavailable");
+        }
         Ok(_) => {}
     }
-    let _lock = Guard::observe_existing_shared_for(root, Duration::from_millis(150))?;
+    let execute_guard = if effect {
+        Some(Guard::acquire_existing_for(
+            root,
+            Subsystem::Nm,
+            Duration::from_millis(150),
+        )?)
+    } else {
+        None
+    };
+    let _read_guard = if effect {
+        None
+    } else {
+        Some(Guard::observe_existing_shared_for(
+            root,
+            Duration::from_millis(150),
+        )?)
+    };
     let Some((active, original)) = super::handover::Store::new(root).active_owner()? else {
+        ensure!(
+            !effect,
+            "FORBIDDEN: committed native NM ownership is required"
+        );
         return Ok(projection("UNVERIFIED"));
     };
     ensure!(
         active.binding.operation() == id,
         "CONFLICT: different original Kura ownership operation"
     );
-    let digest = crate::durable::hash(&serde_json::to_vec(&active.binding)?);
     match request {
         Request::Review { .. } => {
             let mut result = projection("ORIGINAL_VERIFIED");
-            result["originalBindingSha256"] = json!(digest);
+            result["originalBindingSha256"] =
+                json!(crate::durable::hash(&serde_json::to_vec(&active.binding)?));
             Ok(result)
         }
         Request::ConfirmCurrent {
@@ -126,18 +274,31 @@ fn ownership_review(request: Request) -> Result<Value> {
             owner,
             ..
         } => {
-            ensure!(
-                digest == original_binding_sha256,
-                "CONFLICT: original Kura broker lease changed"
-            );
-            let firewall = crate::firewall::core_confirmed_witness(root)?;
-            owner.require_current_owner(
-                &active.binding,
-                &original,
-                firewall.revision,
-                &firewall.source_digest,
-            )?;
+            owner_binding(root, &active, &original, &original_binding_sha256, &owner)?;
             Ok(projection("CURRENT_CORE_VERIFIED"))
+        }
+        Request::Execute {
+            original_binding_sha256,
+            owner,
+            command,
+            ..
+        } => {
+            owner_binding(root, &active, &original, &original_binding_sha256, &owner)?;
+            let guard = execute_guard
+                .as_ref()
+                .context("CONFLICT: original NM writer guard is unavailable")?;
+            Guard::verify_native_writer_descriptor(lock, uid)?;
+            let nm = super::Nm::for_delegated_writer(&active)?;
+            let coordinator = if matches!(command, Command::Prepare { .. }) {
+                super::coordinator::Coordinator::new(nm, root)?
+            } else {
+                super::coordinator::Coordinator::observer(nm, root)
+            };
+            coordinator.with_native_loan(lock, uid)?.delegated_command(
+                guard,
+                &active.binding,
+                command,
+            )
         }
     }
 }
@@ -151,7 +312,7 @@ fn worker(mut stream: UnixStream, uid: u32) -> Result<()> {
     let reply = (|| -> Result<Value> {
         let (request, lock) = read_request(&stream)?;
         Guard::verify_native_writer_descriptor(&lock, uid)?;
-        let owner = ownership_review(request)?;
+        let owner = ownership_review(request, &lock, uid)?;
         Guard::verify_native_writer_descriptor(&lock, uid)?;
         Ok(owner)
     })();
@@ -221,6 +382,46 @@ pub(crate) async fn review(local: &crate::local::Local, id: Uuid) -> Result<Valu
     Ok(checked)
 }
 
+pub(crate) async fn execute(local: &crate::local::Local, params: Value) -> Result<Value> {
+    let input: DelegatedRequest = serde_json::from_value(params)
+        .context("INVALID_ARGUMENT: typed native NM writer command")?;
+    input.command.validate()?;
+    let id = input.handover_operation_id;
+    let initial = exchange(Request::Review {
+        handover_operation_id: id,
+    })
+    .await?;
+    ensure!(
+        initial["ownership"] == "ORIGINAL_VERIFIED",
+        "UNSUPPORTED: commissioned native NM ownership is unavailable"
+    );
+    let binding = initial["originalBindingSha256"]
+        .as_str()
+        .context("CONFLICT: original Kura broker lease binding missing")?;
+    let witness = current_owner(local).await?;
+    let (instance, epoch) = witness.registration();
+    local
+        .network_owner_registration(instance, epoch)
+        .await
+        .map_err(|code| anyhow::anyhow!("{code}: original Kura registration changed"))?;
+    let result = exchange(Request::Execute {
+        handover_operation_id: id,
+        original_binding_sha256: binding.to_owned(),
+        owner: Box::new(witness),
+        command: input.command,
+    })
+    .await?;
+    local
+        .network_owner_registration(instance, epoch)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "OUTCOME_UNKNOWN: Kura registration changed during delegated NM command"
+            )
+        })?;
+    Ok(result)
+}
+
 async fn current_owner(local: &crate::local::Local) -> Result<super::roles::Owner> {
     local.network_owner().await.map_err(|code| match code {
         "KURA_UNAVAILABLE" | "UNSUPPORTED" => {
@@ -231,6 +432,11 @@ async fn current_owner(local: &crate::local::Local) -> Result<super::roles::Owne
 }
 
 async fn exchange(request: Request) -> Result<Value> {
+    let response_timeout = match &request {
+        Request::Execute { .. } => Duration::from_secs(40),
+        _ => IO_TIMEOUT,
+    };
+    let may_write = matches!(&request, Request::Execute { command, .. } if command.may_write());
     let stream = tokio::time::timeout(IO_TIMEOUT, tokio::net::UnixStream::connect(SOCKET))
         .await
         .context("TIMEOUT: native writer broker socket")?
@@ -249,28 +455,38 @@ async fn exchange(request: Request) -> Result<Value> {
     stream.set_nonblocking(false)?;
     tokio::task::spawn_blocking(move || {
         let guard = Guard::acquire(Path::new(runtime_identity::STATE), Subsystem::Nm)?;
-        stream.set_read_timeout(Some(IO_TIMEOUT))?;
+        stream.set_read_timeout(Some(response_timeout))?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
         let request = frame(&request)?;
-        core_validation::send_input(&mut stream, &request, guard.native_writer_descriptor()?)?;
-        stream.shutdown(Shutdown::Write)?;
-        let mut size = [0; 4];
-        stream.read_exact(&mut size)?;
-        let len = u32::from_be_bytes(size) as usize;
-        ensure!(
-            (1..=FRAME_LIMIT).contains(&len),
-            "INVALID_ARGUMENT: native writer response size"
-        );
-        let mut bytes = vec![0; len];
-        stream.read_exact(&mut bytes)?;
-        let reply: Value = serde_json::from_slice(&bytes)?;
-        if let Some(code) = reply["error"].as_str() {
-            anyhow::bail!("{code}: native writer broker review");
-        }
-        reply
-            .get("result")
-            .cloned()
-            .context("UNAVAILABLE: missing native writer review")
+        let lock = guard.native_writer_descriptor()?;
+        let result = (|| -> Result<Value> {
+            core_validation::send_input(&mut stream, &request, lock)?;
+            stream.shutdown(Shutdown::Write)?;
+            let mut size = [0; 4];
+            stream.read_exact(&mut size)?;
+            let len = u32::from_be_bytes(size) as usize;
+            ensure!(
+                (1..=FRAME_LIMIT).contains(&len),
+                "INVALID_ARGUMENT: native writer response size"
+            );
+            let mut bytes = vec![0; len];
+            stream.read_exact(&mut bytes)?;
+            let reply: Value = serde_json::from_slice(&bytes)?;
+            if let Some(code) = reply["error"].as_str() {
+                anyhow::bail!("{code}: native writer broker review");
+            }
+            reply
+                .get("result")
+                .cloned()
+                .context("UNAVAILABLE: missing native writer response")
+        })();
+        result.map_err(|error| {
+            if may_write && matches!(crate::network::error_code(&error), "INTERNAL" | "TIMEOUT") {
+                error.context("OUTCOME_UNKNOWN: delegated NM broker response unavailable")
+            } else {
+                error
+            }
+        })
     })
     .await?
 }
@@ -278,6 +494,31 @@ async fn exchange(request: Request) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delegated_commands_bind_transaction_ids_and_reject_backend_fields() {
+        let id = Uuid::new_v4();
+        let input = json!({
+            "handoverOperationId": id,
+            "command": {"action": "confirm", "operationId": id, "token": "a".repeat(32)}
+        });
+        let request: DelegatedRequest = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!(request.command.operation(), Some(id));
+        assert!(request.command.validate().is_ok());
+        for bad in [
+            json!({"action":"apply", "operationId":id, "busAddress":"unix:path=/tmp/bus"}),
+            json!({"action":"recover", "operationId":id, "statePath":"/tmp/state"}),
+            json!({"action":"CheckpointCreate", "operationId":id}),
+        ] {
+            let mut request = input.clone();
+            request["command"] = bad;
+            assert!(serde_json::from_value::<DelegatedRequest>(request).is_err());
+        }
+        let mut request = input;
+        request["command"]["operationId"] = json!(Uuid::nil());
+        let request: DelegatedRequest = serde_json::from_value(request).unwrap();
+        assert!(request.command.validate().is_err());
+    }
 
     #[test]
     fn review_accepts_one_typed_request_and_one_descriptor() {

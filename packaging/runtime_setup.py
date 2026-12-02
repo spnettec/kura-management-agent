@@ -3724,6 +3724,15 @@ class RetainedBusiness:
                                    '--initialization-id', initialization, '--directory', str(directory))
 
     def execute_reader(self, image, identity, *arguments):
+        groups = ','.join(str(n) for n in sorted({identity['gid'], identity['readerGid']}))
+        account = ['--reuid=' + str(identity['uid']), '--regid=' + str(identity['gid']), '--groups=' + groups]
+        return self.execute_inspector(image, account, *arguments)
+
+    def inspect_writer(self, image):
+        return self.execute_inspector(image, [],
+            'inspect-native-nm-writer-maintenance')
+
+    def execute_inspector(self, image, account, *arguments):
         self.profile.asset('/usr/bin/setpriv',0o755,2*1024*1024)
         if not hasattr(os,'memfd_create'):
             raise RuntimeError('Retained source inspection requires the explicit Linux native profile')
@@ -3732,9 +3741,7 @@ class RetainedBusiness:
             with os.fdopen(os.dup(fd),'wb') as stream:stream.write(image);stream.flush()
             os.fchmod(fd,0o755)
             fcntl.fcntl(fd,fcntl.F_ADD_SEALS,fcntl.F_SEAL_WRITE|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SEAL)
-            groups=','.join(str(n) for n in sorted({identity['gid'],identity['readerGid']}))
-            command=['/usr/bin/setpriv','--reuid='+str(identity['uid']),'--regid='+str(identity['gid']),
-                '--groups='+groups,'--bounding-set=-all','--inh-caps=-all','--ambient-caps=-all','--no-new-privs',
+            command=['/usr/bin/setpriv',*account,'--bounding-set=-all','--inh-caps=-all','--ambient-caps=-all','--no-new-privs',
                 '/proc/self/fd/'+str(fd), *arguments]
             result=subprocess.run(command,pass_fds=[fd],cwd='/',env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LANG':'C.UTF-8'},
                                   capture_output=True,timeout=40)
@@ -3908,15 +3915,22 @@ class MaintenanceReview:
     @staticmethod
     def nm_state(business, descriptor):
         unverified = {'networkManager': 'UNVERIFIED', 'nmOwnership': 'UNVERIFIED'}
+        def validated(value):
+            if (not isinstance(value, dict) or value.keys() != unverified.keys()
+                    or any(state not in ('ABSENT', 'SETTLED', 'PENDING', 'UNVERIFIED') for state in value.values())):
+                raise RuntimeError('Unverified NetworkManager maintenance state')
+            return value
         try:
             image = business.image(None, None, descriptor)
-            value = business.execute_reader(image, descriptor, 'inspect-native-nm-maintenance')
+            native = validated(business.execute_reader(image, descriptor, 'inspect-native-nm-maintenance'))
+            if not os.path.lexists(business.legacy.path('/var/lib/kura-management-nm-writer')):
+                return native
+            writer = validated(business.inspect_writer(image))
+            priority = ('ABSENT', 'SETTLED', 'PENDING', 'UNVERIFIED')
+            return {name: max((native[name], writer[name]), key=priority.index) for name in native}
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             return unverified
-        if (not isinstance(value, dict) or value.keys() != unverified.keys()
-                or any(state not in ('ABSENT', 'SETTLED', 'PENDING', 'UNVERIFIED') for state in value.values())):
-            return unverified
-        return value
+
 
 
 class RetainedRemoval:

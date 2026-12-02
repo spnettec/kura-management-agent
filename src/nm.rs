@@ -545,6 +545,24 @@ fn profile_string(settings: &Value, key: &str) -> Result<String> {
 }
 
 impl Nm {
+    #[cfg(target_os = "linux")]
+    fn for_delegated_writer(active: &handover::Active) -> Result<Self> {
+        let config = Config {
+            schema_version: 1,
+            interfaces: active.baseline.profiles.iter().map(|row| row.interface.clone()).collect(),
+            bus_address: None,
+            write_enabled: true,
+        };
+        config.validate()?;
+        Ok(Self {
+            config,
+            wire: Arc::new(Busctl { address: None }),
+            engine: None,
+            ownership_observer: None,
+            observation_root: None,
+        })
+    }
+
     pub(crate) fn open(path: &Path, root: Option<&Path>) -> Result<Self> {
         Self::open_profile(path, root, false)
     }

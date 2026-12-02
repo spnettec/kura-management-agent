@@ -43,6 +43,8 @@ pub(super) struct Coordinator {
     handover:handover::Store,
     startup_profile:PathBuf,
     startup_systemctl:PathBuf,
+    #[cfg(target_os = "linux")]
+    native_loan: Option<(std::fs::File, u32)>,
     #[cfg(test)]
     fake: std::sync::Mutex<FakeNft>,
     #[cfg(test)]
@@ -105,6 +107,8 @@ impl Coordinator {
             handover:handover::Store::new(root),
             startup_profile:PathBuf::from("/etc/kura-management-agent/nm-ownership-profile.json"),
             startup_systemctl:PathBuf::from("/usr/bin/systemctl"),
+            #[cfg(target_os = "linux")]
+            native_loan: None,
             #[cfg(test)]
             fake: std::sync::Mutex::new(FakeNft::default()),
             #[cfg(test)]
@@ -199,9 +203,24 @@ impl Coordinator {
     }
     fn write<T>(&self, action: impl FnOnce(&Self, &Guard) -> Result<T>) -> Result<T> {
         let guard = Guard::acquire(&self.root, Subsystem::Nm)?;
-        guard.require_original_exclusive(&self.root)?;
+        self.require_writer_guard(&guard)?;
         action(self, &guard)
     }
+    fn require_writer_guard(&self, guard: &Guard) -> Result<()> {
+        guard.require_original_exclusive(&self.root)?;
+        #[cfg(target_os = "linux")]
+        if let Some((lock, uid)) = &self.native_loan {
+            Guard::verify_native_writer_descriptor(lock, *uid)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn with_native_loan(mut self, file: &std::fs::File, uid: u32) -> Result<Self> {
+        self.native_loan = Some((file.try_clone()?, uid));
+        Ok(self)
+    }
+
     fn publish_main_intent(&self, intent: &transaction::IntentHeader) -> Result<String> {
         let bytes = serde_json::to_vec(intent)?;
         crate::durable::publish_new(
@@ -432,7 +451,7 @@ impl Coordinator {
         deadline: Instant,
     ) -> Result<(Value, Option<u64>)> {
         ensure!(Instant::now() < deadline, "TIMEOUT: NM write deadline");
-        guard.require_original_exclusive(&self.root)?;
+        self.require_writer_guard(guard)?;
         let (journal, settled) = transaction::load(&self.root)?
             .context("CONFLICT: NM mutation journal missing")?;
         ensure!(!settled, "CONFLICT: NM dispatch requires an unsettled original transaction");
@@ -503,7 +522,7 @@ impl Coordinator {
             }
         };
         let call = mutation.into_call(original)?;
-        guard.require_original_exclusive(&self.root)?;
+        self.require_writer_guard(guard)?;
         let value = self.source.wire.call(&call, deadline).map_err(|error| match effect {
             Effect::UpdateProfile(_) => error.context("OUTCOME_UNKNOWN: NM profile update response unconfirmed"),
             _ => error,
@@ -935,48 +954,84 @@ impl Coordinator {
     /// Explicitly retain a settled transaction's evidence under nm/history so
     /// a new proposal can start. Never runs on unresolved or malformed state.
     pub(super) fn archive(&self) -> Result<Value> {
-        self.write(|this, _| {
-            transaction::admission(&this.root)?;
-            let Some(journal) = this.journal()? else {
-                anyhow::bail!("CONFLICT: no NM transaction to archive");
-            };
-            ensure!(
-                journal.state.terminal(),
-                "OUTCOME_UNKNOWN: unresolved NM transaction; recover it first"
-            );
-            let history = this.root.join("nm/history");
-            crate::durable::directory(&history)?;
-            let operation = journal.operation_id;
-            for record in &journal.action_intents {
-                let source = this.intent_path(operation, Some(&record.action));
-                if source.exists() {
-                    crate::durable::move_new(
-                        &source,
-                        &history.join(format!("{operation}.{}.intent.json", record.action)),
-                    )?;
-                }
-            }
-            let main = this.intent_path(operation, None);
-            if main.exists() {
+        self.write(|this, _| this.archive_inner())
+    }
+
+    fn archive_inner(&self) -> Result<Value> {
+        transaction::admission(&self.root)?;
+        let Some(journal) = self.journal()? else {
+            anyhow::bail!("CONFLICT: no NM transaction to archive");
+        };
+        ensure!(
+            journal.state.terminal(),
+            "OUTCOME_UNKNOWN: unresolved NM transaction; recover it first"
+        );
+        let history = self.root.join("nm/history");
+        crate::durable::directory(&history)?;
+        let operation = journal.operation_id;
+        for record in &journal.action_intents {
+            let source = self.intent_path(operation, Some(&record.action));
+            if source.exists() {
                 crate::durable::move_new(
-                    &main,
-                    &history.join(format!("{operation}.intent.json")),
+                    &source,
+                    &history.join(format!("{operation}.{}.intent.json", record.action)),
                 )?;
             }
-            let receipt = this.receipt_path(operation);
-            if receipt.exists() {
-                crate::durable::move_new(
-                    &receipt,
-                    &history.join(format!("{operation}.receipt.json")),
-                )?;
-            }
-            this.archive_remote(&journal)?;
+        }
+        let main = self.intent_path(operation, None);
+        if main.exists() {
             crate::durable::move_new(
-                &this.journal_path(),
-                &history.join(format!("{operation}.journal.json")),
+                &main,
+                &history.join(format!("{operation}.intent.json")),
             )?;
-            Ok(json!({"archived": operation.hyphenated().to_string()}))
-        })
+        }
+        let receipt = self.receipt_path(operation);
+        if receipt.exists() {
+            crate::durable::move_new(
+                &receipt,
+                &history.join(format!("{operation}.receipt.json")),
+            )?;
+        }
+        self.archive_remote(&journal)?;
+        crate::durable::move_new(
+            &self.journal_path(),
+            &history.join(format!("{operation}.journal.json")),
+        )?;
+        Ok(json!({"archived": operation.hyphenated().to_string()}))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Coordinator {
+    pub(super) fn delegated_command(
+        &self,
+        guard: &Guard,
+        binding: &handover::Binding,
+        command: super::writer_broker::Command,
+    ) -> Result<Value> {
+        use super::writer_broker::Command;
+        self.require_writer_guard(guard)?;
+        if let Some(id) = command.operation() {
+            let (journal, _) = transaction::load(&self.root)?
+                .context("CONFLICT: original delegated NM transaction missing")?;
+            ensure!(
+                journal.operation_id == id && journal.delegation_binding.as_ref() == Some(binding),
+                "CONFLICT: original delegated NM transaction differs"
+            );
+        }
+        match command {
+            Command::Source {} => {
+                let (source, _) = self.capture_source(Instant::now() + Duration::from_secs(10))?;
+                Ok(source)
+            }
+            Command::Prepare { proposal } => self.prepare_inner(proposal),
+            Command::Apply { .. } => self.apply_inner(guard),
+            Command::Confirm { token, .. } => self.confirm_with(guard, &token),
+            Command::Rollback { token, .. } => self.rollback_with(guard, &token),
+            Command::Recover { .. } => self.recover_settle(guard),
+            Command::Archive { .. } => self.archive_inner(),
+            Command::Status {} => self.status(),
+        }
     }
 }
 
@@ -1148,7 +1203,7 @@ impl Coordinator {
                     self.ensure_role_binding(&journal,deadline)?;
                     self.require_forwarding(nat.as_ref())?;
                     if applies {
-                        guard.require_original_exclusive(&self.root)?;
+                        self.require_writer_guard(guard)?;
                         self.apply_text(text, deadline).map_err(|_| anyhow::anyhow!(
                             "OUTCOME_UNKNOWN: automatic NAT response unconfirmed"))?;
                     }

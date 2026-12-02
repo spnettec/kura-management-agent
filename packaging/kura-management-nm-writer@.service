@@ -1,5 +1,5 @@
 [Unit]
-Description=Verify the original native writer lock and Kura handover
+Description=Execute authorized native NetworkManager transactions
 PartOf=kura-management-nm-writer.socket
 
 [Service]
@@ -12,25 +12,26 @@ StandardOutput=journal
 StandardError=journal
 UMask=0077
 NoNewPrivileges=yes
-CapabilityBoundingSet=
+CapabilityBoundingSet=CAP_NET_ADMIN
 AmbientCapabilities=
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
-PrivateNetwork=yes
 TemporaryFileSystem=/var/lib:ro
 BindReadOnlyPaths=-/var/lib/kura-management-agent
-InaccessiblePaths=-/etc/kura-management-agent-runtime -/run/kura-management-agent-runtime -/run/dbus/system_bus_socket
+BindPaths=-/var/lib/kura-management-nm-writer
+ReadWritePaths=-/var/lib/kura-management-nm-writer
+InaccessiblePaths=-/etc/kura-management-agent-runtime -/run/kura-management-agent-runtime
 ProtectControlGroups=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
 ProcSubset=pid
-RestrictAddressFamilies=AF_UNIX
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
 RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
-TasksMax=12
+TasksMax=16
 MemoryMax=96M
 LimitNOFILE=32
-RuntimeMaxSec=12
+RuntimeMaxSec=46

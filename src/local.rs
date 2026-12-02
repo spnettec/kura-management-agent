@@ -1288,6 +1288,14 @@ impl Local {
                     .await
                     .map_err(|error| crate::network::error_code(&error).into());
             }
+            if f.method == "network.nm.writer.execute" {
+                if peer != 0 {
+                    return Err("FORBIDDEN".into());
+                }
+                return crate::nm::writer_broker::execute(self, params)
+                    .await
+                    .map_err(|error| crate::network::error_code(&error).into());
+            }
             let request = match f.method.as_str() {
                 "network.nm.inspect" => {
                     if !params.is_null() && params != json!({}) {

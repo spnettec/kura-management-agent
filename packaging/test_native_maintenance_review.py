@@ -67,6 +67,25 @@ class NativeMaintenanceReviewTests(unittest.TestCase):
         self.assertEqual(value['transactions']['nmOwnership'], 'UNVERIFIED')
         self.assertEqual(value['transactions']['network'], 'ABSENT')
 
+    def test_writer_journal_is_checked_even_when_native_journal_is_clear(self):
+        writer = self.setup.path('/var/lib/kura-management-nm-writer')
+        business = native.RetainedBusiness(native.SourceUpdate(self.review.profile))
+        native_state = {'networkManager': 'ABSENT', 'nmOwnership': 'SETTLED'}
+        writer_state = {'networkManager': 'PENDING', 'nmOwnership': 'ABSENT'}
+        with (patch.object(business, 'image', return_value=b'paired') as image,
+              patch.object(business, 'execute_reader', return_value=native_state),
+              patch.object(business, 'inspect_writer', return_value=writer_state) as inspect):
+            self.assertEqual(native.MaintenanceReview.nm_state(business, {}), native_state)
+            inspect.assert_not_called()
+            writer.mkdir(mode=0o700)
+            self.assertEqual(native.MaintenanceReview.nm_state(business, {}),
+                             {'networkManager': 'PENDING', 'nmOwnership': 'SETTLED'})
+            inspect.assert_called_once_with(b'paired')
+            image.assert_called_with(None, None, {})
+            inspect.return_value = {}
+            self.assertEqual(native.MaintenanceReview.nm_state(business, {}),
+                             {'networkManager': 'UNVERIFIED', 'nmOwnership': 'UNVERIFIED'})
+
     def test_unverified_execution_database_cannot_look_empty(self):
         with patch.object(native.RetainedBusiness, 'inspect', side_effect=RuntimeError('copy changed')):
             value = self.review.inspect()

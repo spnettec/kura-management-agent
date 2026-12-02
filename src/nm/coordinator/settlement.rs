@@ -238,7 +238,7 @@ impl Coordinator {
             Some(nat) => nat.render()?,
             None => format!("destroy table inet {NAT_TABLE}\n"),
         };
-        guard.require_original_exclusive(&self.root)?;
+        self.require_writer_guard(guard)?;
         let result = self.run_nft_until(&["-f","-"],Some(&text),deadline);
         result.map_err(|_| anyhow::anyhow!("OUTCOME_UNKNOWN: NAT restoration response unconfirmed"))?;
         let restored = self.observed_nat(deadline)?;
@@ -272,7 +272,7 @@ impl Coordinator {
         self.bound_owner(journal, deadline)?;
         match self.restore_nat(guard,journal,deadline)? {
             NatRestoration::Ready => {
-                guard.require_original_exclusive(&self.root)?;
+                self.require_writer_guard(guard)?;
                 self.finish(journal,transaction::State::RolledBack)
             }
             NatRestoration::Pending => anyhow::bail!("OUTCOME_UNKNOWN: original NAT restoration pending; no resend"),
@@ -299,7 +299,7 @@ impl Coordinator {
         // Required after either destroy acknowledgement or observed absence:
         // an expired checkpoint may have restored the source after the decision.
         if !self.candidate_state(journal,deadline)? {return self.blocked(journal,"confirm-candidate-mismatch");}
-        guard.require_original_exclusive(&self.root)?;
+        self.require_writer_guard(guard)?;
         self.finish(journal,transaction::State::Committed)?;
         Ok(json!({"operationId":journal.operation_id.to_string(),"state":"COMMITTED","action":"confirmed"}))
     }
