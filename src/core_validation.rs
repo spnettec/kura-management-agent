@@ -189,7 +189,7 @@ fn require_peer(stream: &UnixStream, expected: u32) -> Result<()> {
     Ok(())
 }
 
-fn send_input(stream: &mut UnixStream, bytes: &[u8], input: &File) -> Result<()> {
+pub(crate) fn send_input(stream: &mut UnixStream, bytes: &[u8], input: &File) -> Result<()> {
     // cmsghdr requires native alignment on both Linux and macOS.
     let size = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as _) } as usize;
     let mut control = vec![0usize; size.div_ceil(std::mem::size_of::<usize>())];

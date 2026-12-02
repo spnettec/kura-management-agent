@@ -100,7 +100,7 @@ fn identity(m: &Metadata) -> (u64, u64, u32, u32, u32, u64, u64, i64, i64, i64, 
     )
 }
 
-fn receive_bytes(
+pub(crate) fn receive_bytes(
     stream: &UnixStream,
     bytes: &mut [u8],
     fds: &mut Vec<OwnedFd>,

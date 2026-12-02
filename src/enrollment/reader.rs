@@ -56,3 +56,6 @@ pub(super) fn snapshot(transport: Transport, id: &str, digest: &str, uid: u32) -
 
 #[cfg(target_os = "linux")]
 mod native;
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use native::receive_bytes as receive_test_descriptors;

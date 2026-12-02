@@ -7,6 +7,9 @@ use std::{
     path::Path,
 };
 
+#[cfg(target_os = "linux")]
+mod linux_lock;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Subsystem {
     Network,
@@ -119,17 +122,33 @@ impl Guard {
     }
 
     /// Verify the exact already-exclusive open file description and the current
-    /// name. The independently opened contender must see the lock held first;
-    /// a merely open descriptor cannot establish authority by acquiring it here.
+    /// name. Linux reads the kernel's descriptor evidence. The portable check
+    /// requires a separately opened contender to see the existing lock first.
     pub(crate) fn require_original_exclusive(&self, root: &Path) -> Result<()> {
         let owned = self.file.metadata()?;
         Self::validate_file(&owned)?;
-        let contender = Self::open_existing(root).context("CONFLICT: original system-change lock unavailable")?;
+        let contender = Self::open_existing(root)
+            .context("CONFLICT: original system-change lock unavailable")?;
         let named = contender.metadata()?;
         ensure!(
             (named.dev(), named.ino()) == (owned.dev(), owned.ino()),
             "CONFLICT: original system-change lock replaced"
         );
+        #[cfg(target_os = "linux")]
+        linux_lock::require_exclusive(&self.file, &owned)?;
+        #[cfg(not(target_os = "linux"))]
+        self.require_exclusive_portable(&contender)?;
+        let current = std::fs::symlink_metadata(root.join("system-change.lock"))?;
+        Self::validate_file(&current)?;
+        ensure!(
+            (current.dev(), current.ino()) == (owned.dev(), owned.ino()),
+            "CONFLICT: original system-change lock replaced"
+        );
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn require_exclusive_portable(&self, contender: &File) -> Result<()> {
         let shared = unsafe { libc::flock(contender.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
         ensure!(
             shared < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock,
@@ -138,12 +157,6 @@ impl Guard {
         ensure!(
             unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
             "CONFLICT: different holder of system-change lock"
-        );
-        let current = std::fs::symlink_metadata(root.join("system-change.lock"))?;
-        Self::validate_file(&current)?;
-        ensure!(
-            (current.dev(), current.ino()) == (owned.dev(), owned.ino()),
-            "CONFLICT: original system-change lock replaced"
         );
         Ok(())
     }
@@ -316,13 +329,15 @@ mod tests {
         writer.require_original_exclusive(&root).unwrap();
         let same_inode = Guard { file: Guard::open_existing(&root).unwrap() };
         let error = same_inode.require_original_exclusive(&root).unwrap_err();
-        assert_eq!(error.to_string(), "CONFLICT: different holder of system-change lock");
+        assert!(error.to_string().starts_with("CONFLICT:"), "{error}");
         drop(writer);
-        let shared = Guard::observe_existing_shared(&root).unwrap();
+        // A concurrently spawning test helper may hold a CLOEXEC copy until
+        // exec completes, even after this test has closed the original.
+        let shared = Guard::observe_existing_shared_for(&root, std::time::Duration::from_secs(1)).unwrap();
         assert!(shared.require_original_exclusive(&root).is_err());
         drop(shared);
 
-        let writer = Guard::observe(&root).unwrap();
+        let writer = Guard::observe_exclusive_for(&root, std::time::Duration::from_secs(1)).unwrap();
         let original = root.join("system-change.lock");
         std::fs::rename(&original, root.join("prior.lock")).unwrap();
         let replacement = Guard::observe(&root).unwrap();
@@ -369,6 +384,66 @@ mod tests {
         assert!(holder.wait().unwrap().code().is_some());
         assert!(excluded, "a separate writer entered while the worker still held the lock");
         Guard::observe(&root).unwrap().require_original_exclusive(&root).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn transferred_lock_is_proved_in_a_separate_process_without_reacquiring_it() {
+        use std::{
+            io::{Read, Write},
+            os::{fd::FromRawFd, unix::{net::UnixStream, process::CommandExt}},
+            process::Command,
+            time::{Duration, Instant},
+        };
+
+        const CHILD_ROOT: &str = "KURA_TEST_ORIGINAL_WRITER_LOCK_ROOT";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let mut peer = unsafe { UnixStream::from_raw_fd(9) };
+            let mut fds = Vec::new();
+            let mut marker = [0; 1];
+            let count = crate::enrollment::reader::receive_test_descriptors(
+                &peer, &mut marker, &mut fds, Instant::now() + Duration::from_secs(3),
+            ).unwrap();
+            assert_eq!((count, marker, fds.len()), (1, *b"L", 1));
+            let loan = Guard { file: File::from(fds.pop().unwrap()) };
+            loan.require_original_exclusive(Path::new(&root)).unwrap();
+            peer.write_all(b"Y").unwrap();
+            peer.read_exact(&mut marker).unwrap();
+            assert_eq!(marker, *b"F");
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!("transferred-system-lock-{}", uuid::Uuid::new_v4()));
+        let loan = Guard::observe(&root).unwrap();
+        let (mut parent, child) = UnixStream::pair().unwrap();
+        parent.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let child_socket = child.as_raw_fd();
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "system_change::tests::transferred_lock_is_proved_in_a_separate_process_without_reacquiring_it"])
+            .env(CHILD_ROOT, &root);
+        unsafe {
+            command.pre_exec(move || {
+                let result = if child_socket == 9 {
+                    libc::fcntl(child_socket, libc::F_SETFD, 0)
+                } else {
+                    libc::dup2(child_socket, 9)
+                };
+                if result < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+            });
+        }
+        let mut worker = command.spawn().unwrap();
+        drop(child);
+        crate::core_validation::send_input(&mut parent, b"L", &loan.file).unwrap();
+        let mut marker = [0; 1];
+        parent.read_exact(&mut marker).unwrap();
+        assert_eq!(marker, *b"Y");
+        drop(loan);
+        let excluded = Guard::observe_existing_shared(&root).is_err();
+        parent.write_all(b"F").unwrap();
+        assert!(worker.wait().unwrap().success());
+        assert!(excluded);
+        Guard::observe_exclusive_for(&root, Duration::from_secs(1)).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 
