@@ -693,6 +693,76 @@ pub(super) fn verify_lineage(store: &Store, record: &Receipt) -> Result<()> {
     anyhow::bail!("CONFLICT: managed identity lineage limit")
 }
 
+pub(crate) fn inspect_retained() -> Result<Value> {
+    let (root, kura_uid) = crate::runtime_identity::retained_enrollment_scope()?;
+    let store = Store {
+        root: root.into(),
+        grant: None,
+        kura_uid,
+        native_reader: None,
+    };
+    ensure!(
+        !present(&store.pending())? && !store.renewal_blocked()?,
+        "CONFLICT: unsettled identity history"
+    );
+    let mut current = store
+        .record()?
+        .ok_or_else(|| anyhow::anyhow!("CONFLICT: no retained identity"))?;
+    verify_lineage(&store, &current)?;
+    let active = own(&store.pointer(), 16384)?;
+    let mut expected = crate::durable::hash(&active);
+    let mut candidates = Vec::new();
+    loop {
+        ensure!(
+            current.source_uid == kura_uid,
+            "CONFLICT: original Kura identity source changed"
+        );
+        let path = store.base().join("candidates").join(&current.candidate_id);
+        let bytes = own(&path.join("receipt.json"), 16384)?;
+        ensure!(
+            crate::durable::hash(&bytes) == expected,
+            "CONFLICT: retained identity receipt changed"
+        );
+        store.validate_candidate(&current, &bytes)?;
+        candidates.push(json!({"candidateId":current.candidate_id,"requestId":current.request_id,
+                                "receiptSha256":expected,"bindingGeneration":current.binding_generation}));
+        let Some(lineage) = current.renewal else {
+            break;
+        };
+        expected = lineage.previous_receipt_sha256;
+        current = store.historical_receipt(&lineage.previous_candidate_id, &expected)?;
+    }
+    let mut operations = std::collections::BTreeMap::new();
+    let root = store.renewal_operations();
+    if present(&root)? {
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let id = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("CONFLICT: invalid renewal ID"))?;
+            uuid(&id)?;
+            let mut hashes = String::new();
+            for (name, limit) in [
+                ("request.json", 32768),
+                ("request-complete", 65),
+                ("result.json", 16384),
+            ] {
+                hashes.push_str(&crate::durable::hash(&own(
+                    &entry.path().join(name),
+                    limit,
+                )?));
+            }
+            operations.insert(id, crate::durable::hash(hashes.as_bytes()));
+        }
+    }
+    ensure!(
+        active == own(&store.pointer(), 16384)?,
+        "CONFLICT: current retained identity changed"
+    );
+    Ok(json!({"schemaVersion":1,"candidates":candidates,"renewals":operations}))
+}
+
 impl Enrollment {
     pub fn renewal_status(
         &self,

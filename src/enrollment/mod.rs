@@ -13,7 +13,7 @@ use tokio::sync::watch;
 mod crypto;
 pub(crate) mod reader;
 mod renewal;
-pub(crate) use renewal::RenewInput;
+pub(crate) use renewal::{RenewInput, inspect_retained};
 #[cfg(test)]
 mod tests;
 
@@ -342,14 +342,19 @@ impl Store {
             return Ok(None);
         };
         renewal::verify_lineage(self, &record)?;
+        let bytes = own(&self.pointer(), 16384)?;
+        let path = self.validate_candidate(&record, &bytes)?;
+        Ok(Some(config(&path, &record, &bytes, boot)?))
+    }
+
+    fn validate_candidate(&self, record: &Receipt, bytes: &[u8]) -> Result<PathBuf> {
         directory(&self.base().join("candidates"), unsafe { libc::geteuid() })?;
         let path = self.base().join("candidates").join(&record.candidate_id);
         directory(&path, unsafe { libc::geteuid() })?;
-        let bytes = own(&path.join("receipt.json"), 16384)?;
         ensure!(
-            bytes == own(&self.pointer(), 16384)?
+            own(&path.join("receipt.json"), 16384)? == bytes
                 && own(&path.join("identity-complete"), 65)?
-                    == format!("{}\n", crate::durable::hash(&bytes)).as_bytes(),
+                    == format!("{}\n", crate::durable::hash(bytes)).as_bytes(),
             "CONFLICT: managed identity receipt"
         );
         let m = manifest(
@@ -382,7 +387,7 @@ impl Store {
             "CONFLICT: incomplete identity commit"
         );
         crypto::validate_committed(&path, &m, record.accepted_at_unix_ms)?;
-        Ok(Some(config(&path, &record, &bytes, boot)?))
+        Ok(path)
     }
     fn prepare(&self, input: &BindInput, actor: String) -> Result<Candidate> {
         ensure!(

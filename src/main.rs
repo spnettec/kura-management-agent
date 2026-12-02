@@ -149,6 +149,11 @@ async fn run() -> Result<()> {
         println!("{}", serde_json::to_string(&report)?);
         return Ok(());
     }
+    if args.get(1).map(String::as_str) == Some("inspect-retained-enrollment") {
+        ensure!(args.len() == 2, "INVALID_ARGUMENT: fixed retained enrollment inspection");
+        println!("{}", enrollment::inspect_retained()?);
+        return Ok(());
+    }
     #[cfg(target_os = "linux")]
     if args.get(1).map(String::as_str) == Some("inspect-native-nm-maintenance") {
         ensure!(

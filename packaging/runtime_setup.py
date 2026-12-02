@@ -1185,16 +1185,16 @@ class SourceUpdate:
         return result
 
     def enrolled_snapshot(self, local, expected=None, include_switch=True, include_transport=True, business=None,
-                          *, extra_assets=(), enrollment_id=None):
+                          *, extra_assets=(), enrollment_id=None, allow_renewed=False):
         self.profile.stopped('kura-management-agent.service');self.profile.stopped(V2_UNIT)
         KuraMaterial(self.profile).maintenance_stopped(local,retained=True)
         descriptor=self.profile.descriptor()
         with self.runtime_locks(descriptor):
             enrollment=RetainedEnrollment(self.profile,local)
-            summary=enrollment.inspect()
+            summary=enrollment.inspect(allow_renewed=allow_renewed)
             if enrollment_id is not None and summary['requestId']!=enrollment_id:
                 raise RuntimeError('Preserve the original enrollment UUID')
-            if expected is not None and summary!=RetainedEnrollment.summary(expected):
+            if expected is not None and summary!=RetainedEnrollment.summary(expected,allow_renewed=allow_renewed):
                 raise RuntimeError('Original retained enrollment binding changed')
             assets=self.runtime_assets(descriptor,enrollment.directories,enrollment.files,actor=enrollment.actor,business=business is not None)
             report=None
@@ -3279,8 +3279,10 @@ class NativeTransport:
         inventory=RetainedEnrollment(self.profile,local)
         raw=inventory.read(inventory.root/'enrollment/identity.json',limit=16384)
         value=self.legacy.reader_json(raw);material=value.get('material')
-        if (value.get('schema')!='yofc.agent.enrollment.v1' or not isinstance(material,dict)
-                or type(value.get('bindingGeneration')) is not int or value['bindingGeneration']<1
+        generation=value.get('bindingGeneration')
+        if (type(generation) is not int or not 1<=generation<9223372036854775808
+                or value.get('schema')!=('yofc.agent.enrollment.v1' if generation==1 else 'yofc.agent.enrollment.v2')
+                or not isinstance(material,dict)
                 or not isinstance(material.get('gatewayId'),str)):
             raise RuntimeError('Original native identity required for transport configuration')
         self.address(material.get('endpoint'))
@@ -3301,7 +3303,7 @@ class NativeTransport:
         if (config['schemaVersion']!=(2 if version==3 else 1) or any(config[k]!=v for k,v in anchors.items())
                 or ticket['initializationReceiptSha256']!=self.source.digest(self.source.raw(V2_ADMIN+'/initialization.json'))):
             raise RuntimeError('Original transport installation or peer scope changed')
-        summary=RetainedEnrollment.summary(ticket['retainedEnrollment'])
+        summary=RetainedEnrollment.summary(ticket['retainedEnrollment'],allow_renewed=True)
         if (config['identityReceiptSha256']!=summary['identityReceiptSha256']
                 or config['minimumBindingGeneration']!=summary['bindingGeneration']):
             raise RuntimeError('Original transport identity summary changed')
@@ -3396,7 +3398,7 @@ class NativeTransport:
             raise RuntimeError('Original switch delegation remains pending')
 
     def snapshot(self,local,summary=None,*,business=None):
-        return self.source.enrolled_snapshot(local,summary,include_transport=False,business=business)
+        return self.source.enrolled_snapshot(local,summary,include_transport=False,business=business,allow_renewed=True)
 
     def status(self,operation):
         self.source.uuid(operation);pending=self.source.optional(self.PENDING)
@@ -3541,7 +3543,7 @@ class NativeTransport:
 
 
 class RetainedEnrollment:
-    """Read-only inventory of one complete first identity and its original Core source.
+    """Read-only inventory of committed identities and their original Core sources.
 
     This does not adopt legacy data, complete pending work, renew an identity,
     change permissions, repair files or prove a full business-state migration.
@@ -3564,10 +3566,11 @@ class RetainedEnrollment:
         self.actor='kura-uid:'+str(self.core_uid)
 
     @classmethod
-    def summary(cls,value):
+    def summary(cls,value,*,allow_renewed=False):
         if (not isinstance(value,dict) or set(value)!=cls.SUMMARY_KEYS
                 or type(value['schemaVersion']) is not int or value['schemaVersion']!=1
-                or type(value['bindingGeneration']) is not int or value['bindingGeneration']!=1):
+                or type(value['bindingGeneration']) is not int or not 1<=value['bindingGeneration']<9223372036854775808
+                or not allow_renewed and value['bindingGeneration']!=1):
             raise RuntimeError('Invalid original retained enrollment summary')
         for key in ['requestId','candidateId']:SourceUpdate.uuid(value[key])
         for key in ['identityReceiptSha256','stageSha256','coreContextSha256']:
@@ -3626,19 +3629,91 @@ class RetainedEnrollment:
             except ValueError:raise RuntimeError('Invalid retained public certificate encoding') from None
         return blocks
 
-    def inspect(self):
+    def inspect(self,*,allow_renewed=False):
         if os.path.lexists(self.root/'identity-enrollment-pending.json'):
             raise RuntimeError('Pending original identity requires recovery, not source maintenance')
-        base=self.root/'enrollment';self.directory(base,children={'identity.json','candidates'})
+        base=self.root/'enrollment';self.directory(base)
         raw=self.read(base/'identity.json',limit=16384);receipt=self.profile.legacy.reader_json(raw)
-        if (not isinstance(receipt,dict) or set(receipt)!=self.RECEIPT_KEYS
-                or receipt['schema']!='yofc.agent.enrollment.v1'
+        history=base/'renewals'
+        has_history=os.path.lexists(history)
+        candidates=[(receipt,raw)]
+        if allow_renewed and has_history:
+            self.directory(base,children={'identity.json','candidates','renewals'})
+            candidates=self.inspect_renewals(base,raw)
+        else:
+            self.directory(base,children={'identity.json','candidates'})
+        for original,_ in candidates:
+            self.validate_receipt(original,allow_renewed=allow_renewed and has_history)
+        ids={item['candidateId'] for item,_ in candidates}
+        requests={item['requestId'] for item,_ in candidates}
+        if len(ids)!=len(candidates) or len(requests)!=len(candidates):
+            raise RuntimeError('Repeated candidate or request in original enrollment lineage')
+        self.directory(base/'candidates',children=ids)
+        core=KuraMaterial(self.profile).source_root(self.local);context=core.parent/'management-enrollment-context-v1'
+        self.directory(core.parent,core=True);context_raw=self.read(context,core=True,limit=128)
+        parts=context_raw.decode('ascii').splitlines()
+        if (len(parts)!=2 or parts[0]!='yofc.kura.remote-request-context.v1'
+                or context_raw!=('yofc.kura.remote-request-context.v1\n'+self.source.uuid(parts[1])+'\n').encode()):
+            raise RuntimeError('Original Core enrollment context is incomplete')
+        self.directory(core,core=True,children={'.enrollment.lock',*requests})
+        if self.read(core/'.enrollment.lock',core=True,limit=0):raise RuntimeError('Invalid original enrollment lock')
+        for original,data in candidates:
+            self.inspect_candidate(base,core,original,data)
+        summary={'schemaVersion':1,'requestId':receipt['requestId'],'candidateId':receipt['candidateId'],
+                 'identityReceiptSha256':self.source.digest(raw),'stageSha256':receipt['stageSha256'],
+                 'coreContextSha256':self.source.digest(context_raw),'bindingGeneration':receipt['bindingGeneration']}
+        return self.summary(summary,allow_renewed=allow_renewed)
+
+    def inspect_renewals(self,base,active):
+        inspector=RetainedBusiness(self.source)
+        identity=self.profile.descriptor()
+        image=inspector.image(None,None,identity)
+        report=inspector.execute_reader(image,identity,'inspect-retained-enrollment')
+        if (not isinstance(report,dict) or set(report)!={'schemaVersion','candidates','renewals'}
+                or type(report['schemaVersion']) is not int or report['schemaVersion']!=1
+                or not isinstance(report['candidates'],list) or not report['candidates']
+                or not isinstance(report['renewals'],dict)):
+            raise RuntimeError('Unreviewed retained enrollment inspection report')
+        operations=base/'renewals'
+        self.directory(operations,children=report['renewals'])
+        limits={'request.json':32768,'request-complete':65,'result.json':16384}
+        for operation,expected in sorted(report['renewals'].items()):
+            folder=operations/self.source.uuid(operation)
+            self.directory(folder,children=limits)
+            hashes=''.join(self.source.digest(self.read(folder/name,limit=limit)) for name,limit in limits.items())
+            if self.source.digest(hashes.encode('ascii'))!=expected:
+                raise RuntimeError('Original inspected renewal operation changed')
+        candidates=[]
+        for value in report['candidates']:
+            if not isinstance(value,dict) or set(value)!={'candidateId','requestId','receiptSha256','bindingGeneration'}:
+                raise RuntimeError('Unreviewed retained enrollment candidate reference')
+            folder=base/'candidates'/self.source.uuid(value['candidateId'])
+            self.directory(folder.parent);self.directory(folder)
+            raw=self.read(folder/'receipt.json',limit=16384)
+            receipt=self.profile.legacy.reader_json(raw)
+            if (not isinstance(receipt,dict) or self.source.digest(raw)!=value['receiptSha256']
+                    or any(receipt.get(key)!=value[key] for key in ('candidateId','requestId','bindingGeneration'))):
+                raise RuntimeError('Original inspected enrollment receipt changed')
+            candidates.append((receipt,raw))
+        if candidates[0][1]!=active:
+            raise RuntimeError('Current inspected enrollment receipt changed')
+        return candidates
+
+    def validate_receipt(self,receipt,*,allow_renewed):
+        generation=receipt.get('bindingGeneration') if isinstance(receipt,dict) else None
+        renewed=allow_renewed and type(generation) is int and generation>1
+        keys=self.RECEIPT_KEYS|({'renewal'} if renewed else set())
+        if (not isinstance(receipt,dict) or set(receipt)!=keys
+                or receipt['schema']!=('yofc.agent.enrollment.v2' if renewed else 'yofc.agent.enrollment.v1')
                 or type(receipt['sourceUid']) is not int or receipt['sourceUid']!=self.core_uid
-                or type(receipt['bindingGeneration']) is not int or receipt['bindingGeneration']!=1
+                or type(generation) is not int or not (renewed or generation==1)
                 or receipt['actor']!=self.actor or not isinstance(receipt['operator'],str)
                 or not 1<=len(receipt['operator'].encode())<=128 or any(unicodedata.category(c)=='Cc' for c in receipt['operator'])
                 or type(receipt['acceptedAtUnixMs']) is not int or receipt['acceptedAtUnixMs']<=0):
             raise RuntimeError('Unreviewed retained identity receipt')
+        self.source.uuid(receipt['requestId']);self.source.uuid(receipt['candidateId'])
+
+    def inspect_candidate(self,base,core,receipt,raw):
         request=self.source.uuid(receipt['requestId']);candidate=self.source.uuid(receipt['candidateId'])
         material=receipt['material']
         if (not isinstance(material,dict) or set(material)!=self.MATERIAL_KEYS
@@ -3659,15 +3734,7 @@ class RetainedEnrollment:
             if not isinstance(material['notAfter'],str):raise ValueError()
             declared_expiry=datetime.datetime.strptime(material['notAfter'],'%Y-%m-%dT%H:%M:%SZ')
         except (ValueError,TypeError):raise RuntimeError('Invalid retained endpoint or certificate expiry') from None
-        candidates=base/'candidates';self.directory(candidates,children={candidate});owned=candidates/candidate
-        core=KuraMaterial(self.profile).source_root(self.local);context=core.parent/'management-enrollment-context-v1'
-        self.directory(core.parent,core=True);context_raw=self.read(context,core=True,limit=128)
-        parts=context_raw.decode('ascii').splitlines()
-        if (len(parts)!=2 or parts[0]!='yofc.kura.remote-request-context.v1'
-                or context_raw!=('yofc.kura.remote-request-context.v1\n'+self.source.uuid(parts[1])+'\n').encode()):
-            raise RuntimeError('Original Core enrollment context is incomplete')
-        self.directory(core,core=True,children={'.enrollment.lock',request})
-        if self.read(core/'.enrollment.lock',core=True,limit=0):raise RuntimeError('Invalid original enrollment lock')
+        owned=base/'candidates'/candidate
         slot=core/request;self.directory(slot,core=True,children=self.SOURCE_FILES|{'certificates'})
         self.directory(slot/'certificates',core=True,children=self.CERT_FILES)
         values={name:self.read(slot/name,core=True) for name in sorted(self.SOURCE_FILES)}
@@ -3721,10 +3788,6 @@ class RetainedEnrollment:
         try:actual_expiry=datetime.datetime.strptime(expiry.removeprefix('notAfter='),'%b %d %H:%M:%S %Y %Z')
         except ValueError:raise RuntimeError('Invalid retained certificate expiry') from None
         if actual_expiry!=declared_expiry:raise RuntimeError('Retained certificate expiry differs')
-        summary={'schemaVersion':1,'requestId':request,'candidateId':candidate,
-                 'identityReceiptSha256':self.source.digest(raw),'stageSha256':stage,
-                 'coreContextSha256':self.source.digest(context_raw),'bindingGeneration':1}
-        return self.summary(summary)
 
 
 class RetainedBusiness:

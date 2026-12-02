@@ -649,6 +649,15 @@ pub(crate) fn inspection_role() -> Result<()> {
     identity.process(&fs::read_to_string("/proc/self/status")?)
 }
 
+pub(crate) fn retained_enrollment_scope() -> Result<(&'static Path, u32)> {
+    inspection_role()?;
+    let raw = protected(Path::new(IDENTITY), 8192)?;
+    let identity: Identity = serde_json::from_slice(&raw)?;
+    let peer: KuraPeer = serde_json::from_slice(&protected(Path::new(KURA_PEER), 8192)?)?;
+    kura_peer(&identity, &raw, peer.kura_uid)?;
+    Ok((Path::new(STATE), peer.kura_uid))
+}
+
 pub(crate) fn enforce(
     requested: Option<PathBuf>,
     state: &Path,
