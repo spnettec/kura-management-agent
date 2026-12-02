@@ -119,6 +119,23 @@ class NativeTransportTests(unittest.TestCase):
             with self.subTest(address=address),self.assertRaises(RuntimeError):self.control.configure(self.operation,address)
         self.assertFalse(self.setup.path(self.control.PENDING).exists());self.assert_retained()
 
+    def test_inspection_keeps_registered_address_and_rejects_a_port_alias(self):
+        initial = self.profile.namespace()[1]['operationId']
+        before = self.control.inspect(initial)
+        self.assertEqual(before['state'], 'UNCONFIGURED')
+        self.assertEqual(before['originalEndpoint'], before['endpoint'])
+        alias = before['originalEndpoint'].replace('center.example.invalid', 'CENTER.EXAMPLE.INVALID')
+        with self.assertRaisesRegex(RuntimeError, 'port must differ'):
+            self.control.configure(self.operation, alias)
+        self.assertEqual(self.control.inspect(initial), before)
+        self.configure()
+        after = self.control.inspect(initial)
+        self.assertEqual(after['state'], 'CONFIGURED')
+        self.assertEqual(after['requestId'], self.operation)
+        self.assertEqual(after['originalEndpoint'], before['originalEndpoint'])
+        self.assertEqual(after['endpoint'], self.endpoint)
+        self.assert_retained()
+
     def test_schema_extra_fields_booleans_and_unsealed_flags_are_refused(self):
         self.configure();config=self.control.check()
         for key,value in [('schemaVersion',True),('nativeUid',True),('minimumBindingGeneration',True),('remoteEnabled',True),('unitStarted',True),('arbitraryPath','/tmp/other')]:

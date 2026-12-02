@@ -686,6 +686,10 @@ class RuntimeSetup:
         if action not in methods:raise RuntimeError('Fixed native remote-switch action required')
         return methods[action](operation)
 
+    def inspect_transport(self):
+        _,initial=self.namespace()
+        return NativeTransport(self).inspect(initial['operationId'])
+
     def transport_action(self,action,operation,initialization,endpoint=None):
         self.namespace(initialization)
         control=NativeTransport(self)
@@ -3322,6 +3326,25 @@ class NativeTransport:
         return {'schemaVersion':1,'requestId':operation,'state':'APPLIED','currentReadiness':ready,
                 'unitStarted':False,'remoteEnabled':False,'replayed':False}
 
+    def inspect(self, initialization):
+        pending=self.source.optional(self.PENDING)
+        if pending is not None:
+            config=self.validate_ticket(pending)
+            state='PENDING'
+        else:
+            config=self.check()
+            state='CONFIGURED' if config is not None else 'UNCONFIGURED'
+        if config is not None:
+            if config['initializationId']!=initialization:
+                raise RuntimeError('Transport configuration belongs to a different installation')
+            return {'initializationId':initialization,'state':state,'requestId':config['requestId'],
+                    'originalEndpoint':config['originalEndpoint'],'endpoint':config['endpoint']}
+        _,local=self.anchors()
+        receipt,_=self.receipt(local)
+        endpoint=receipt['material']['endpoint']
+        return {'initializationId':initialization,'state':state,'requestId':None,
+                'originalEndpoint':endpoint,'endpoint':endpoint}
+
     def configure(self,operation,endpoint):
         self.source.uuid(operation);self.address(endpoint)
         if os.path.lexists(self.legacy.path(self.PENDING)) or os.path.lexists(self.legacy.path(self.record(operation,'intent.json'))):
@@ -3338,6 +3361,10 @@ class NativeTransport:
                     'gatewayId':receipt['material']['gatewayId'],'originalEndpoint':receipt['material']['endpoint'],
                     'endpoint':endpoint,'identityReceiptSha256':summary['identityReceiptSha256'],
                     'minimumBindingGeneration':summary['bindingGeneration'],'unitStarted':False,'remoteEnabled':False}
+            old_port=urlsplit(config['originalEndpoint']).port or 443
+            new_port=urlsplit(endpoint).port or 443
+            if old_port==new_port:
+                raise RuntimeError('Transport port must differ from the registered port')
             self.validate_config(config)
             ticket={'schemaVersion':1,'requestId':operation,'config':config,'state':state,'retainedEnrollment':summary,
                     'identityAtConfiguration':self.profile.descriptor(),'sourcePairAtConfiguration':self.source.optional(SourceUpdate.CURRENT),
@@ -4630,6 +4657,7 @@ def main():
     for name in ['authorize-kura-remote-switch','complete-kura-remote-switch','kura-remote-switch-status']:
         control=actions.add_parser(name);control.add_argument('--request-id',required=True)
         control.add_argument('--initialization-id',required=True)
+    actions.add_parser('inspect-native-transport-endpoint')
     for name in ['configure-native-transport-endpoint','complete-native-transport-endpoint','native-transport-endpoint-status']:
         transport=actions.add_parser(name);transport.add_argument('--request-id',required=True)
         transport.add_argument('--initialization-id',required=True)
@@ -4742,6 +4770,8 @@ def main():
             print(json.dumps(KuraMaterial(setup).status(args.request_id)))
         elif args.action in ['authorize-kura-remote-switch','complete-kura-remote-switch','kura-remote-switch-status']:
             print(json.dumps(setup.remote_switch_action(args.action,args.request_id,args.initialization_id)))
+        elif args.action=='inspect-native-transport-endpoint':
+            print(json.dumps(setup.inspect_transport()))
         elif args.action in ['configure-native-transport-endpoint','complete-native-transport-endpoint','native-transport-endpoint-status']:
             print(json.dumps(setup.transport_action(args.action,args.request_id,args.initialization_id,getattr(args,'endpoint',None))))
         elif args.action in ('configure-configuration-write', 'configuration-write-status'):
