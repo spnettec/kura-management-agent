@@ -94,6 +94,9 @@ fn encode_with_ack_flags(batch:&Value,ack_flags:u16)->Result<(Vec<u8>,u32)> {
 pub(in crate::nm::handover::native) fn encode_independent_baseline(batch:&Value)->Result<(Vec<u8>,u32)> {
     encode_batch(batch,0,true)
 }
+pub(in crate::nm::handover::native) fn dispatch_independent_baseline(wire:&[u8],end:u32,deadline:Instant)->Result<()> {
+    wire::dispatch(wire,FIRST,end,deadline)
+}
 fn encode_batch(batch:&Value,ack_flags:u16,legacy_model:bool)->Result<(Vec<u8>,u32)> {
     keys(batch,&["nftables","expectedGeneration"])?;let generation=u32v(&batch["expectedGeneration"])?;ensure!(generation>0,"FORBIDDEN: native kernel generation required");let commands=batch["nftables"].as_array().filter(|v|!v.is_empty()&&v.len()<=8192).context("INVALID_ARGUMENT: native batch commands")?;
     let mut bytes=message(16,1,FIRST,0,10,&a(1,&generation.to_be_bytes()));

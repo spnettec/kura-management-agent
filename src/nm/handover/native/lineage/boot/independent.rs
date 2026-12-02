@@ -24,12 +24,7 @@ pub(crate) struct IndependentBaseline {
 
 impl IndependentBaseline {
     pub(crate) fn dispatch(self, deadline: Instant) -> Result<()> {
-        raw::wire::dispatch(
-            &self.wire,
-            kura_firewall_policy::publication::FIRST_SEQUENCE,
-            self.end,
-            deadline,
-        )
+        raw::writer::dispatch_independent_baseline(&self.wire, self.end, deadline)
     }
 }
 

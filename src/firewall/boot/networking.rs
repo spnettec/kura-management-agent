@@ -203,6 +203,9 @@ pub(super) fn publish_baseline(root: &Path, guard: &Guard) -> Result<Value> {
                 && image.verify_independent_baseline(&live)? == receipt.baseline_sha256,
             "CONFLICT: completed Networking baseline changed; no re-dispatch"
         );
+        if pending_record(root)?.is_some_and(|(intent, _)| intent.boot_id == boot) {
+            durable::remove(&state(root).join(PENDING))?;
+        }
         return Ok(json!({"state":"ALREADY_PUBLISHED","bootId":boot}));
     }
     if !BootImage::is_empty_namespace(&live)? {
