@@ -506,12 +506,19 @@ fn canonical_root() -> Result<&'static Path> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn native_boot(action: &str) -> Result<Value> {
-    use crate::nm::handover::initialization::{BootImage, rebind_imported_boot, review_imported_boot};
+    use crate::nm::handover::initialization::{
+        BootImage, rebind_imported_boot, require_native_core_boot, review_imported_boot,
+    };
     use std::time::{Duration, Instant};
 
     ensure!(std::env::current_exe()? == Path::new("/usr/bin/yofc-management-agent"),
         "FORBIDDEN: installed native firewall boot actor required");
     let root = canonical_root_at(Path::new(crate::nm::writer_broker::STATE))?;
+    if action == "check-core" {
+        let _guard = Guard::observe_existing_shared_for(root, Duration::from_secs(3))?;
+        admit(root)?;
+        return require_native_core_boot(root);
+    }
     if action == "original" {
         let _guard = Guard::observe_existing_shared(root)?;
         return observe_under_guard(root, current_boot_id);

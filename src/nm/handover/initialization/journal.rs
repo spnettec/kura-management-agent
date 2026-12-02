@@ -735,6 +735,11 @@ impl View {
     pub(super) fn from_boot_restore(&self) -> bool {
         matches!(self.head, Head::BootRestore { .. })
     }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn has_boot_restore(&self, boot_id: uuid::Uuid) -> bool {
+        self.recent_boot == Some(boot_id)
+    }
 }
 
 pub(super) fn read(

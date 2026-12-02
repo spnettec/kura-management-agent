@@ -60,6 +60,22 @@ fn imported_initialization_commits_in_the_original_journal_and_keeps_digest_zero
 }
 
 #[test]
+fn native_core_boot_preserves_first_start_and_refuses_unsettled_or_changed_epoch() {
+    let fixture = Fixture::new();
+    let original_epoch = native::epoch::Epoch::storage_fixture();
+    let scope = || require_native_core_boot_at(&fixture.root, &fixture.store, &original_epoch);
+    assert!(scope().is_err(), "native apply without initialization cannot admit Core");
+    fixture.initialize().unwrap();
+    let journal = fs::read(fixture.store.journal_path()).unwrap();
+    assert_eq!(scope().unwrap()["state"], "ORIGINAL_EPOCH");
+
+    let cold = native::epoch::Epoch::from_boot_receipt(uuid::Uuid::new_v4(), 5, 1024).unwrap();
+    assert!(require_native_core_boot_at(&fixture.root, &fixture.store, &cold).is_err());
+    assert_eq!(fs::read(fixture.store.journal_path()).unwrap(), journal);
+    assert!(!fixture.root.join("firewall/boot-restore").exists());
+}
+
+#[test]
 fn original_preview_binds_explicit_native_update_identity_without_creating_or_dispatching_a_transaction() {
     let f=Fixture::new();f.initialize().unwrap();let view=core_view(&f.root).unwrap().unwrap();
     let journal=fs::read(f.store.journal_path()).unwrap();let anchor=fs::read(f.root.join(POLICY)).unwrap();

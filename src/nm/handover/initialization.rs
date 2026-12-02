@@ -248,6 +248,42 @@ pub(crate) fn rebind_imported_boot(root: &Path, observe: impl FnOnce() -> Result
         std::time::Instant::now() + Duration::from_secs(12)))
 }
 
+/// Read-only admission for the installed Core unit. The first paired start
+/// still uses the physical epoch in which the original transfer was applied.
+#[cfg(target_os = "linux")]
+pub(crate) fn require_native_core_boot(root: &Path) -> Result<Value> {
+    let epoch = native::epoch::Epoch::capture()?;
+    let result = require_native_core_boot_at(root, &Store::new(root), &epoch)?;
+    epoch.require(&native::epoch::Epoch::capture()?)?;
+    Ok(result)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn require_native_core_boot_at(root: &Path, store: &Store, epoch: &native::epoch::Epoch) -> Result<Value> {
+    let (parent, plan) = store.load()?.context("CONFLICT: original Core boot ownership journal missing")?;
+    ensure!(matches!(parent.state, State::Fenced | State::LeaseIntent | State::Committed),
+        "CONFLICT: original Core boot ownership fence is not active");
+    store.require_native_ready(&parent, &plan)?;
+    store.require_initialization_ready(&parent, &plan)?;
+    let original = original_at_marker(root, Some(&store.marker))?
+        .context("OUTCOME_UNKNOWN: original imported initialization required for Core boot")?;
+    let original_epoch = original.document.native_epoch.as_ref()
+        .context("OUTCOME_UNKNOWN: original native Core boot epoch is missing")?;
+    if original_epoch == epoch {
+        original.file.verify_binding()?;
+        return Ok(json!({"state":"ORIGINAL_EPOCH","bootId":epoch.boot_id()}));
+    }
+
+    store.firewall_boot_lease(5, "FORBIDDEN: complete imported paired owner lease required for Core cold boot")?;
+    let view = journal::read(root, &original.document, &original.origin, &original.source)?
+        .context("CONFLICT: Core cold boot requires original firewall restore and rebind")?;
+    ensure!(view.settled && view.has_boot_restore(epoch.boot_id()),
+        "CONFLICT: Core cold boot requires a settled firewall rebind for this boot");
+    view.current.require_epoch(epoch)?;
+    original.file.verify_binding()?;
+    Ok(json!({"state":"REBOUND","bootId":epoch.boot_id()}))
+}
+
 fn confirmed_read(root:&Path,native:Option<&Value>,core:bool,preview:Option<&LayoutPreview>,finish_marker:bool)->Result<Option<Value>> {
     let Some(Original{file,document,origin,source:mut result})=original(root)? else{return Ok(None);};
     if finish_marker {journal::finish_marker(root,&document,&origin,&result)?;}
