@@ -416,6 +416,42 @@ impl Coordinator {
         arm["binarySha256"] = json!(binary);
         Ok(arm)
     }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::nm) fn apply_native_writer_effect(&self, id: uuid::Uuid, token: &str, actor: &str, deadline: Instant) -> Result<Value> {
+        let guard = Guard::acquire_existing_for(&self.root, Subsystem::NmOwnership, Duration::from_millis(150))?;
+        self.require_writer_guard(&guard)?;
+        self.handover.apply_native_writer(id, token, actor,
+            |baseline, operation, plan, _| self.original_native_witness(baseline, operation, plan, deadline, false).map(|value| value.0),
+            |batch| {
+                self.require_writer_guard(&guard)?;
+                handover::native::raw::writer::dispatch(batch, deadline)
+            })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::nm) fn observe_native_writer_effect(&self, id: uuid::Uuid, actor: &str, deadline: Instant) -> Result<Value> {
+        let guard = Guard::acquire_existing_for(&self.root, Subsystem::NmOwnership, Duration::from_millis(150))?;
+        self.require_writer_guard(&guard)?;
+        self.handover.native_writer_original(id, actor, || self.original_native_source(deadline))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::nm) fn initialize_native_writer(&self, id: uuid::Uuid, token: Option<&str>, actor: &str, deadline: Instant) -> Result<Value> {
+        let guard = Guard::acquire_existing_for(&self.root, Subsystem::NmOwnership, Duration::from_millis(150))?;
+        self.require_writer_guard(&guard)?;
+        let inspect = |baseline: &handover::Baseline, operation, plan: &str| {
+            self.original_native_witness(baseline, operation, plan, deadline, true)
+        };
+        if let Some(token) = token {
+            self.handover.initialize_native_writer(id, token, actor, inspect, |path, bytes| {
+                self.require_writer_guard(&guard)?;
+                crate::durable::publish_new(path, bytes, crate::durable::FileMetadata::private())
+            })
+        } else {
+            self.handover.native_writer_initialization_original(id, actor, inspect)
+        }
+    }
     #[cfg(target_os = "linux")]
     fn root_fence_registration(&self, id: uuid::Uuid, baseline: &handover::Baseline, deadline: Instant)
         -> Result<Option<handover::root_fence::ContinuedRegistration>> {

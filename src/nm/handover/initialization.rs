@@ -89,6 +89,12 @@ impl Store {
         inspect:impl FnMut(&Baseline,uuid::Uuid,&str)->Result<(Value,Value)>,publish:impl FnOnce(&Path,&[u8])->Result<()>)->Result<Value> {
         self.initialize_policy_at(id,token,actor,(inspect,publish,native::epoch::Epoch::capture))
     }
+    #[cfg(target_os = "linux")]
+    pub(in crate::nm) fn initialize_native_writer(&self, id: uuid::Uuid, token: &str, actor: &str,
+        inspect: impl FnMut(&Baseline, uuid::Uuid, &str) -> Result<(Value, Value)>,
+        publish: impl FnOnce(&Path, &[u8]) -> Result<()>) -> Result<Value> {
+        self.initialize_policy_at(id, token, actor, (inspect, publish, native::epoch::Epoch::capture_native_writer))
+    }
     #[cfg(test)]
     pub(in crate::nm) fn initialize_policy_fixture(&self,id:uuid::Uuid,token:&str,actor:&str,
         inspect:impl FnMut(&Baseline,uuid::Uuid,&str)->Result<(Value,Value)>,publish:impl FnOnce(&Path,&[u8])->Result<()>)->Result<Value> {
@@ -121,6 +127,11 @@ impl Store {
     }
     pub(in crate::nm) fn initialization_original(&self,id:uuid::Uuid,actor:&str,inspect:impl FnMut(&Baseline,uuid::Uuid,&str)->Result<(Value,Value)>)->Result<Value> {
         self.initialization_original_at(id,actor,inspect,native::epoch::Epoch::capture)
+    }
+    #[cfg(target_os = "linux")]
+    pub(in crate::nm) fn native_writer_initialization_original(&self, id: uuid::Uuid, actor: &str,
+        inspect: impl FnMut(&Baseline, uuid::Uuid, &str) -> Result<(Value, Value)>) -> Result<Value> {
+        self.initialization_original_at(id, actor, inspect, native::epoch::Epoch::capture_native_writer)
     }
     #[cfg(test)]
     pub(in crate::nm) fn initialization_original_fixture(&self,id:uuid::Uuid,actor:&str,inspect:impl FnMut(&Baseline,uuid::Uuid,&str)->Result<(Value,Value)>)->Result<Value> {

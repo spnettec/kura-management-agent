@@ -75,10 +75,19 @@ impl Epoch {
         if let Some(epoch) = STORAGE_EPOCH.with(|slot| slot.borrow().clone()) {
             return Ok(epoch);
         }
+        Self::capture_at("/proc/sys/kernel/random/boot_id")
+    }
+    #[cfg(target_os = "linux")]
+    pub(in crate::nm) fn capture_native_writer() -> Result<Self> {
+        // PID 1 exposes this single value read-only in the fixed writer unit.
+        Self::capture_at("/run/kura-management-nm-writer-boot-id")
+    }
+    #[cfg(target_os = "linux")]
+    fn capture_at(boot_id: &str) -> Result<Self> {
         use std::os::unix::fs::MetadataExt;
         Self::sample(
             || {
-                std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                std::fs::read_to_string(boot_id)
                     .context("UNSUPPORTED: actual native kernel boot identity unavailable")
             },
             || {

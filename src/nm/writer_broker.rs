@@ -107,7 +107,7 @@ enum Request {
     },
     Commission {
         command: commissioning::Command,
-        source: Box<commissioning::RegisteredSource>,
+        source: Option<Box<commissioning::RegisteredSource>>,
     },
     Deposit {
         chunk: Value,
@@ -212,7 +212,7 @@ fn owner_binding(
 fn handle_request(request: Request, lock: &File, uid: u32) -> Result<Value> {
     match request {
         Request::Commission { command, source } => {
-            commissioning::worker(command, *source, lock, uid)
+            commissioning::worker(command, source.map(|source| *source), lock, uid)
         }
         Request::Deposit {
             chunk,

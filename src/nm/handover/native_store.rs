@@ -51,6 +51,12 @@ impl Store {
         inspect:impl FnMut(&Baseline,uuid::Uuid,&str,bool)->Result<Value>,apply:impl FnOnce(&Value)->Result<()>)->Result<Value> {
         self.native_change_at(id,token,actor,inverse,(inspect,apply,native::epoch::Epoch::capture),true)
     }
+    #[cfg(target_os = "linux")]
+    pub(in crate::nm) fn apply_native_writer(&self, id: uuid::Uuid, token: &str, actor: &str,
+        inspect: impl FnMut(&Baseline, uuid::Uuid, &str, bool) -> Result<Value>,
+        apply: impl FnOnce(&Value) -> Result<()>) -> Result<Value> {
+        self.native_change_at(id, token, actor, false, (inspect, apply, native::epoch::Epoch::capture_native_writer), true)
+    }
     /// Explicit synthetic storage adapter; never used by a normal binary.
     #[cfg(test)]
     pub(in crate::nm) fn native_change_fixture(&self,id:uuid::Uuid,token:&str,actor:&str,inverse:bool,
@@ -103,6 +109,11 @@ impl Store {
     }
     pub(in crate::nm) fn native_original(&self,id:uuid::Uuid,actor:&str,observe:impl FnOnce()->Result<Value>)->Result<Value> {
         self.native_original_at(id,actor,observe,native::epoch::Epoch::capture)
+    }
+    #[cfg(target_os = "linux")]
+    pub(in crate::nm) fn native_writer_original(&self, id: uuid::Uuid, actor: &str,
+        observe: impl FnOnce() -> Result<Value>) -> Result<Value> {
+        self.native_original_at(id, actor, observe, native::epoch::Epoch::capture_native_writer)
     }
     #[cfg(test)]
     pub(in crate::nm) fn native_original_fixture(&self,id:uuid::Uuid,actor:&str,observe:impl FnOnce()->Result<Value>)->Result<Value> {
