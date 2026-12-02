@@ -5,6 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub(crate) const UNIT_FIELDS: &str = "FragmentPath,DropInPaths,ExecStart,Environment,EnvironmentFiles,UnsetEnvironment,NeedDaemonReload";
+const NM_ARGUMENT_NAME: &str = "KURA_NM_STARTUP_ARGS";
+const NM_ARGUMENT_PATH: &str = "/etc/kura-startup/nm-owner.jvm.args";
+const JAVA_ARGUMENT_ENV: [&str; 3] = ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"];
 #[derive(Clone)]
 pub(crate) struct Profile {path:PathBuf,state_root:Option<PathBuf>}
 pub(crate) struct Material {
@@ -67,6 +70,25 @@ pub(crate) fn packaged_launcher(config: &Config, body: &str) -> Result<bool> {
         }
     }
     Ok(managed == 1)
+}
+
+fn packaged_nm_argument_binding(config: &Config, script: &Path, binding: &str) -> Result<()> {
+    ensure!(config.unit == "kura.service"
+        && config.unit_file == Path::new("/usr/lib/systemd/system/kura.service")
+        && script == Path::new("/opt/eclipse/kura/bin/start_kura_background.sh")
+        && config.jvm_args_path == Path::new(NM_ARGUMENT_PATH),
+        "FORBIDDEN: fixed vendor NM startup binding required");
+    let unit = crate::controlled_startup::trusted_file(&config.unit_file, 64 << 10)?;
+    ensure!(std::str::from_utf8(&unit)?.lines().any(|line| line.strip_prefix("Environment=") == Some(binding)),
+        "FORBIDDEN: NM startup binding must originate in the pinned vendor unit");
+    let launcher = crate::controlled_startup::trusted_file(script, 64 << 10)?;
+    let body = std::str::from_utf8(&launcher)?;
+    ensure!(packaged_launcher(config, body)?
+        && body.lines().any(|line| line == "# YOFC-KURA-PACKAGED-NM-ARGS-V1")
+        && body.lines().any(|line| line.trim() == "KURA_JVM_ARGS_FILE=\"$KURA_NM_STARTUP_ARGS\"")
+        && body.lines().any(|line| line.trim() == "unset JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS _JAVA_OPTIONS"),
+        "FORBIDDEN: pinned packaged native NM launcher required");
+    Ok(())
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -370,6 +392,7 @@ impl Profile {
             .context("unit argv missing")?
             .1;
         let words = argv.split_whitespace().collect::<Vec<_>>();
+        let mut vendor_nm_arguments = false;
         match c.launcher_kind {
             Launcher::DirectJava => {
                 let argument = format!("@{}", c.jvm_args_path.display());
@@ -381,10 +404,11 @@ impl Profile {
                 );
             }
             Launcher::PackagedBackground => {
-                let script = c
+                let script_path = c
                     .launcher_script_path
                     .as_ref()
-                    .context("packaged launcher missing")?
+                    .context("packaged launcher missing")?;
+                let script = script_path
                     .to_str()
                     .context("launcher UTF-8")?;
                 ensure!(
@@ -397,15 +421,19 @@ impl Profile {
                     .context("unit environment missing")?
                     .split_whitespace()
                     .collect::<Vec<_>>();
-                ensure!(
-                    environment
-                        .iter()
-                        .filter(|s| s.starts_with("KURA_JVM_ARGS_FILE="))
-                        .count()
-                        == 1
-                        && environment.contains(&binding.as_str()),
-                    "FORBIDDEN: packaged argument file not bound"
-                );
+                let explicit: Vec<_> = environment.iter().copied()
+                    .filter(|item| item.starts_with("KURA_JVM_ARGS_FILE=")).collect();
+                let vendor: Vec<_> = environment.iter().copied()
+                    .filter(|item| item.split_once('=').map(|(name, _)| name) == Some(NM_ARGUMENT_NAME)).collect();
+                if !vendor.is_empty() && explicit.is_empty() {
+                    let expected = format!("{NM_ARGUMENT_NAME}={NM_ARGUMENT_PATH}");
+                    ensure!(vendor == [expected.as_str()], "FORBIDDEN: ambiguous vendor NM startup argument file");
+                    packaged_nm_argument_binding(c, script_path, &expected)?;
+                    vendor_nm_arguments = true;
+                } else {
+                    ensure!(vendor.is_empty() && explicit == [binding.as_str()],
+                        "FORBIDDEN: packaged argument file not bound");
+                }
             }
         }
         let unset = fields
@@ -414,16 +442,17 @@ impl Profile {
             .split_whitespace()
             .collect::<BTreeSet<_>>();
         if c.launcher_kind == Launcher::PackagedBackground {
+            let binding = if vendor_nm_arguments { NM_ARGUMENT_NAME } else { "KURA_JVM_ARGS_FILE" };
             ensure!(
                 !unset
                     .iter()
-                    .any(|value| value.split('=').next() == Some("KURA_JVM_ARGS_FILE")),
+                    .any(|value| value.split('=').next() == Some(binding)),
                 "FORBIDDEN: packaged argument binding must not be removed"
             );
         }
-        for name in ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"] {
+        for name in JAVA_ARGUMENT_ENV {
             ensure!(
-                unset.contains(name),
+                vendor_nm_arguments || unset.contains(name),
                 "FORBIDDEN: inherited Java arguments must be cleared"
             );
         }
@@ -496,7 +525,7 @@ fn seal_for(
             && config.unit_file == Path::new("/usr/lib/systemd/system/kura.service")
             && config.launcher_kind == Launcher::PackagedBackground
             && config.launcher_script_path.as_deref() == Some(Path::new("/opt/eclipse/kura/bin/start_kura_background.sh"))
-            && config.jvm_args_path == Path::new("/etc/kura-startup/nm-owner.jvm.args")
+            && config.jvm_args_path == Path::new(NM_ARGUMENT_PATH)
             && unit.running() && &crate::system_control::inspect_unit(systemctl, &config.unit)? == unit,
             "FORBIDDEN: fixed live packaged Core source required");
         let args = tokens(&crate::controlled_startup::trusted_file(&config.jvm_args_path, 256 << 10)?)?;
