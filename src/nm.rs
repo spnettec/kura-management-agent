@@ -43,25 +43,34 @@ pub(crate) fn maintenance_state(root: &Path) -> Result<Value> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     };
-    let nm = present("nm")?;
-    let ownership = present("nm-ownership")? || present("nm-template")?;
-    if !nm && !ownership {
+    if !present("nm")? && !present("nm-ownership")? && !present("nm-template")? {
         return Ok(json!({"networkManager":"ABSENT","nmOwnership":"ABSENT"}));
     }
-    let guard = crate::system_change::Guard::observe_existing_shared_for(root, Duration::from_millis(25));
-    if guard.is_err() {
-        return Ok(json!({"networkManager":"UNVERIFIED","nmOwnership":"UNVERIFIED"}));
-    }
-    let classify = |exists: bool, admitted: Result<bool>| match admitted {
-        Ok(true) if exists => "SETTLED",
-        Ok(true) => "ABSENT",
-        Ok(false) => "PENDING",
-        Err(_) => "UNVERIFIED",
+    let unavailable = || json!({"networkManager":"UNVERIFIED","nmOwnership":"UNVERIFIED"});
+    let guard = if present("system-change.lock")? {
+        match crate::system_change::Guard::observe_existing_shared_for(root, Duration::from_millis(25)) {
+            Ok(guard) => Some(guard),
+            Err(_) => return Ok(unavailable()),
+        }
+    } else {
+        None
     };
-    Ok(json!({
+    let nm = present("nm/transaction.json")?;
+    let ownership = present("nm-ownership/transaction.json")? || present("nm-template/transaction.json")?;
+    let classify = |exists: bool, admitted: Result<bool>| match admitted {
+        Ok(true) if !exists => "ABSENT",
+        Ok(true) if guard.is_some() => "SETTLED",
+        Ok(false) if guard.is_some() => "PENDING",
+        _ => "UNVERIFIED",
+    };
+    let result = json!({
         "networkManager":classify(nm, transaction::admission(root)),
         "nmOwnership":classify(ownership, handover::admission(root))
-    }))
+    });
+    if guard.is_none() && present("system-change.lock")? {
+        return Ok(unavailable());
+    }
+    Ok(result)
 }
 
 #[derive(Clone, Deserialize)]
