@@ -445,7 +445,8 @@ class Setup:
             if self.path(CONFIG + '/' + name).exists():
                 raise RuntimeError('Interrupted identity installation: preserve the original local backup')
 
-    def _install_identity(self, endpoint, gateway, ca, cert, key, transfer_signer=None, *, bundle_digest=None):
+    def _install_identity(self, endpoint, gateway, ca, cert, key, transfer_signer=None, *, bundle_digest=None,
+                          csr_digest=None):
         self.inactive()
         if self.path(STATE + "/enrollment").exists():
             raise RuntimeError("Managed identity candidates/receipts require explicit recovery or transfer; import cannot replace them")
@@ -522,6 +523,8 @@ class Setup:
                       'originalEnv': hashlib.sha256(env.read_bytes()).hexdigest(),
                       'targetEnv': hashlib.sha256(expected[-1]).hexdigest(),
                       'fence': self.local_import_fence()}
+            if csr_digest is not None:
+                record.update(schema='yofc.legacy-import.v3', csrSha256=csr_digest)
             self.put_durable(marker, json.dumps(record, sort_keys=True))
             self.publish_local_import(record, dict(zip(('ca.pem','agent.pem','agent.key'), payload)), settings)
             return
@@ -622,9 +625,9 @@ class Setup:
         return {'scopeSha256': hashlib.sha256(json.dumps(fence, sort_keys=True).encode()).hexdigest(),
                 'stateGid': self.path(STATE).stat().st_gid}
 
-    def local_bundle_review(self):
+    def local_bundle_review(self, *, csr=False):
         scope = self.local_bundle_scope()
-        bundle = self.local_identity_bundle()
+        material = self.retained_csr()[1] if csr else self.local_identity_bundle()
         settings = self.check()
         remote = self.path(STATE + '/remote-management.json')
         enabled = (self.reader_json(self.reader_file(STATE + '/remote-management.json', mode=0o600,
@@ -635,8 +638,9 @@ class Setup:
             self.guard_transactions()
             settled = not any(settings.get(name) for name in ('AGENT_GATEWAY_ID',
                 'AGENT_NETWORK_INTERFACES', 'AGENT_NM_CONFIG')) and not any(self.path(name).exists() for name in (
-                    STATE + '/certificate-requests', STATE + '/enrollment', STATE + '/nm/transaction.json',
-                    CONFIG + '/.identity-installed.json'))
+                    STATE + '/enrollment', STATE + '/nm/transaction.json', CONFIG + '/.identity-installed.json'))
+            other_material = CONFIG + '/legacy-identity.tar' if csr else STATE + '/certificate-requests'
+            settled = settled and not self.path(other_material).exists()
         except (OSError, RuntimeError, ValueError):
             pass
 
@@ -658,9 +662,11 @@ class Setup:
                 executions = counts
         except (OSError, RuntimeError, sqlite3.DatabaseError):
             pass
-        if self.local_bundle_scope() != scope or self.settings() != settings or self.local_identity_bundle() != bundle:
+        current = self.retained_csr()[1] if csr else self.local_identity_bundle()
+        if self.local_bundle_scope() != scope or self.settings() != settings or current != material:
             raise RuntimeError('Legacy gateway changed during bundle review')
-        return {'scope': scope, 'bundle': bundle, 'remoteEnabled': enabled, 'transactionsSettled': settled,
+        return {'scope': scope, 'csrSha256' if csr else 'bundle': material,
+                'remoteEnabled': enabled, 'transactionsSettled': settled,
                 'executions': executions}
 
     def install_bundle(self, manifest, contents, *, bundle_digest=None):
@@ -698,9 +704,11 @@ class Setup:
             raise RuntimeError('Conflicting legacy import records')
         raw = self.reader_file(marker if pending else receipt, mode=0o600, limit=8192)
         record = self.reader_json(raw)
-        if (not isinstance(record, dict) or record.get('schema') != 'yofc.legacy-import.v2'
+        if (not isinstance(record, dict) or record.get('schema') not in ('yofc.legacy-import.v2', 'yofc.legacy-import.v3')
                 or record.get('fence') != self.local_import_fence()
-                or str(uuid.UUID(record['operationId'])) != record['operationId']):
+                or str(uuid.UUID(record['operationId'])) != record['operationId']
+                or (record['schema'] == 'yofc.legacy-import.v3'
+                    and not re.fullmatch('[a-f0-9]{64}', record.get('csrSha256', '')))):
             raise RuntimeError('Original local import identity and fence required')
         return record, pending
 
@@ -712,16 +720,30 @@ class Setup:
         if not pending:
             return {'operationId': operation, 'state': 'COMPLETE'}
         if any(self.path(name).exists() for name in (
-                STATE+'/certificate-requests', STATE+'/enrollment', CONFIG+'/.identity-transferring',
+                STATE+'/enrollment', CONFIG+'/.identity-transferring',
                 CONFIG+'/transfer-signer.pem')):
             raise RuntimeError('Conflicting identity operation')
-        raw = self.reader_file(CONFIG+'/legacy-identity.tar', mode=0o600, limit=self.BUNDLE_MAX)
-        if hashlib.sha256(raw).hexdigest() != record['bundleSha256']:
-            raise RuntimeError('Retain the originally reviewed bundle')
-        manifest, parts = self.parse_bundle(raw)
-        if (manifest['purpose'], manifest['gatewayId'], manifest['endpoint']) != (
-                'identity', record['gatewayId'], record['endpoint']):
-            raise RuntimeError('Original registered gateway required')
+        if record['schema'] == 'yofc.legacy-import.v3':
+            source = STATE + '/certificate-requests/'
+            ca = self.reader_file(source + 'signed-ca.pem', mode=0o600)
+            cert = self.reader_file(source + 'signed-leaf.pem', mode=0o600)
+            gateway, csr_digest, key = self.retained_csr()
+            if (self.path(CONFIG+'/legacy-identity.tar').exists() or gateway != record['gatewayId']
+                    or csr_digest != record['csrSha256']
+                    or self.csr_material_digest(csr_digest, record['endpoint'], ca, cert) != record['bundleSha256']
+                    or hashlib.sha256(self.pem_certificate_der(cert)).hexdigest() != record['fingerprint']):
+                raise RuntimeError('Original signed CSR material required')
+            parts = {'ca.pem': ca, 'agent.pem': cert, 'agent.key': key}
+        else:
+            if self.path(STATE+'/certificate-requests').exists():
+                raise RuntimeError('Conflicting identity operation')
+            raw = self.reader_file(CONFIG+'/legacy-identity.tar', mode=0o600, limit=self.BUNDLE_MAX)
+            if hashlib.sha256(raw).hexdigest() != record['bundleSha256']:
+                raise RuntimeError('Retain the originally reviewed bundle')
+            manifest, parts = self.parse_bundle(raw)
+            if (manifest['purpose'], manifest['gatewayId'], manifest['endpoint']) != (
+                    'identity', record['gatewayId'], record['endpoint']):
+                raise RuntimeError('Original registered gateway required')
         backup = CONFIG+'/local-enrollment-before.env'
         original = self.reader_file(backup if self.path(backup).exists() else CONFIG+'/agent.env', mode=0o600)
         if hashlib.sha256(original).hexdigest() != record['originalEnv']:
@@ -879,13 +901,39 @@ class Setup:
         print(f'Certificate request written: {output}')
         print(f'Public key SHA-256: {pending["publicKeySha256"]}')
 
-    def activate_pending_certificate(self, endpoint, ca, cert, expected_csr_sha256=None):
+    def retained_csr(self):
+        source = STATE + '/certificate-requests/'
+        pending = self.reader_json(self.reader_file(source + 'pending.json', mode=0o600, limit=4096))
+        if (pending.get('schema') != self.CERT_REQUEST_SCHEMA
+                or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', pending.get('gatewayId', ''))):
+            raise RuntimeError('Original local CSR record required')
+        mode = self.path(source + 'request.csr').lstat().st_mode & 0o777
+        if mode not in (0o600, 0o644):
+            raise RuntimeError('Original protected CSR required')
+        csr = self.reader_file(source + 'request.csr', mode=mode, limit=16384)
+        key = self.reader_file(source + 'agent.key', mode=0o600)
+        public_csr = self.run([self.openssl(), 'req', '-pubkey', '-noout'], input=csr,
+                              check=True, capture_output=True).stdout
+        public_key = self.run([self.openssl(), 'pkey', '-pubout'], input=key,
+                              check=True, capture_output=True).stdout
+        if public_csr != public_key or hashlib.sha256(public_key).hexdigest() != pending.get('publicKeySha256'):
+            raise RuntimeError('Pending key no longer matches the recorded request')
+        return pending['gatewayId'], hashlib.sha256(csr).hexdigest(), key
+
+    @classmethod
+    def csr_material_digest(cls, csr, endpoint, ca, cert):
+        hashes = [hashlib.sha256(cls.pem_certificate_der(pem)).hexdigest() for pem in (ca, cert)]
+        return hashlib.sha256(json.dumps([csr, endpoint, *hashes], separators=(',', ':')).encode()).hexdigest()
+
+    def activate_pending_certificate(self, endpoint, ca, cert, expected_csr_sha256=None, maintenance=None):
         """Pair the pending locally-generated key with its issued certificate."""
         self.inactive()
         base = self.path(STATE + '/certificate-requests')
         pending_path = base / 'pending.json'
         if not pending_path.is_file() or pending_path.is_symlink():
             raise RuntimeError('No pending certificate request; run create-certificate-request first')
+        if any(os.path.lexists(base/name) for name in ('signed-ca.pem', 'signed-leaf.pem')):
+            raise RuntimeError('Retained signed CSR requires the original import operation')
         pending = json.loads(pending_path.read_text())
         if pending.get('schema') != self.CERT_REQUEST_SCHEMA:
             raise RuntimeError('Unrecognized pending certificate request')
@@ -921,8 +969,27 @@ class Setup:
             if installed_public != certificate_public:
                 raise RuntimeError('Issued certificate does not match the locally generated key')
             # Import the same bytes checked against the original CSR.
-            self._install_identity(endpoint, gateway, staged['ca.pem'], staged['agent.pem'], staged['agent.key'])
-        shutil.rmtree(base)
+            if maintenance is None:
+                self._install_identity(endpoint, gateway, staged['ca.pem'], staged['agent.pem'], staged['agent.key'])
+            else:
+                pending_gateway, csr_digest, key = self.retained_csr()
+                signed = [staged[name].read_bytes() for name in ('ca.pem', 'agent.pem')]
+                if (pending_gateway != gateway or key != staged['agent.key'].read_bytes()
+                        or csr_digest != expected_csr_sha256
+                        or self.csr_material_digest(csr_digest, endpoint, *signed) != maintenance
+                        or self.path(CONFIG+'/legacy-identity.tar').exists()):
+                    raise RuntimeError('Original reviewed signed CSR required')
+                self.guard_writer()
+                if self.check().get('AGENT_GATEWAY_ID'):
+                    raise RuntimeError('Original local-only agent required for signed CSR import')
+                self.run([self.openssl(), 'verify', '-purpose', 'sslclient', '-CAfile', str(staged['ca.pem']),
+                          str(staged['agent.pem'])], check=True, capture_output=True)
+                self.put_durable(base/'signed-ca.pem', signed[0])
+                self.put_durable(base/'signed-leaf.pem', signed[1])
+                self._install_identity(endpoint, gateway, staged['ca.pem'], staged['agent.pem'], staged['agent.key'],
+                                       bundle_digest=maintenance, csr_digest=csr_digest)
+        if maintenance is None:
+            shutil.rmtree(base)
         print(f'Activated locally-generated identity for {gateway}')
 
     def guard_core_loader(self, expected):
@@ -2559,6 +2626,7 @@ def main():
     actions.add_parser('inspect-local-import', help='Read the original import operation and publication state')
     actions.add_parser('inspect-local-bundle-scope', help='Read the current legacy bundle installation fence')
     actions.add_parser('review-local-bundle-maintenance', help='Review legacy identity bundle and local writers')
+    actions.add_parser('review-local-csr-maintenance', help='Review the original signed-CSR scope and local writers')
     finish = actions.add_parser('finish-local-import', help='Finish a proven retained-bundle import')
     finish.add_argument('--operation', required=True)
     actions.add_parser('review-local-bundle', help='Read public fields from the retained gateway identity bundle')
@@ -2574,6 +2642,7 @@ def main():
     csr.add_argument('csr')
     activate_csr = actions.add_parser('activate-pending-certificate', help='Pair the pending locally-generated key with its issued certificate and bind the identity')
     activate_csr.add_argument('--expected-csr-sha256', help='Require the same original public request reviewed before submission')
+    activate_csr.add_argument('--expected-material-sha256', help='Bind durable publication to the reviewed public materials')
     for name in ['endpoint', 'ca', 'cert']:
         activate_csr.add_argument('--' + name, required=True)
     actions.add_parser('migrate-binding-generation', help='Add generation 1 to a proven same-center pre-generation identity')
@@ -2634,9 +2703,12 @@ def main():
                                   args.transfer_signer)
         elif args.action == 'inspect-local-import':
             record, pending = setup.local_import_record()
-            print(json.dumps({'operationId':record['operationId'], 'gatewayId':record['gatewayId'],
+            view = {'operationId':record['operationId'], 'gatewayId':record['gatewayId'],
                               'fingerprint':record['fingerprint'], 'endpoint':record['endpoint'],
-                              'bundleSha256':record['bundleSha256'], 'state':'PENDING' if pending else 'COMPLETE'}))
+                              'bundleSha256':record['bundleSha256'], 'state':'PENDING' if pending else 'COMPLETE'}
+            if 'csrSha256' in record:
+                view['csrSha256'] = record['csrSha256']
+            print(json.dumps(view))
             return
         elif args.action == 'finish-local-import':
             print(json.dumps(setup.finish_local_import(args.operation)))
@@ -2646,6 +2718,9 @@ def main():
             return
         elif args.action == 'review-local-bundle-maintenance':
             print(json.dumps(setup.local_bundle_review()))
+            return
+        elif args.action == 'review-local-csr-maintenance':
+            print(json.dumps(setup.local_bundle_review(csr=True)))
             return
         elif args.action == 'review-local-bundle':
             print(json.dumps(setup.local_identity_bundle()))
@@ -2660,7 +2735,8 @@ def main():
         elif args.action == 'create-certificate-request':
             setup.create_certificate_request(args.gateway, args.csr)
         elif args.action == 'activate-pending-certificate':
-            setup.activate_pending_certificate(args.endpoint, args.ca, args.cert, args.expected_csr_sha256)
+            setup.activate_pending_certificate(args.endpoint, args.ca, args.cert, args.expected_csr_sha256,
+                                               args.expected_material_sha256)
         elif args.action == 'init-local':
             setup.init_local()
         elif args.action == 'migrate-remote-control':

@@ -800,6 +800,39 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(installed_key, pending_key_bytes)
         self.assertFalse(self.setup.path(setup_module.STATE + '/certificate-requests').exists())
 
+    def test_managed_signed_csr_continues_only_original_publication_and_keeps_request(self):
+        self.setup.init_local()
+        self.setup.path('/etc/machine-id').write_text('a'*32)
+        request = self.root/'managed.csr'
+        self.setup.create_certificate_request('managed-csr', request)
+        ca = self.certificates/'ca.pem'
+        leaf = self.certificates/'managed-issuer.pem'
+        subprocess.run(['openssl','x509','-req','-sha256','-in',str(request),'-CA',str(ca),
+                        '-CAkey',str(self.certificates/'ca.key'),'-CAcreateserial','-days','1',
+                        '-extfile',str(self.certificates/'client.ext'),'-out',str(leaf)],
+                       check=True, capture_output=True)
+        endpoint = 'https://console.example.invalid:8443'
+        original = self.setup.path(setup_module.STATE+'/certificate-requests/agent.key').read_bytes()
+        public_digest = hashlib.sha256(request.read_bytes()).hexdigest()
+        digest = self.setup.csr_material_digest(public_digest, endpoint, ca.read_bytes(), leaf.read_bytes())
+        with patch.object(self.setup, 'reader_file', side_effect=lambda name, **kw: self.setup.path(name).read_bytes()):
+            with patch.object(self.setup, 'replace_bytes', side_effect=InterruptedError('original settings')):
+                with self.assertRaises(InterruptedError):
+                    self.setup.activate_pending_certificate(endpoint, ca, leaf, public_digest, digest)
+            record, pending = self.setup.local_import_record()
+            self.assertTrue(pending)
+            self.assertEqual(record['csrSha256'], public_digest)
+            before = self.snapshot()
+            with self.assertRaisesRegex(RuntimeError, 'Original import operation required'):
+                self.setup.finish_local_import(str(uuid.uuid4()))
+            self.assertEqual(before, self.snapshot())
+            self.assertEqual(self.setup.finish_local_import(record['operationId'])['state'], 'COMPLETE')
+            self.assertEqual(self.setup.local_import_record(), (record, False))
+            with self.assertRaisesRegex(RuntimeError, 'original import operation'):
+                self.setup.activate_pending_certificate(endpoint, ca, leaf, public_digest)
+            self.assertEqual(self.setup.path(setup_module.STATE+'/certificate-requests/agent.key').read_bytes(), original)
+            self.assertEqual(self.setup.path(setup_module.CONFIG+'/agent.key').read_bytes(), original)
+
     def csr_publication_race(self, kind):
         output = self.root / 'race.csr'
         protected = self.root / 'protected'
