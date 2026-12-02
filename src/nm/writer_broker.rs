@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 const SOCKET: &str = "/run/kura-management-nm-writer.sock";
 const LEGACY_STATE: &str = "/var/lib/kura-management-agent";
-const FRAME_LIMIT: usize = 1024;
+const FRAME_LIMIT: usize = 64 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Serialize, Deserialize)]
@@ -29,6 +29,13 @@ enum Request {
     Review {
         #[serde(rename = "handoverOperationId")]
         handover_operation_id: Uuid,
+    },
+    ConfirmCurrent {
+        #[serde(rename = "handoverOperationId")]
+        handover_operation_id: Uuid,
+        #[serde(rename = "originalBindingSha256")]
+        original_binding_sha256: String,
+        owner: Box<super::roles::Owner>,
     },
 }
 
@@ -79,26 +86,64 @@ fn frame(payload: &impl Serialize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn original_owner(id: Uuid) -> Result<&'static str> {
+fn ownership_review(request: Request) -> Result<Value> {
+    let id = match &request {
+        Request::Review {
+            handover_operation_id,
+        }
+        | Request::ConfirmCurrent {
+            handover_operation_id,
+            ..
+        } => *handover_operation_id,
+    };
     ensure!(
         !id.is_nil(),
         "INVALID_ARGUMENT: original Kura handover operation required"
     );
     let root = Path::new(LEGACY_STATE);
     match fs::symlink_metadata(root.join("nm-ownership")) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok("ABSENT"),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(projection("ABSENT")),
         Err(error) => return Err(error.into()),
         Ok(_) => {}
     }
     let _lock = Guard::observe_existing_shared_for(root, Duration::from_millis(150))?;
-    let Some((active, _)) = super::handover::Store::new(root).active_owner()? else {
-        return Ok("UNVERIFIED");
+    let Some((active, original)) = super::handover::Store::new(root).active_owner()? else {
+        return Ok(projection("UNVERIFIED"));
     };
     ensure!(
         active.binding.operation() == id,
         "CONFLICT: different original Kura ownership operation"
     );
-    Ok("ORIGINAL_VERIFIED")
+    let digest = crate::durable::hash(&serde_json::to_vec(&active.binding)?);
+    match request {
+        Request::Review { .. } => {
+            let mut result = projection("ORIGINAL_VERIFIED");
+            result["originalBindingSha256"] = json!(digest);
+            Ok(result)
+        }
+        Request::ConfirmCurrent {
+            original_binding_sha256,
+            owner,
+            ..
+        } => {
+            ensure!(
+                digest == original_binding_sha256,
+                "CONFLICT: original Kura broker lease changed"
+            );
+            let firewall = crate::firewall::core_confirmed_witness(root)?;
+            owner.require_current_owner(
+                &active.binding,
+                &original,
+                firewall.revision,
+                &firewall.source_digest,
+            )?;
+            Ok(projection("CURRENT_CORE_VERIFIED"))
+        }
+    }
+}
+
+fn projection(ownership: &str) -> Value {
+    json!({"schemaVersion":1,"lockVerified":true,"ownership":ownership,"writeEnabled":false})
 }
 
 fn worker(mut stream: UnixStream, uid: u32) -> Result<()> {
@@ -106,12 +151,9 @@ fn worker(mut stream: UnixStream, uid: u32) -> Result<()> {
     let reply = (|| -> Result<Value> {
         let (request, lock) = read_request(&stream)?;
         Guard::verify_native_writer_descriptor(&lock, uid)?;
-        let Request::Review {
-            handover_operation_id,
-        } = request;
-        let owner = original_owner(handover_operation_id)?;
+        let owner = ownership_review(request)?;
         Guard::verify_native_writer_descriptor(&lock, uid)?;
-        Ok(json!({"schemaVersion":1,"lockVerified":true,"ownership":owner,"writeEnabled":false}))
+        Ok(owner)
     })();
     let response = match reply {
         Ok(value) => json!({"result":value}),
@@ -143,11 +185,52 @@ pub(crate) async fn serve() -> Result<()> {
     tokio::task::spawn_blocking(move || worker(stream, peer.uid())).await?
 }
 
-pub(crate) async fn review(id: Uuid) -> Result<Value> {
+pub(crate) async fn review(local: &crate::local::Local, id: Uuid) -> Result<Value> {
     ensure!(
         !id.is_nil(),
         "INVALID_ARGUMENT: original Kura handover operation required"
     );
+    let initial = exchange(Request::Review {
+        handover_operation_id: id,
+    })
+    .await?;
+    if initial["ownership"] != "ORIGINAL_VERIFIED" {
+        return Ok(initial);
+    }
+    let binding = initial["originalBindingSha256"]
+        .as_str()
+        .context("CONFLICT: original Kura broker lease binding missing")?;
+    // The real Core owner callback may call the Agent's shared firewall
+    // reader. Keep both callback reads outside the exclusive writer lock.
+    let witness = current_owner(local).await?;
+    let checked = exchange(Request::ConfirmCurrent {
+        handover_operation_id: id,
+        original_binding_sha256: binding.to_owned(),
+        owner: Box::new(witness.clone()),
+    })
+    .await?;
+    ensure!(
+        checked["ownership"] == "CURRENT_CORE_VERIFIED",
+        "CONFLICT: original Kura ownership changed during review"
+    );
+    let again = current_owner(local).await?;
+    ensure!(
+        witness == again,
+        "CONFLICT: current registered Kura ownership changed during review"
+    );
+    Ok(checked)
+}
+
+async fn current_owner(local: &crate::local::Local) -> Result<super::roles::Owner> {
+    local.network_owner().await.map_err(|code| match code {
+        "KURA_UNAVAILABLE" | "UNSUPPORTED" => {
+            anyhow::anyhow!("UNSUPPORTED: current registered Kura owner unavailable")
+        }
+        _ => anyhow::anyhow!("{code}: current registered Kura ownership unavailable"),
+    })
+}
+
+async fn exchange(request: Request) -> Result<Value> {
     let stream = tokio::time::timeout(IO_TIMEOUT, tokio::net::UnixStream::connect(SOCKET))
         .await
         .context("TIMEOUT: native writer broker socket")?
@@ -168,9 +251,7 @@ pub(crate) async fn review(id: Uuid) -> Result<Value> {
         let guard = Guard::acquire(Path::new(runtime_identity::STATE), Subsystem::Nm)?;
         stream.set_read_timeout(Some(IO_TIMEOUT))?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
-        let request = frame(&Request::Review {
-            handover_operation_id: id,
-        })?;
+        let request = frame(&request)?;
         core_validation::send_input(&mut stream, &request, guard.native_writer_descriptor()?)?;
         stream.shutdown(Shutdown::Write)?;
         let mut size = [0; 4];
@@ -214,7 +295,10 @@ mod tests {
                 handover_operation_id,
             },
             _,
-        ) = read_request(&receiver).unwrap();
+        ) = read_request(&receiver).unwrap()
+        else {
+            panic!("expected review request");
+        };
         assert_eq!(handover_operation_id, id);
 
         for invalid in [

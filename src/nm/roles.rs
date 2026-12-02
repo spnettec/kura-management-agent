@@ -87,6 +87,22 @@ impl Owner {
         self.require_complete()?;other.require_complete()?;
         ensure!(self.firewall==other.firewall,"CONFLICT: current owner firewall differs from the prepared source");Ok(())
     }
+    pub(in crate::nm) fn require_current_owner(
+        &self,
+        binding: &super::handover::Binding,
+        original: &Self,
+        revision: u64,
+        source: &str,
+    ) -> Result<()> {
+        original.require_complete()?;
+        self.require_original(
+            binding.operation(),
+            binding.plan_hash(),
+            original.mirror_hash(),
+            original.role_configuration(),
+        )?;
+        self.require_firewall(revision, source)
+    }
     pub(in crate::nm) fn registration(&self)->(uuid::Uuid,u64) {(self.agent_instance,self.bridge_epoch)}
     pub(in crate::nm) fn role_configuration(&self)->&ConfigurationRoles {&self.roles}
     pub(in crate::nm) fn mirror_hash(&self)->&str {&self.mirror_sha256}
@@ -409,6 +425,32 @@ mod tests {
         assert!(owner.require_firewall(1,&"d".repeat(64)).is_err());
         let mut old=complete_owner();old["schemaVersion"]=json!(1);old.as_object_mut().unwrap().remove("firewall");
         assert!(Owner::new(instance,1,old).is_err());
+    }
+    #[test]
+    fn current_owner_review_binds_original_mirror_roles_and_live_firewall() {
+        let original = Owner::new(uuid::Uuid::new_v4(), 1, complete_owner()).unwrap();
+        let binding = serde_json::from_value(json!({
+            "operationId":original.operation_id,
+            "planSha256":original.plan_sha256,
+            "leaseSha256":"d".repeat(64),
+        })).unwrap();
+        for change in ["none", "operation", "plan", "mirror", "roles", "firewall"] {
+            let mut projection = complete_owner();
+            match change {
+                "operation" => projection["operationId"] = json!(uuid::Uuid::new_v4()),
+                "plan" => projection["planSha256"] = json!("e".repeat(64)),
+                "mirror" => projection["mirrorSha256"] = json!("e".repeat(64)),
+                "roles" => projection["roles"]["revision"] = json!("changed"),
+                "firewall" => projection["firewall"]["revision"] = json!("2"),
+                _ => {}
+            }
+            let current = Owner::new(uuid::Uuid::new_v4(), 2, projection).unwrap();
+            assert_eq!(
+                current.require_current_owner(&binding, &original, 1, &"c".repeat(64)).is_ok(),
+                change == "none",
+                "{change}"
+            );
+        }
     }
     #[test]
     fn historical_persisted_owner_bytes_roundtrip_without_acquiring_complete_authority() {

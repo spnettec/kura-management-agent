@@ -1284,7 +1284,7 @@ impl Local {
                     handover_operation_id: Uuid,
                 }
                 let review: Review = serde_json::from_value(params).map_err(|_| "INVALID_ARGUMENT")?;
-                return crate::nm::writer_broker::review(review.handover_operation_id)
+                return crate::nm::writer_broker::review(self, review.handover_operation_id)
                     .await
                     .map_err(|error| crate::network::error_code(&error).into());
             }

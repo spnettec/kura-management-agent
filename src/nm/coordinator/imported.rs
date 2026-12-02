@@ -138,15 +138,7 @@ impl CurrentContext {
         owner: &roles::Owner,
     ) -> Result<()> {
         snapshot.require_original(&active.binding)?;
-        original.require_complete()?;
-        owner.require_original(
-            active.binding.operation(),
-            active.binding.plan_hash(),
-            original.mirror_hash(),
-            original.role_configuration(),
-        )?;
-        owner.require_complete()?;
-        owner.require_firewall(snapshot.revision(), snapshot.source())
+        owner.require_current_owner(&active.binding, original, snapshot.revision(), snapshot.source())
     }
 }
 
