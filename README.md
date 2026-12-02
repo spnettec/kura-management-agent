@@ -110,6 +110,7 @@ Core 完全停止后，本机 Root 可使用同一安装版的 `native-nm-startu
 | `retired-inverse-prepare <reviewSha256>` | 填入本次审查返回的整份报告摘要。准备阶段核对写入 Root、物理启动代、当前网络配置和内核代际，返回 `RETIRED_INVERSE_PREPARED`。 |
 | `retired-inverse-apply <reviewSha256>` | 在原排他锁内核对同一份准备记录，持久记录派发意图，再向内核提交受代际约束的批次。回执 `RETIRED_INVERSE_APPLIED` 包含实际代际、恢复的规则数、保留的规则数和内核摘要。 |
 | `retired-inverse-original` | 沿原号只读查询首次执行的结果。返回 `OUTCOME_UNKNOWN` 时保留原件。在原启动代可用原摘要重复调用 apply，已派发的批次只能通过实际回读核定。 |
+| `retired-handback-source <已归档的 NM 事务号>` | 交还快照前核对原接管号的首次及本启动代逆向完成回执、已停机的 Core、当前防火墙和 NM 持久及已应用的编辑字段。按原令牌从标准输入授权。成功返回来源摘要和 `ownerGrant=false`。 |
 
 若派发记录已落盘，进程中断后仍读到审查时的内核代际，`retired-inverse-original` 返回 `OUTCOME_UNKNOWN`。此时沿原号调用 apply 只核对实际回读，代际仍缺少一次提交时退出 1。保留该 Root、原接管号、派发文件和围栏。下次启动恢复最后确认的防火墙与 NAT，旧代未决记录可继续查询。
 
