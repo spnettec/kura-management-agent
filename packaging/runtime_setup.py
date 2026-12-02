@@ -3872,10 +3872,12 @@ class MaintenanceReview:
                         'certificateSha256': material.get('clientCertificateSha256')}
             if (not isinstance(identity['gatewayId'], str)
                     or re.fullmatch('[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', identity['gatewayId']) is None
-                    or type(identity['bindingGeneration']) is not int or not 1 <= identity['bindingGeneration'] <= 2**53 - 1
+                    or type(identity['bindingGeneration']) is not int or not 1 <= identity['bindingGeneration'] <= 2**63 - 1
                     or not isinstance(identity['certificateSha256'], str)
                     or re.fullmatch('[0-9a-f]{64}', identity['certificateSha256']) is None):
                 raise RuntimeError('Unverified gateway identity for maintenance')
+            # Preserve the full generation when Cockpit parses the JSON response.
+            identity['bindingGeneration'] = str(identity['bindingGeneration'])
         remote = None
         if records['remote'] is not None:
             remote = self.document(records['remote']).get('enabled')

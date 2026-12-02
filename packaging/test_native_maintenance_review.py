@@ -34,7 +34,7 @@ class NativeMaintenanceReviewTests(unittest.TestCase):
         return target
 
     def test_review_projects_only_public_identity_counts_and_states(self):
-        self.record('enrollment/identity.json', {'bindingGeneration': 2,
+        self.record('enrollment/identity.json', {'bindingGeneration': 2**63 - 1,
                     'material': {'gatewayId': 'gateway-review', 'clientCertificateSha256': 'a' * 64,
                                  'secretTestField': 'never project'}})
         self.record('remote-management.json', {'enabled': False})
@@ -45,7 +45,7 @@ class NativeMaintenanceReviewTests(unittest.TestCase):
                           return_value={'inventory': {'executionStates': counts}}):
             value = self.review.inspect()
         self.assertEqual(value['initializationId'], self.initialization)
-        self.assertEqual(value['identity'], {'gatewayId': 'gateway-review', 'bindingGeneration': 2,
+        self.assertEqual(value['identity'], {'gatewayId': 'gateway-review', 'bindingGeneration': str(2**63 - 1),
                                              'certificateSha256': 'a' * 64})
         self.assertIs(value['remoteEnabled'], False)
         self.assertEqual(value['executions'], counts)
