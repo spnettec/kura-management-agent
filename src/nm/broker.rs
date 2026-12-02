@@ -111,7 +111,7 @@ pub(super) fn service_client(pid: i32, uid: u32) -> Result<()> {
     Ok(())
 }
 
-async fn dispatch(request: Request) -> Result<Value> {
+pub(super) fn open_reviewed_scope() -> Result<Nm> {
     for parent in ["/", "/etc", CONFIG_DIR] {
         let info = fs::symlink_metadata(parent).map_err(|error| match error.kind() {
             ErrorKind::NotFound => {
@@ -124,7 +124,7 @@ async fn dispatch(request: Request) -> Result<Value> {
             "FORBIDDEN: native NM observer requires a Root-controlled configuration directory"
         );
     }
-    let nm = Nm::open_profile(Path::new(CONFIG), None, true).map_err(|error| {
+    Nm::open_profile(Path::new(CONFIG), None, true).map_err(|error| {
         if error
             .downcast_ref::<std::io::Error>()
             .is_some_and(|io| io.kind() == ErrorKind::NotFound)
@@ -133,7 +133,11 @@ async fn dispatch(request: Request) -> Result<Value> {
         } else {
             error
         }
-    })?;
+    })
+}
+
+async fn dispatch(request: Request) -> Result<Value> {
+    let nm = open_reviewed_scope()?;
     match request {
         Request::Inspect {} => nm.inspect().await,
         Request::Preview { proposal } => nm.preview(proposal).await,

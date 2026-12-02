@@ -653,6 +653,16 @@ class RuntimeSetup:
             raise RuntimeError('Different native installation; do not query or complete the saved request here')
         return descriptor,original
 
+    def provision_nm_writer_root(self, initialization):
+        _, original = self.namespace(initialization)
+        name = '/var/lib/kura-management-nm-writer'
+        path = self.legacy.path(name)
+        if os.path.lexists(path):
+            self.directory(name, 0, 0, 0o700)
+        else:
+            self.directory(name, 0, 0, 0o700, create=True)
+        return {'schemaVersion': 1, 'initializationId': original['operationId'], 'rootProvisioned': True}
+
     def inspect(self):
         """Public local context only; it never accepts or dispatches an old request."""
         descriptor,initial=self.namespace()
@@ -4716,6 +4726,7 @@ def main():
     check.add_argument('--publish-snapshot-validation-peer', action='store_true')
     actions.add_parser('inspect')
     actions.add_parser('inspect-maintenance')
+    actions.add_parser('provision-nm-writer-root').add_argument('--initialization-id', required=True)
     actions.add_parser('snapshot-inventory')
     for name in ('validate-snapshot', 'stage-recovery-input'):
         upload = actions.add_parser(name)
@@ -4843,6 +4854,8 @@ def main():
             print(json.dumps(setup.inspect()))
         elif args.action == 'inspect-maintenance':
             print(json.dumps(MaintenanceReview(setup).inspect()))
+        elif args.action == 'provision-nm-writer-root':
+            print(json.dumps(setup.provision_nm_writer_root(args.initialization_id)))
         elif args.action == 'validate-snapshot':
             print(json.dumps(setup.validate_snapshot(args.input, args.sha256, args.mode, args.password_policy)))
         elif args.action == 'snapshot-inventory':

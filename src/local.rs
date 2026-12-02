@@ -934,6 +934,12 @@ impl Local {
             return tokio::task::spawn_blocking(move||crate::nm::handover::confirmed_read(&root,&method,params)).await
                 .map_err(|_|String::from("KURA_UNAVAILABLE"))?.map_err(|e|crate::network::error_code(&e).to_string());
         }
+        #[cfg(target_os = "linux")]
+        if self.native_nm_observer {
+            return crate::nm::writer_broker::deposit_template(
+                f.params.clone().unwrap_or(Value::Null), self.instance_id, epoch,
+            ).await.map_err(|error| crate::network::error_code(&error).to_string());
+        }
         self.nm.as_ref().ok_or("UNSUPPORTED")?.deposit_template(f.params.clone().unwrap_or(Value::Null),self.instance_id,epoch).await
             .map_err(|error|match crate::network::error_code(&error) {"INTERNAL"=>"OUTCOME_UNKNOWN",code=>code}.to_string())
     }
@@ -1285,6 +1291,14 @@ impl Local {
                 }
                 let review: Review = serde_json::from_value(params).map_err(|_| "INVALID_ARGUMENT")?;
                 return crate::nm::writer_broker::review(self, review.handover_operation_id)
+                    .await
+                    .map_err(|error| crate::network::error_code(&error).into());
+            }
+            if f.method == "network.nm.writer.handover" {
+                if peer != 0 {
+                    return Err("FORBIDDEN".into());
+                }
+                return crate::nm::writer_broker::commission(self, params)
                     .await
                     .map_err(|error| crate::network::error_code(&error).into());
             }

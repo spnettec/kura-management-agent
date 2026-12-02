@@ -1,0 +1,259 @@
+//! A registered Kura produces the source and ciphertext. The privileged
+//! coordinator records the one-time export intent and validates the live backend.
+use super::*;
+use crate::nm::{broker, coordinator::Coordinator, roles};
+use std::sync::Arc;
+
+const ACTOR: &str = "local-uid:0";
+
+#[derive(Serialize, Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(super) enum Command {
+    Review {},
+    Prepare {
+        operation_id: Uuid,
+        source_digest: String,
+    },
+    Original {
+        operation_id: Uuid,
+    },
+}
+
+impl Command {
+    pub(super) fn may_write(&self) -> bool {
+        !matches!(self, Self::Review {})
+    }
+
+    fn validate(&self) -> Result<()> {
+        match self {
+            Self::Review {} => Ok(()),
+            Self::Original { operation_id } if !operation_id.is_nil() => Ok(()),
+            Self::Prepare {
+                operation_id,
+                source_digest,
+            } if !operation_id.is_nil()
+                && source_digest.len() == 64
+                && source_digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) =>
+            {
+                Ok(())
+            }
+            _ => anyhow::bail!("INVALID_ARGUMENT: original NM handover identity or source digest"),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct RegisteredSource {
+    roles: roles::Observation,
+    firewall: roles::FirewallSource,
+    origin: Option<roles::Origin>,
+}
+
+impl RegisteredSource {
+    async fn read(local: &crate::local::Local) -> Result<Self> {
+        let domain = |code| anyhow::anyhow!("{code}: registered Kura handover source unavailable");
+        let roles = local.network_roles().await.map_err(domain)?;
+        let firewall = local
+            .network_firewall_source(&roles)
+            .await
+            .map_err(domain)?;
+        let origin = local
+            .network_firewall_origin(&roles)
+            .await
+            .map_err(domain)?;
+        ensure!(
+            local.network_roles().await.map_err(domain)? == roles
+                && local
+                    .network_firewall_source(&roles)
+                    .await
+                    .map_err(domain)?
+                    == firewall
+                && local
+                    .network_firewall_origin(&roles)
+                    .await
+                    .map_err(domain)?
+                    == origin,
+            "CONFLICT: registered Kura handover source changed"
+        );
+        let snapshot = Self {
+            roles,
+            firewall,
+            origin,
+        };
+        snapshot.validate()?;
+        Ok(snapshot)
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.roles.validate()?;
+        self.firewall.require(&self.roles)?;
+        if let Some(origin) = &self.origin {
+            ensure!(
+                origin.stored(&self.roles)? == self.firewall,
+                "CONFLICT: registered Kura model and stored firewall source differ"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl roles::Source for RegisteredSource {
+    fn read(&self, _: Instant) -> Result<roles::Observation> {
+        Ok(self.roles.clone())
+    }
+
+    fn firewall_source(
+        &self,
+        roles: &roles::Observation,
+        _: Instant,
+    ) -> Result<roles::FirewallSource> {
+        ensure!(
+            roles == &self.roles,
+            "CONFLICT: different original registered role source"
+        );
+        Ok(self.firewall.clone())
+    }
+
+    fn firewall_origin(
+        &self,
+        roles: &roles::Observation,
+        _: Instant,
+    ) -> Result<Option<roles::Origin>> {
+        ensure!(
+            roles == &self.roles,
+            "CONFLICT: different original registered role source"
+        );
+        Ok(self.origin.clone())
+    }
+}
+
+pub(super) fn worker(
+    command: Command,
+    source: RegisteredSource,
+    lock: &File,
+    uid: u32,
+) -> Result<Value> {
+    command.validate()?;
+    source.validate()?;
+    let root = writer_root()?.context("UNSUPPORTED: provision the native NM writer Root first")?;
+    let mut coordinator =
+        Coordinator::observer(broker::open_reviewed_scope()?, root).with_native_loan(lock, uid)?;
+    coordinator.set_role_source(Arc::new(source));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    match command {
+        Command::Review {} => {
+            coordinator.ownership_status(json!({"includePreparationSource": true}))
+        }
+        Command::Prepare {
+            operation_id,
+            source_digest,
+        } => {
+            let (_, nonce) =
+                coordinator.begin_template_export(operation_id, &source_digest, ACTOR, deadline)?;
+            Ok(json!({"exportToken": nonce}))
+        }
+        Command::Original { operation_id } => {
+            coordinator.finish_delegation_plan(operation_id, ACTOR, deadline)
+        }
+    }
+}
+
+pub(super) fn deposit(
+    chunk: Value,
+    instance: Uuid,
+    epoch: u64,
+    lock: &File,
+    uid: u32,
+) -> Result<Value> {
+    let root = writer_root()?.context("UNSUPPORTED: original native NM writer Root is absent")?;
+    let guard = Guard::acquire(root, Subsystem::NmOwnership)?;
+    guard.require_original_exclusive(root)?;
+    Guard::verify_native_writer_descriptor(lock, uid)?;
+    crate::nm::handover::template::Transfer::new(root).deposit(chunk, instance, epoch)
+}
+
+pub(crate) async fn deposit_template(chunk: Value, instance: Uuid, epoch: u64) -> Result<Value> {
+    exchange(Request::Deposit {
+        chunk,
+        instance,
+        epoch,
+    })
+    .await
+}
+
+pub(crate) async fn commission(local: &crate::local::Local, params: Value) -> Result<Value> {
+    let command: Command = serde_json::from_value(params)
+        .context("INVALID_ARGUMENT: typed native NM handover request")?;
+    command.validate()?;
+    let source = RegisteredSource::read(local).await?;
+    let Command::Prepare { operation_id, .. } = &command else {
+        return exchange(Request::Commission {
+            command,
+            source: Box::new(source),
+        })
+        .await;
+    };
+    let operation_id = *operation_id;
+    let started = exchange(Request::Commission {
+        command,
+        source: Box::new(source.clone()),
+    })
+    .await?;
+    let token = started["exportToken"]
+        .as_str()
+        .context("OUTCOME_UNKNOWN: original export intent is unresolved")?;
+    // The original intent is durable. Release the native OS lock before the
+    // Java exporter calls back to deposit fragments under the same lock.
+    let _ = local
+        .network_template_export(
+            operation_id.to_string(),
+            source.roles.source_revision().into(),
+            token.into(),
+            source.roles.agent_instance,
+            source.roles.bridge_epoch,
+            source.firewall.parameters()?,
+        )
+        .await;
+    let after = RegisteredSource::read(local)
+        .await
+        .context("OUTCOME_UNKNOWN: review the original export after Kura registers")?;
+    exchange(Request::Commission {
+        command: Command::Original { operation_id },
+        source: Box::new(after),
+    })
+    .await
+    .context("OUTCOME_UNKNOWN: query the original template export")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commissioning_inputs_cannot_supply_a_role_source_or_export_again() {
+        let id = Uuid::new_v4();
+        let request =
+            json!({"action": "prepare", "operationId": id, "sourceDigest": "a".repeat(64)});
+        let command = serde_json::from_value::<Command>(request.clone()).unwrap();
+        assert!(command.validate().is_ok());
+        let mut forgery = request;
+        forgery["source"] = json!({"roles": []});
+        assert!(serde_json::from_value::<Command>(forgery).is_err());
+        let bad = serde_json::from_value::<Command>(
+            json!({"action":"original","operationId":Uuid::nil()}),
+        )
+        .unwrap();
+        assert!(bad.validate().is_err());
+        assert!(
+            serde_json::from_value::<Command>(json!({"action":"export","operationId":id})).is_err()
+        );
+    }
+}

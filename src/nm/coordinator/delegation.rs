@@ -538,17 +538,40 @@ impl Coordinator {
             "CONFLICT: original source changed during template admission");Ok(CapturedSource{baseline,kernel,native})
     }
     pub(in crate::nm) fn deposit_template(&self,value:Value,instance:uuid::Uuid,epoch:u64)->Result<Value> {
-        let _guard=Guard::acquire(&self.root,Subsystem::NmOwnership)?;
+        let guard=Guard::acquire(&self.root,Subsystem::NmOwnership)?;
+        self.require_writer_guard(&guard)?;
         Transfer::new(&self.root).deposit(value,instance,epoch)
     }
-    fn finish_delegation_plan(&self,id:uuid::Uuid,actor:&str,deadline:Instant)->Result<Value> {
-        let _guard=Guard::observe(&self.root)?;
+    pub(in crate::nm) fn finish_delegation_plan(&self,id:uuid::Uuid,actor:&str,deadline:Instant)->Result<Value> {
+        let guard=Guard::observe(&self.root)?;
+        self.require_writer_guard(&guard)?;
         let transfer=Transfer::new(&self.root);transfer.recover(id,actor)?;
         if let Some(status)=self.handover.original(id,actor)? {return Ok(status);}
         let (binding,baseline)=transfer.ready(id,actor)?;
         ensure!(self.delegation_baseline(id,deadline)?==baseline,"CONFLICT: original source changed after template export");
+        self.require_writer_guard(&guard)?;
         self.handover.plan_with_template(id,actor.into(),baseline,binding)
     }
+    pub(in crate::nm) fn begin_template_export(
+        &self, id: uuid::Uuid, source_digest: &str, actor: &str, deadline: Instant,
+    ) -> Result<(handover::Baseline, String)> {
+        let guard = Guard::acquire(&self.root, Subsystem::NmOwnership)?;
+        self.require_writer_guard(&guard)?;
+        self.handover.ensure_unmanaged()?;
+        let transfer = Transfer::new(&self.root);
+        ensure!(matches!(transfer.admission()?, handover::template::Admission::Empty),
+            "OUTCOME_UNKNOWN: query the original template export before another preparation");
+        let baseline = self.delegation_baseline(id, deadline)?;
+        ensure!(baseline.source_digest == source_digest, "CONFLICT: reviewed ownership source changed");
+        let original = baseline.firewall_source.as_ref().context("UNSUPPORTED: original stored firewall source required")?;
+        if baseline.native_transfer.is_none() {
+            crate::firewall::require_original_static_rules(&self.root, original.rules())?;
+        }
+        self.require_writer_guard(&guard)?;
+        let nonce = transfer.start(id, actor.into(), baseline.clone())?;
+        Ok((baseline, nonce))
+    }
+
     pub(in crate::nm) fn ownership_status(&self,value:Value)->Result<Value> {
         let input:Status=if value.is_null(){Status::default()}else{serde_json::from_value(value).context("INVALID_ARGUMENT: ownership status fields")?};
         ensure!(!(input.include_preparation_source && input.include_legacy_kernel_source),
@@ -579,17 +602,7 @@ impl Coordinator {
             "network.nm.ownership.prepare"=>{
                 let input:Prepare=serde_json::from_value(value).context("INVALID_ARGUMENT: ownership prepare fields")?;
                 let id=handover::template::operation(&input.operation_id)?;
-                let (baseline,nonce)={
-                    let _guard=Guard::acquire(&self.root,Subsystem::NmOwnership)?;
-                    self.handover.ensure_unmanaged()?;
-                    ensure!(matches!(Transfer::new(&self.root).admission()?,handover::template::Admission::Empty),
-                        "OUTCOME_UNKNOWN: query the original template export before another preparation");
-                    let baseline=self.delegation_baseline(id,deadline)?;
-                    ensure!(baseline.source_digest==input.source_digest,"CONFLICT: reviewed ownership source changed");
-                    let original=baseline.firewall_source.as_ref().context("UNSUPPORTED: original stored firewall source required")?;
-                    if baseline.native_transfer.is_none(){crate::firewall::require_original_static_rules(&self.root,original.rules())?;}
-                    let nonce=Transfer::new(&self.root).start(id,actor.into(),baseline.clone())?;(baseline,nonce)
-                };
+                let (baseline, nonce) = self.begin_template_export(id, &input.source_digest, actor, deadline)?;
                 // The durable transfer keeps admission closed while the OS guard
                 // is released. The registered Java callback can now deposit.
                 let exporter=self.role_source.as_ref().context("UNSUPPORTED: original template exporter")?;

@@ -22,7 +22,9 @@ use uuid::Uuid;
 const SOCKET: &str = "/run/kura-management-nm-writer.sock";
 pub(crate) const STATE: &str = "/var/lib/kura-management-nm-writer";
 const LEGACY_STATE: &str = "/var/lib/kura-management-agent";
-const FRAME_LIMIT: usize = 64 * 1024;
+const FRAME_LIMIT: usize = 1024 * 1024;
+
+mod commissioning;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Serialize, Deserialize)]
@@ -102,6 +104,15 @@ enum Request {
         original_binding_sha256: String,
         owner: Box<super::roles::Owner>,
         command: Command,
+    },
+    Commission {
+        command: commissioning::Command,
+        source: Box<commissioning::RegisteredSource>,
+    },
+    Deposit {
+        chunk: Value,
+        instance: Uuid,
+        epoch: u64,
     },
 }
 
@@ -198,6 +209,20 @@ fn owner_binding(
     )
 }
 
+fn handle_request(request: Request, lock: &File, uid: u32) -> Result<Value> {
+    match request {
+        Request::Commission { command, source } => {
+            commissioning::worker(command, *source, lock, uid)
+        }
+        Request::Deposit {
+            chunk,
+            instance,
+            epoch,
+        } => commissioning::deposit(chunk, instance, epoch, lock, uid),
+        request => ownership_review(request, lock, uid),
+    }
+}
+
 fn ownership_review(request: Request, lock: &File, uid: u32) -> Result<Value> {
     let (id, effect) = match &request {
         Request::Review {
@@ -215,6 +240,7 @@ fn ownership_review(request: Request, lock: &File, uid: u32) -> Result<Value> {
             command.validate()?;
             (*handover_operation_id, true)
         }
+        _ => anyhow::bail!("INVALID_ARGUMENT: native writer ownership request"),
     };
     ensure!(
         !id.is_nil(),
@@ -300,6 +326,7 @@ fn ownership_review(request: Request, lock: &File, uid: u32) -> Result<Value> {
                 command,
             )
         }
+        _ => anyhow::bail!("INVALID_ARGUMENT: native writer ownership request"),
     }
 }
 
@@ -312,7 +339,7 @@ fn worker(mut stream: UnixStream, uid: u32) -> Result<()> {
     let reply = (|| -> Result<Value> {
         let (request, lock) = read_request(&stream)?;
         Guard::verify_native_writer_descriptor(&lock, uid)?;
-        let owner = ownership_review(request, &lock, uid)?;
+        let owner = handle_request(request, &lock, uid)?;
         Guard::verify_native_writer_descriptor(&lock, uid)?;
         Ok(owner)
     })();
@@ -382,6 +409,8 @@ pub(crate) async fn review(local: &crate::local::Local, id: Uuid) -> Result<Valu
     Ok(checked)
 }
 
+pub(crate) use commissioning::{commission, deposit_template};
+
 pub(crate) async fn execute(local: &crate::local::Local, params: Value) -> Result<Value> {
     let input: DelegatedRequest = serde_json::from_value(params)
         .context("INVALID_ARGUMENT: typed native NM writer command")?;
@@ -434,9 +463,23 @@ async fn current_owner(local: &crate::local::Local) -> Result<super::roles::Owne
 async fn exchange(request: Request) -> Result<Value> {
     let response_timeout = match &request {
         Request::Execute { .. } => Duration::from_secs(40),
+        Request::Commission { .. } => Duration::from_secs(36),
         _ => IO_TIMEOUT,
     };
-    let may_write = matches!(&request, Request::Execute { command, .. } if command.may_write());
+    let may_write = match &request {
+        Request::Execute { command, .. } => command.may_write(),
+        Request::Commission { command, .. } => command.may_write(),
+        Request::Deposit { .. } => true,
+        _ => false,
+    };
+    let subsystem = if matches!(
+        &request,
+        Request::Commission { .. } | Request::Deposit { .. }
+    ) {
+        Subsystem::NmOwnership
+    } else {
+        Subsystem::Nm
+    };
     let stream = tokio::time::timeout(IO_TIMEOUT, tokio::net::UnixStream::connect(SOCKET))
         .await
         .context("TIMEOUT: native writer broker socket")?
@@ -454,7 +497,7 @@ async fn exchange(request: Request) -> Result<Value> {
     let mut stream = stream.into_std()?;
     stream.set_nonblocking(false)?;
     tokio::task::spawn_blocking(move || {
-        let guard = Guard::acquire(Path::new(runtime_identity::STATE), Subsystem::Nm)?;
+        let guard = Guard::acquire(Path::new(runtime_identity::STATE), subsystem)?;
         stream.set_read_timeout(Some(response_timeout))?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
         let request = frame(&request)?;

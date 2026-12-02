@@ -74,9 +74,9 @@ Architecture: all
 Section: admin
 Priority: optional
 Maintainer: YOFC Kura maintainers
-Depends: kura-management-agent (= {version}), systemd
-Description: Fixed NetworkManager observation for the native Kura Agent
- Observation and native writer review sockets are enabled separately.
+Depends: kura-management-agent (= {version}), systemd, nftables
+Description: NetworkManager brokers for the native Kura Agent
+ Observation and the native writer are enabled separately.
 ''')
     for script, command in {
         'postinst': 'systemctl daemon-reload',
