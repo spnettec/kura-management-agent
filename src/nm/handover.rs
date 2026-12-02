@@ -21,6 +21,10 @@ pub(in crate::nm) mod native;
 mod native_store;
 #[cfg(target_os = "linux")]
 mod retirement;
+#[cfg(target_os = "linux")]
+pub(crate) mod retired_inverse;
+#[cfg(target_os = "linux")]
+pub(crate) use retired_inverse::require_retired_native;
 pub(crate) mod initialization;
 use crate::durable::{self, FileMetadata};
 use std::{

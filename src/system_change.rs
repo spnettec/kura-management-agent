@@ -17,6 +17,8 @@ pub enum Subsystem {
     NmOwnership,
     Firewall,
     FirewallBoot,
+    #[cfg(target_os = "linux")]
+    RetiredInverse,
     Recovery,
     Configuration,
     Identity,
@@ -233,6 +235,13 @@ impl Guard {
     }
     fn admit(root: &Path, caller: Subsystem) -> Result<()> {
         if caller != Subsystem::FirewallBoot {
+            #[cfg(target_os = "linux")]
+            if caller == Subsystem::RetiredInverse {
+                crate::nm::handover::require_retired_native(root)?;
+            } else {
+                crate::nm::handover::require_unretired_native(root)?;
+            }
+            #[cfg(not(target_os = "linux"))]
             crate::nm::handover::require_unretired_native(root)?;
             crate::firewall::admit_boot_restore(root)?;
         }

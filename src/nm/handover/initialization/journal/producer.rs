@@ -224,6 +224,18 @@ impl Snapshot {
             "CONFLICT: retired inverse requires the original settled imported source");
         self.current.retired_inverse_review(transfer, kernel)
     }
+    #[cfg(target_os = "linux")]
+    pub(in crate::nm) fn retired_rule_batch(&self, transfer: &native::Transfer) -> Result<Value> {
+        ensure!(self.pending.is_none() && self.physical.is_none()
+            && self.original["operationId"] == json!(transfer.operation_id),
+            "CONFLICT: retired inverse requires settled original authority");
+        self.current.retired_rule_batch(transfer)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::nm) fn retired_readback(&self, transfer: &native::Transfer, observed: &Value) -> Result<Value> {
+        self.current.retired_inverse_readback(transfer, observed)
+    }
     pub(in crate::nm) fn require_native_epoch(&self, epoch: &native::epoch::Epoch) -> Result<()> {
         self.physical.as_ref().unwrap_or(&self.current).require_epoch(epoch)
     }

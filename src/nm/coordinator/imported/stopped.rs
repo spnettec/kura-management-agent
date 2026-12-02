@@ -4,6 +4,19 @@ use super::*;
 
 impl Coordinator {
     #[cfg(target_os = "linux")]
+    pub(in crate::nm) fn retired_kernel(&self, transfer: &handover::native::Transfer, cohort: &str) -> Result<Value> {
+        let deadline = Instant::now() + Duration::from_secs(35);
+        self.require_retirement_children_settled(deadline)?;
+        let snapshot = Snapshot::take(&self.root)?;
+        let (context, kernel) = self.imported_stopped_context(&snapshot, deadline, |_, live| Ok(live.clone()))?;
+        ensure!(context.active.baseline.native_transfer.as_ref() == Some(transfer) && context.cohort == cohort,
+            "CONFLICT: original stopped transfer or network cohort changed");
+        self.require_retirement_children_settled(deadline)?;
+        snapshot.require_current(&self.root)?;
+        Ok(kernel)
+    }
+
+    #[cfg(target_os = "linux")]
     pub(in crate::nm) fn review_retired_inverse(&self, transfer: &handover::native::Transfer) -> Result<Value> {
         let deadline = Instant::now() + Duration::from_secs(35);
         self.require_retirement_children_settled(deadline)?;
@@ -20,6 +33,9 @@ impl Coordinator {
         let RuntimeAuthority::Stopped { challenge, .. } = &proof.context.authority else {
             anyhow::bail!("FORBIDDEN: retired inverse requires the stopped original owner");
         };
+        let root_metadata = std::fs::symlink_metadata(&self.root)?;
+        use std::os::unix::fs::MetadataExt;
+        result["writerRoot"] = json!({"device":root_metadata.dev(),"inode":root_metadata.ino()});
         result["physicalEpoch"] = serde_json::to_value(challenge.epoch())?;
         result["cohortDigest"] = json!(proof.cohort());
         Ok(result)

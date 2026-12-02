@@ -543,11 +543,7 @@ pub(crate) fn native_boot(action: &str) -> Result<Value> {
         let _guard = Guard::observe_existing_shared(root)?;
         return networking::original(root);
     }
-    if action == "publish-networking-baseline" {
-        let guard = Guard::acquire_existing_firewall_boot(root)?;
-        return networking::publish_baseline(root, &guard);
-    }
-    ensure!(action == "restore", "INVALID_ARGUMENT: fixed native firewall boot action required");
+    ensure!(matches!(action,"publish-networking-baseline" | "restore"), "INVALID_ARGUMENT: fixed native firewall boot action required");
 
     let guard = Guard::acquire_existing_firewall_boot(root)?;
     let firewall = Firewall::with_state(root.into(), root.join("firewall"), None);
@@ -556,6 +552,13 @@ pub(crate) fn native_boot(action: &str) -> Result<Value> {
     // A current boot receipt is already an issued outcome. Finish only its
     // metadata or verify the rebound source, even on a duplicate service job.
     let boot = current_boot_id()?;
+    let inverse_observe = || BootImage::observe(observe, Instant::now() + Duration::from_secs(12));
+    if let Some(result) = crate::nm::handover::retired_inverse::boot(root, &guard, false, inverse_observe)? {
+        return Ok(result);
+    }
+    if action == "publish-networking-baseline" {
+        return networking::publish_baseline(root, &guard);
+    }
     let response = if let Some(result) = rebind_imported_boot(root, observe)? {
         result
     } else {
@@ -573,7 +576,7 @@ pub(crate) fn native_boot(action: &str) -> Result<Value> {
         && current_boot_id()? == boot,
         "CONFLICT: native firewall boot proof differs from the live imported source");
     guard.require_original_exclusive(root)?;
-    Ok(response)
+    Ok(crate::nm::handover::retired_inverse::boot(root, &guard, true, inverse_observe)?.unwrap_or(response))
 }
 
 pub(crate) fn observe_original() -> Result<Value> {

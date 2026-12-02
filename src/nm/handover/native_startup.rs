@@ -173,7 +173,7 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
     };
     let id = template::operation(operation)?;
     let method = match phase.as_str() {
-        "original" | "seal" | "stopped-source" | "retire" | "retirement-original" | "retired-inverse-review" => None,
+        "original" | "seal" | "stopped-source" | "retire" | "retirement-original" | "retired-inverse-review" | "retired-inverse-prepare" | "retired-inverse-apply" | "retired-inverse-original" => None,
         "prepare" => Some("network.nm.ownership.startup.prepare"),
         "verify" => Some("network.nm.ownership.startup.verify"),
         "stop" => Some("network.nm.ownership.startup.stop"),
@@ -183,7 +183,13 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
         "activate" => Some("network.nm.ownership.activate"),
         _ => anyhow::bail!("INVALID_ARGUMENT: fixed native startup phase required"),
     };
-    ensure!(rest.len() == usize::from(phase == "seal"), "INVALID_ARGUMENT: seal requires one private ordinary request file");
+    let inverse_digest = matches!(phase.as_str(), "retired-inverse-prepare" | "retired-inverse-apply");
+    ensure!(rest.len() == usize::from(phase == "seal" || inverse_digest),
+        "INVALID_ARGUMENT: unexpected native startup arguments");
+    let expected = if inverse_digest {
+        ensure!(hex(&rest[0], 64), "INVALID_ARGUMENT: expected a reviewed SHA-256");
+        Some(rest[0].clone())
+    } else { None };
     let phase = phase.clone();
     let request = rest.first().map(PathBuf::from);
     tokio::task::spawn_blocking(move || {
@@ -191,7 +197,9 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
         let root = writer_broker::writer_root()?.context("UNSUPPORTED: original native NM writer Root is absent")?;
         let store = Store::new(root);
         {
-            let guard = if phase == "retire" {
+            let guard = if inverse_digest {
+                Guard::acquire_existing_for(root, Subsystem::RetiredInverse, Duration::from_secs(3))?
+            } else if phase == "retire" {
                 Guard::acquire_existing_for(root, Subsystem::NmOwnership, Duration::from_secs(3))?
             } else {
                 Guard::observe_existing_shared_for(root, Duration::from_secs(3))?
@@ -205,15 +213,22 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
             if phase == "retirement-original" {
                 return store.retirement_original(&journal, &plan);
             }
-            if phase == "retired-inverse-review" {
+            if phase.starts_with("retired-inverse-") {
                 let retired = store.retirement_original(&journal, &plan)?;
+                if phase == "retired-inverse-original" { return store.inverse_original(root, &retired); }
                 let transfer = plan.baseline.native_transfer.as_ref().context("CONFLICT: original native transfer missing")?;
                 let mut coordinator = Coordinator::observer(broker::open_reviewed_scope()?, root);
                 coordinator.use_native_startup_profile();
-                let mut review = coordinator.review_retired_inverse(transfer)?;
+                if phase == "retired-inverse-apply" {
+                    return store.apply_inverse(root, &guard, &retired, transfer, &coordinator, expected.as_deref().unwrap());
+                }
+                let mut review = retired_inverse::review(&coordinator, transfer, &retired)?;
                 ensure!(retired == store.retirement_original(&journal, &plan)?, "CONFLICT: retirement changed during inverse review");
-                review["retirementSha256"] = retired["retirementSha256"].clone();
-                review["state"] = json!("RETIRED_INVERSE_REVIEWED");
+                if phase == "retired-inverse-prepare" {
+                    guard.require_original_exclusive(root)?;
+                    return store.prepare_inverse(&retired, review, expected.as_deref().unwrap());
+                }
+                review["reviewSha256"] = json!(digest(&review)?);
                 return Ok(review);
             }
             store.require_unretired()?;

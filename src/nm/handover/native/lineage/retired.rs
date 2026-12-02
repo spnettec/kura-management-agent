@@ -93,7 +93,7 @@ fn restore_chain(
 }
 
 impl CurrentSource {
-    fn retired_rule_batch(&self, transfer: &Transfer) -> Result<Value> {
+    pub(in crate::nm) fn retired_rule_batch(&self, transfer: &Transfer) -> Result<Value> {
         transfer.validate()?;
         self.require_model()?;
         let original = Snapshot::read(&transfer.original)?;
@@ -149,6 +149,122 @@ impl CurrentSource {
             .generation
             .context("CONFLICT: current native generation missing")?;
         Ok(json!({"expectedGeneration":generation,"nftables":commands}))
+    }
+
+    /// Prove the result independently of the commands that produced it. Original
+    /// selected slots follow the transfer; all other slots keep their current
+    /// physical identities, including rules added in separate NAT tables.
+    pub(in crate::nm) fn retired_inverse_readback(
+        &self,
+        transfer: &Transfer,
+        observed: &Value,
+    ) -> Result<Value> {
+        transfer.validate()?;
+        self.require_model()?;
+        let prior = &self.snapshot;
+        let original = Snapshot::read(&transfer.original)?;
+        let after = Snapshot::read(&canonical_source(observed)?)?;
+        let generation = prior
+            .generation
+            .context("CONFLICT: inverse source generation missing")?;
+        ensure!(
+            after.generation == Some(next_generation(generation)),
+            "OUTCOME_UNKNOWN: retired inverse requires the immediately succeeding generation"
+        );
+
+        let mut declarations = prior.objects.clone();
+        for chain in declarations
+            .iter_mut()
+            .filter_map(|row| row.get_mut("chain"))
+        {
+            if matches!(chain["family"].as_str(), Some("ip" | "ip6"))
+                && chain["table"] == "filter"
+                && matches!(chain["name"].as_str(), Some("INPUT" | "OUTPUT" | "FORWARD"))
+            {
+                let key = Chain {
+                    family: chain["family"].as_str().unwrap().into(),
+                    table: "filter".into(),
+                    name: chain["name"].as_str().unwrap().into(),
+                };
+                chain["policy"] = original.find_chain(&key)?["policy"].clone();
+            }
+        }
+        declarations.sort_by_key(Value::to_string);
+        ensure!(
+            after.objects == declarations,
+            "OUTCOME_UNKNOWN: retired inverse declarations changed"
+        );
+        let groups: BTreeMap<_, _> = transfer
+            .rules
+            .iter()
+            .map(|g| (&g.chain, g.original.as_slice()))
+            .collect();
+        let keys: BTreeSet<_> = groups
+            .keys()
+            .copied()
+            .chain(self.selected.keys())
+            .chain(prior.rules.keys())
+            .chain(after.rules.keys())
+            .collect();
+        let mut restored = 0usize;
+        let mut retained = 0usize;
+        for key in keys {
+            let before = prior.rules.get(key).map(Vec::as_slice).unwrap_or_default();
+            let actual = after.rules.get(key).map(Vec::as_slice).unwrap_or_default();
+            let selected = self
+                .selected
+                .get(key)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let mut foreign = before
+                .iter()
+                .filter(|row| !selected.contains(&row["handle"].as_u64().unwrap()));
+            let touched = groups.contains_key(key) || self.selected.contains_key(key);
+            let layout = if touched {
+                original
+                    .rules
+                    .get(key)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+            } else {
+                before
+            };
+            let ids = groups.get(key).copied().unwrap_or_default();
+            ensure!(
+                actual.len() == layout.len(),
+                "OUTCOME_UNKNOWN: retired inverse rule count changed"
+            );
+            for (expected, real) in layout.iter().zip(actual) {
+                if ids.contains(&handle(expected)?) {
+                    ensure!(
+                        without_handle(expected) == without_handle(real)
+                            && raw::same_semantics(
+                                payload(&original, key, expected)?,
+                                payload(&after, key, real)?
+                            )?,
+                        "OUTCOME_UNKNOWN: original selected rule or raw parameters differ"
+                    );
+                    restored += 1;
+                } else {
+                    let keep = foreign
+                        .next()
+                        .context("OUTCOME_UNKNOWN: retired inverse foreign slot missing")?;
+                    ensure!(
+                        keep == real && payload(prior, key, keep)? == payload(&after, key, real)?,
+                        "OUTCOME_UNKNOWN: foreign rule handle, order or raw parameters changed"
+                    );
+                    retained += 1;
+                }
+            }
+            ensure!(
+                foreign.next().is_none(),
+                "OUTCOME_UNKNOWN: retired inverse foreign rule disappeared"
+            );
+        }
+        Ok(
+            json!({"kernelSha256":after.digest()?,"generation":after.generation,
+            "restoredOriginalRules":restored,"retainedRules":retained}),
+        )
     }
 
     pub(in crate::nm) fn retired_inverse_review(
@@ -214,6 +330,54 @@ mod tests {
         let mut drift = kernel.clone();
         drift["kernelGeneration"] = json!(next_generation(current.snapshot.generation.unwrap()));
         assert!(current.retired_inverse_review(&transfer, &drift).is_err());
+    }
+
+    #[test]
+    fn inverse_readback_requires_next_generation_original_policy_and_all_foreign_slots() {
+        let (transfer, kernel, policy, prefixes) = super::super::tests::boot_source(true, true);
+        let source = CurrentSource::from_acknowledged(
+            &"a".repeat(64),
+            1,
+            policy,
+            prefixes,
+            &transfer,
+            &kernel,
+            false,
+        )
+        .unwrap();
+        let mut after = transfer.original.clone();
+        after["nftables"].as_array_mut().unwrap().push(transfer.receipt(false).unwrap());
+        after["kernelGeneration"] = json!(next_generation(source.snapshot.generation.unwrap()));
+        let proof = source.retired_inverse_readback(&transfer, &after).unwrap();
+        assert!(proof["retainedRules"].as_u64().unwrap() > 0);
+        assert_eq!(
+            proof["restoredOriginalRules"],
+            json!(
+                transfer
+                    .rules
+                    .iter()
+                    .map(|g| g.original.len())
+                    .sum::<usize>()
+            )
+        );
+        assert!(source.retired_inverse_readback(&transfer, &kernel).is_err());
+        let mut changed = after.clone();
+        let chain = changed["nftables"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|row| row["chain"]["policy"] == "drop")
+            .unwrap();
+        chain["chain"]["policy"] = json!("accept");
+        assert!(
+            source
+                .retired_inverse_readback(&transfer, &changed)
+                .is_err()
+        );
+        let rows = after["nftables"].as_array_mut().unwrap();
+        let i = rows.iter().position(|row| row["rule"].is_object()).unwrap();
+        rows[i]["rule"]["comment"] = json!("different");
+        assert!(source.retired_inverse_readback(&transfer, &after).is_err());
     }
 
     #[test]
