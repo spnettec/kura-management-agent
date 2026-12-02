@@ -165,8 +165,8 @@ impl Coordinator {
                 let stored = if desired {&row["settings"]} else {&row["sourceSettings"]};
                 let applied = if desired {&row["applied"]} else {&row["sourceApplied"]};
                 ensure!(stored.is_object() && applied.is_object(), "CONFLICT: profile read set missing");
-                self.verify_edited_fields(&profile.settings,&json!({"settings":stored}),&row["edited"])?;
-                self.verify_edited_fields(&profile.applied,&json!({"settings":applied}),&row["edited"])?;
+                verify_edited_fields(&profile.settings,stored,&row["edited"])?;
+                verify_edited_fields(&profile.applied,applied,&row["edited"])?;
             }
             Ok(())
         })();

@@ -564,46 +564,55 @@ impl Coordinator {
         )?
         .remove(0))
     }
-    /// Bind the edited fields to a recorded candidate or original read set.
-    /// Unrelated defaults may be normalized by NetworkManager.
-    fn verify_edited_fields(
-        &self,
-        readback: &Value,
-        profile: &Value,
-        edited: &Value,
-    ) -> Result<()> {
-        let surface = edited
-            .as_object()
-            .context("CONFLICT: NM profile intent edit surface")?;
-        for (group, keys) in surface {
-            let keys = keys.as_array().context("CONFLICT: NM profile intent edit keys")?;
-            for key in keys {
-                let key = key.as_str().context("CONFLICT: NM profile intent edit key")?;
-                let expected = &profile["settings"][group][key];
-                let actual = &readback[&group][key];
-                // NM drops empty container defaults on roundtrip; an absent key
-                // equals an explicitly empty one.
-                // NM omits properties whose effective value is the type's
-                // default (false, 0, empty container). A missing readback with
-                // a default-valued expectation is the intended state.
-                let data = &expected["data"];
-                // -1 on metrics/priorities means "choose automatically", which
-                // NM stores as absent.
-                let default_valued = data.is_null()
-                    || data.as_bool() == Some(false)
-                    || data.as_i64().is_some_and(|v| v == 0 || v == -1)
-                    || data.as_array().is_some_and(|v| v.is_empty());
-                let empty_absent = default_valued && actual.is_null();
-                ensure!(
-                    (!expected.is_null() && actual == expected) || empty_absent,
-                    "CONFLICT: NM profile readback mismatch on {group}/{key}: expected {} got {}",
-                    serde_json::to_string(expected).unwrap_or_default(),
-                    serde_json::to_string(actual).unwrap_or_default()
-                );
+}
+/// Normalize the original edit list at read time so already archived intents
+/// still address the properties written by the typed candidate compiler.
+fn canonical_edit_surface(edited: &Value) -> Result<Value> {
+    let mut surface = edited.as_object().context("CONFLICT: NM profile intent edit surface")?.clone();
+    if let Some(ethernet) = surface.remove("ethernet") {
+        ensure!(surface.insert("802-3-ethernet".into(), ethernet).is_none(),
+            "CONFLICT: duplicate NM Ethernet edit surface");
+    }
+    for family in ["ipv4", "ipv6"] {
+        if let Some(value) = surface.get_mut(family) {
+            let keys = value.as_array_mut().context("CONFLICT: NM profile intent edit keys")?;
+            if !keys.iter().any(|key| key == "gateway") {
+                // Replacing a family also clears its gateway when none was supplied.
+                keys.push(json!("gateway"));
             }
         }
-        Ok(())
     }
+    for value in surface.values_mut() {
+        let keys = value.as_array_mut().context("CONFLICT: NM profile intent edit keys")?;
+        ensure!(keys.iter().all(Value::is_string), "CONFLICT: NM profile intent edit key");
+        keys.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+        ensure!(keys.windows(2).all(|pair| pair[0] != pair[1]), "CONFLICT: duplicate NM edit key");
+    }
+    Ok(Value::Object(surface))
+}
+
+fn verify_edited_fields(readback: &Value, wanted: &Value, edited: &Value) -> Result<()> {
+    let normalized = canonical_edit_surface(edited)?;
+    for (group, keys) in normalized.as_object().context("CONFLICT: NM readback surface")? {
+        for key in keys.as_array().context("CONFLICT: NM profile intent edit keys")? {
+            let key = key.as_str().context("CONFLICT: NM profile intent edit key")?;
+            let expected = &wanted[group][key];
+            let actual = &readback[group][key];
+            // NM omits default values. MTU zero and ternary zero, for example,
+            // have different meanings and cannot use a generic numeric fallback.
+            let data = &expected["data"];
+            let omitted_default = match key {
+                "ignore-auto-dns" | "ignore-auto-routes" => data.as_bool() == Some(false),
+                "route-metric" | "accept-all-mac-addresses" => data.as_i64() == Some(-1),
+                "dns-priority" | "mtu" => data.as_i64() == Some(0),
+                "dns" | "address-data" => data.as_array().is_some_and(Vec::is_empty),
+                _ => false,
+            };
+            ensure!(actual == expected || actual.is_null() && omitted_default,
+                "CONFLICT: NM profile readback mismatch on {group}/{key}");
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -629,9 +638,7 @@ fn edited_surface(changes: &Value) -> Result<Value> {
                 json!("ignore-auto-dns"),
                 json!("ignore-auto-routes"),
             ];
-            if !change[family]["gateway"].is_null() {
-                keys.push(json!("gateway"));
-            }
+            keys.push(json!("gateway"));
             if !change[family]["wanPriority"].is_null() {
                 keys.push(json!("route-metric"));
                 keys.push(json!("dns-priority"));
@@ -640,7 +647,7 @@ fn edited_surface(changes: &Value) -> Result<Value> {
         }
         if !change["ethernet"].is_null() {
             surface.insert(
-                "ethernet".into(),
+                "802-3-ethernet".into(),
                 json!(["mtu", "accept-all-mac-addresses"]),
             );
         }
@@ -1163,7 +1170,7 @@ impl Coordinator {
                         );
                         let readback = self.profile_settings(&owner, path, deadline)
                             .map_err(|_| anyhow::anyhow!("OUTCOME_UNKNOWN: NM profile readback unavailable"))?;
-                        self.verify_edited_fields(&readback, profile, &profile["edited"])
+                        verify_edited_fields(&readback, &profile["settings"], &profile["edited"])
                             .map_err(|_| anyhow::anyhow!("OUTCOME_UNKNOWN: NM profile readback mismatch"))?;
                     }
                     journal.state = transaction::State::ProfileApplied;
@@ -1648,6 +1655,27 @@ impl Coordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn historical_ethernet_and_ip_intents_check_actual_fields_and_cleared_gateway() {
+        let old = json!({"ethernet":["mtu","accept-all-mac-addresses"],"ipv4":["method"]});
+        let wanted = json!({"802-3-ethernet":{"mtu":{"type":"u","data":1400},
+            "accept-all-mac-addresses":{"type":"i","data":0}},"ipv4":{"method":{"type":"s","data":"manual"}}});
+        assert!(verify_edited_fields(&wanted, &wanted, &old).is_ok());
+        let mut actual = wanted.clone();
+        actual["802-3-ethernet"]["mtu"]["data"] = json!(1500);
+        assert!(verify_edited_fields(&actual, &wanted, &old).is_err());
+        actual = wanted.clone();
+        actual["802-3-ethernet"].as_object_mut().unwrap().remove("accept-all-mac-addresses");
+        assert!(verify_edited_fields(&actual, &wanted, &old).is_err());
+        let mut defaults = wanted.clone();
+        defaults["802-3-ethernet"]["accept-all-mac-addresses"]["data"] = json!(-1);
+        assert!(verify_edited_fields(&actual, &defaults, &old).is_ok());
+        actual = wanted.clone();
+        actual["ipv4"]["gateway"] = json!({"type":"s","data":"192.0.2.1"});
+        assert!(verify_edited_fields(&actual, &wanted, &old).is_err());
+    }
+
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::Mutex;
     mod native_factory;

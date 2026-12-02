@@ -200,7 +200,8 @@ impl Coordinator {
         let mut seen = std::collections::BTreeSet::new();
         for row in rows {
             let name = row["interface"].as_str().context("CONFLICT: missing archived interface")?;
-            ensure!(seen.insert(name) && edited.get(name) == Some(&row["edited"]),
+            let expected = edited.get(name).context("CONFLICT: undeclared archived interface")?;
+            ensure!(seen.insert(name) && canonical_edit_surface(expected)? == canonical_edit_surface(&row["edited"])?,
                 "CONFLICT: archived edits differ from the original matrix");
             let profile = devices.iter().find(|d| d.interface == name)
                 .and_then(|d| d.active_profile.as_ref()).context("CONFLICT: original active profile absent")?;
@@ -208,16 +209,7 @@ impl Coordinator {
                 "CONFLICT: archived profile differs from the current persistent profile");
             for (live, key) in [(&profile.settings, "settings"), (&profile.applied, "applied")] {
                 let wanted = row.get(key).filter(|v| v.is_object()).context("CONFLICT: missing archived settings")?;
-                self.verify_edited_fields(live, &json!({"settings":wanted}), &row["edited"])
-                    .map_err(|_| anyhow::anyhow!("CONFLICT: current NM fields differ from the committed matrix"))?;
-                // The typed family edit clears its gateway when none was supplied.
-                // Older archives listed the gateway only when a value was written.
-                for family in ["ipv4", "ipv6"] {
-                    if row["edited"].get(family).is_some() {
-                        ensure!(live[family]["gateway"] == wanted[family]["gateway"],
-                            "CONFLICT: current NM gateway differs from the committed matrix");
-                    }
-                }
+                verify_edited_fields(live, wanted, &row["edited"])?;
             }
         }
         ensure!(!seen.is_empty() && Some(seen.len()) == edited.as_object().map(|v| v.len()),
