@@ -336,7 +336,7 @@ impl Coordinator {
         self.verify_delegated_backend(&expected.baseline,deadline)?;
         self.handover.startup_association_finish(&expected,actor,&input.startup_confirmation_token,&challenge,(observed,before),&self.startup_systemctl)
     }
-    pub(super) fn verify_delegated_backend(&self,baseline:&handover::Baseline,deadline:Instant)->Result<()> {
+    pub(in crate::nm) fn verify_delegated_backend(&self,baseline:&handover::Baseline,deadline:Instant)->Result<()> {
         if baseline.native_transfer.as_ref().is_some_and(|native|native.source_model_sha256.is_some()) {
             let kernel=self.current_kernel_policy(deadline)?;
             ensure!(kernel["sourceKind"]=="nft.imported.confirmed.v1"&&kernel["originalSourceDigest"]==baseline.source_digest&&kernel["originalFirewallDigest"]==baseline.firewall_digest,

@@ -119,6 +119,10 @@ impl Coordinator {
         }
     }
     pub(super) fn set_role_source(&mut self,source:Arc<dyn roles::Source>) {self.role_source=Some(source);}
+    #[cfg(target_os = "linux")]
+    pub(super) fn use_native_startup_profile(&mut self) {
+        self.startup_profile = PathBuf::from(handover::native_startup::PROFILE);
+    }
     fn read_roles(&self,deadline:Instant)->Result<Option<roles::Observation>> {
         if let Some(active)=self.handover.active()? {return Ok(Some(active.baseline.roles));}
         if let Some(source)=&self.role_source {return source.raw(deadline).map(Some);}

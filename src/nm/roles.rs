@@ -273,7 +273,7 @@ impl StartupAssociation {
             && self.agent_instance==roles.agent_instance && self.bridge_epoch==roles.bridge_epoch,
             "CONFLICT: actual Kura JVM/profile/unit or registered startup source differs");Ok(())
     }
-    fn registration(&self)->(uuid::Uuid,u64){(self.agent_instance,self.bridge_epoch)}
+    pub(super) fn registration(&self)->(uuid::Uuid,u64){(self.agent_instance,self.bridge_epoch)}
 }
 
 #[derive(Deserialize)]

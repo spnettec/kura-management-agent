@@ -493,6 +493,14 @@ impl Local {
             Err("CONFLICT")
         }
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn require_native_startup_registration(&self, instance: Uuid, epoch: u64, pid: i32) -> Result<(), &'static str> {
+        if instance != self.instance_id || !self.bridge.read().await.as_ref()
+            .is_some_and(|bridge| bridge.epoch == epoch && bridge.peer_pid == Some(pid)) {
+            return Err("CONFLICT");
+        }
+        Ok(())
+    }
     pub(crate) async fn network_startup_association(&self,params:Value)->Result<crate::nm::roles::StartupAssociation,&'static str> {
         let epoch=self.bridge.read().await.as_ref().ok_or("KURA_UNAVAILABLE")?.epoch;
         let value=self.call_bridge("kura.network.startup.profile",Some(params),false).await?;
@@ -1306,6 +1314,13 @@ impl Local {
         #[cfg(target_os = "linux")]
         if self.native_nm_observer {
             let params = f.params.clone().unwrap_or(Value::Null);
+            if f.method == "network.nm.writer.startup.observe" {
+                if peer != 0 {
+                    return Err("FORBIDDEN".into());
+                }
+                return crate::nm::handover::native_startup::observe(self, params).await
+                    .map_err(|error| crate::network::error_code(&error).into());
+            }
             if f.method == "network.nm.writer.review" {
                 if peer != 0 {
                     return Err("FORBIDDEN".into());

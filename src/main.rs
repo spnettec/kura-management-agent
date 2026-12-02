@@ -132,6 +132,11 @@ async fn run() -> Result<()> {
         println!("{}", nm::handover::observe_native_root_fence(&args[2])?);
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    if args.get(1).map(String::as_str) == Some("native-nm-startup") {
+        println!("{}", nm::handover::native_startup::run(&args[2..]).await?);
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("inspect-retained-state") {
         ensure!(args.len() == 6 && args[2] == "--initialization-id" && args[4] == "--directory",
             "INVALID_ARGUMENT: fixed retained inspection requires original initialization and a Root-created copy");

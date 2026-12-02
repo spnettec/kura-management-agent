@@ -8,6 +8,8 @@ mod fence_reader;
 pub(super) mod root_fence;
 #[cfg(target_os = "linux")]
 pub(crate) mod continuity;
+#[cfg(target_os = "linux")]
+pub(crate) mod native_startup;
 pub(crate) use fence_reader::observe_original as observe_original_root_fence;
 #[cfg(target_os = "linux")]
 pub(crate) use root_fence::publish as publish_root_fence;
