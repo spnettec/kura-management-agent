@@ -23,6 +23,9 @@ const LIMIT: u64 = 1 << 20;
 const PROFILE_ACTION: &str = "profile";
 const CHECKPOINT_ACTION: &str = "checkpoint";
 const FIREWALL_ACTION: &str = "firewall";
+const IPV4_FORWARDING: &str = "/proc/sys/net/ipv4/ip_forward";
+#[cfg(target_os = "linux")]
+const NATIVE_WRITER_IPV4_FORWARDING: &str = "/run/kura-management-nm-writer-ipv4-forwarding";
 
 // A dispatch selector names only a durable intent and its row. The command,
 // payload, connection target and checkpoint identity all come from the current
@@ -164,7 +167,16 @@ impl Coordinator {
         if !self.real.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(!self.fake.lock().unwrap().forwarding_blocked);
         }
-        let value=std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
+        #[cfg(target_os = "linux")]
+        let path = if self.native_loan.is_some() {
+            // The installed writer exposes one read-only sysctl despite ProcSubset=pid.
+            NATIVE_WRITER_IPV4_FORWARDING
+        } else {
+            IPV4_FORWARDING
+        };
+        #[cfg(not(target_os = "linux"))]
+        let path = IPV4_FORWARDING;
+        let value=std::fs::read_to_string(path)
             .context("UNSUPPORTED: IPv4 forwarding state unavailable")?;
         match value.trim() {
             "0"=>Ok(false),"1"=>Ok(true),

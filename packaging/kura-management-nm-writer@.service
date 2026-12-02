@@ -20,6 +20,7 @@ PrivateTmp=yes
 PrivateDevices=yes
 TemporaryFileSystem=/var/lib:ro
 BindReadOnlyPaths=-/var/lib/kura-management-agent
+BindReadOnlyPaths=/proc/sys/net/ipv4/ip_forward:/run/kura-management-nm-writer-ipv4-forwarding
 BindPaths=-/var/lib/kura-management-nm-writer
 ReadWritePaths=-/var/lib/kura-management-nm-writer
 InaccessiblePaths=-/etc/kura-management-agent-runtime -/run/kura-management-agent-runtime
