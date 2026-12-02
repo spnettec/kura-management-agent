@@ -172,6 +172,25 @@ impl Coordinator {
         })();
         Ok(valid.is_ok())
     }
+
+    fn restored_after_rollback(&self, journal: &transaction::Journal, deadline: Instant) -> Result<bool> {
+        // NM can acknowledge a rollback before the device has finished
+        // reactivating its original profile. Repeat only the readback.
+        let settle_by = deadline.min(Instant::now() + Duration::from_secs(3));
+        loop {
+            let readback = self.profile_state(journal, false, deadline);
+            match &readback {
+                Ok(false) => {}
+                Err(error) if error.is::<UnstableObservation>() => {}
+                _ => return readback,
+            }
+            let remaining = settle_by.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return readback;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(100)));
+        }
+    }
     fn nat_observation(&self, deadline: Instant) -> Result<NatObservation> {
         match self.run_nft_until(&["-j","list","table","inet",NAT_TABLE],None,deadline) {
             Ok(text) => Ok(serde_json::from_str::<Value>(&text).ok()
@@ -227,7 +246,7 @@ impl Coordinator {
     pub(super) fn rollback_settle(&self, journal: &mut transaction::Journal, deadline: Instant) -> Result<()> {
         ownership::ensure_baseline(&self.root,journal.nat_before.as_ref().context("CONFLICT: NAT baseline missing")?)?;
         let owner = self.bound_owner(journal,deadline)?;
-        match self.checkpoint_scope(journal,&owner,true,deadline)? {
+        let restored = match self.checkpoint_scope(journal,&owner,true,deadline)? {
             Scope::Unsafe => {self.blocked(journal,"checkpoint-ownership-or-overlap-unproven")?;anyhow::bail!("CONFLICT: safe owned rollback unproven");}
             Scope::Safe => {
                 if journal.rollback_dispatched {anyhow::bail!("OUTCOME_UNKNOWN: original rollback pending; no resend");}
@@ -237,13 +256,19 @@ impl Coordinator {
                 let path = journal.checkpoint_path.as_deref().context("CONFLICT: original checkpoint missing")?;
                 self.mutate(&owner, Mutation::RollbackCheckpoint(path), deadline)
                     .map_err(|_| anyhow::anyhow!("OUTCOME_UNKNOWN: checkpoint rollback response unconfirmed"))?;
+                self.restored_after_rollback(journal, deadline)?
             }
-            Scope::Gone => {journal.state = transaction::State::RollbackRunning;self.save(journal)?;}
-        }
-        if !self.profile_state(journal,false,deadline)? {
+            Scope::Gone => {
+                journal.state = transaction::State::RollbackRunning;
+                self.save(journal)?;
+                self.profile_state(journal, false, deadline)?
+            }
+        };
+        if !restored {
             self.blocked(journal,"rollback-profile-mismatch")?;
             anyhow::bail!("CONFLICT: rollback state not restored");
         }
+        self.bound_owner(journal, deadline)?;
         match self.restore_nat(journal,deadline)? {
             NatRestoration::Ready => self.finish(journal,transaction::State::RolledBack),
             NatRestoration::Pending => anyhow::bail!("OUTCOME_UNKNOWN: original NAT restoration pending; no resend"),

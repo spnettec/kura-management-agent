@@ -98,3 +98,38 @@ fn addresses(settings: &Value, address: &str) -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the original wired rollback fixture, operation and running system bus"]
+fn recover_original_dispatched_wired_rollback() -> Result<()> {
+    let root = PathBuf::from(std::env::var("KURA_NM_WIRED_TEST_ROOT")?);
+    let interface = std::env::var("KURA_NM_WIRED_TEST_INTERFACE")?;
+    let operation = uuid::Uuid::parse_str(&std::env::var("KURA_NM_WIRED_TEST_OPERATION")?)?;
+    ensure!(
+        root.starts_with("/srv") && root.is_dir(),
+        "original fixture root required"
+    );
+    let (contents, _) = crate::durable::read(&root.join("nm/transaction.json"), 1 << 20)?;
+    let journal: transaction::Journal = serde_json::from_slice(&contents)?;
+    ensure!(
+        journal.operation_id == operation
+            && journal.state == transaction::State::RollbackRunning
+            && journal.rollback_dispatched,
+        "original dispatched rollback required"
+    );
+    let wire: Arc<dyn Wire> = Arc::new(Busctl { address: None });
+    let nm = Nm::for_test(
+        json!({"schemaVersion":1,"interfaces":[interface],"writeEnabled":true}),
+        wire,
+        &root,
+    )?;
+    let engine = nm.engine.as_ref().unwrap();
+    assert_eq!(engine.recover()?["state"], "ROLLED_BACK");
+    assert!(transaction::admission(&root)?);
+    assert_eq!(
+        engine.status()?["transaction"]["operationId"],
+        operation.to_string()
+    );
+    eprintln!("Original operation {operation} verified and settled after dispatch");
+    Ok(())
+}

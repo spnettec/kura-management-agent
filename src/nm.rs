@@ -413,6 +413,17 @@ struct BusBinding {
     identity: Identity,
     server_guid: String,
 }
+
+#[derive(Debug)]
+struct UnstableObservation;
+
+impl std::fmt::Display for UnstableObservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CONFLICT: NM device or profile changed during observation")
+    }
+}
+
+impl std::error::Error for UnstableObservation {}
 #[derive(Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct Profile {
@@ -1026,10 +1037,7 @@ impl Nm {
         for name in &self.config.interfaces {
             rechecked.push(self.device(owner, name, deadline)?);
         }
-        ensure!(
-            devices == rechecked,
-            "CONFLICT: NM device or profile changed during observation"
-        );
+        ensure!(devices == rechecked, UnstableObservation);
         ensure!(
             identity == self.identity(deadline)?,
             "CONFLICT: NM bus or owner changed during observation"
