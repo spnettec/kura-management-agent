@@ -47,8 +47,8 @@ def shared_writer(scope, path):
         info = os.fstat(directory)
         if scope == 'runtime':
             user = pwd.getpwnam('kura-management-agent')
-            uid, gid = user.pw_uid, user.pw_gid
-            if uid == 0:
+            uid, gid = user.pw_uid, grp.getgrnam('kura-management').gr_gid
+            if uid == 0 or gid == 0:
                 raise RuntimeError('Expected ordinary Agent identity')
         else:
             uid = gid = 0
@@ -60,7 +60,7 @@ def shared_writer(scope, path):
             fd = os.open(lock.name, os.O_RDONLY | flags, dir_fd=directory)
         except FileNotFoundError:
             if any(exists(path / name) for name in ('nm', 'nm-ownership', 'nm-template', 'firewall')):
-                raise RuntimeError('Missing original NM maintenance lock')
+                raise RuntimeError(f'Missing original {scope} NM maintenance lock')
             if scope == 'writer':
                 gid = grp.getgrnam('kura-management').gr_gid
             # Open as the actual writer, so a concurrent first writer can
@@ -80,7 +80,10 @@ def shared_writer(scope, path):
             if (not stat.S_ISREG(m.st_mode) or stat.S_IMODE(m.st_mode) != 0o600 or m.st_uid != uid
                     or m.st_gid not in groups or m.st_nlink != 1 or m.st_size != 0):
                 raise RuntimeError('Invalid original NM maintenance lock')
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise RuntimeError(f'Original {scope} NM writer is busy') from error
             pin(path, directory)
             pin(lock, fd)
             subprocess.run(['/usr/bin/setpriv', '--no-new-privs', '--clear-groups',
