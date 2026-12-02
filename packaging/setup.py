@@ -617,6 +617,52 @@ class Setup:
                 'fingerprint': manifest['certificateFingerprint'], 'caFingerprint': manifest['caFingerprint'],
                 'bundleSha256': digest}
 
+    def local_bundle_scope(self):
+        fence = self.local_import_fence()
+        return {'scopeSha256': hashlib.sha256(json.dumps(fence, sort_keys=True).encode()).hexdigest(),
+                'stateGid': self.path(STATE).stat().st_gid}
+
+    def local_bundle_review(self):
+        scope = self.local_bundle_scope()
+        bundle = self.local_identity_bundle()
+        settings = self.check()
+        remote = self.path(STATE + '/remote-management.json')
+        enabled = (self.reader_json(self.reader_file(STATE + '/remote-management.json', mode=0o600,
+                    allowed_gids=(0, scope['stateGid'])))['enabled'] if remote.exists() else None)
+        settled = False
+        try:
+            self.guard_firewall_boot_unit()
+            self.guard_transactions()
+            settled = not any(settings.get(name) for name in ('AGENT_GATEWAY_ID',
+                'AGENT_NETWORK_INTERFACES', 'AGENT_NM_CONFIG')) and not any(self.path(name).exists() for name in (
+                    STATE + '/certificate-requests', STATE + '/enrollment', STATE + '/nm/transaction.json',
+                    CONFIG + '/.identity-installed.json'))
+        except (OSError, RuntimeError, ValueError):
+            pass
+
+        def database_files():
+            return {name: self.reader_file(STATE + '/' + name, mode=0o600, limit=64 * 1024 * 1024,
+                        allowed_gids=(0, scope['stateGid'])) for name in ('results.sqlite', 'results.sqlite-wal')
+                    if self.path(STATE + '/' + name).exists()}
+
+        executions = None
+        try:
+            snapshot = database_files()
+            with tempfile.TemporaryDirectory(prefix='kura-legacy-review-') as scratch:
+                for name, raw in snapshot.items():
+                    self.put(Path(scratch) / name, raw)
+                db = quote(str(Path(scratch) / 'results.sqlite'), safe='/')
+                with closing(sqlite3.connect('file:' + db + '?mode=ro', uri=True, timeout=2)) as connection:
+                    counts = dict(connection.execute('SELECT state, count(*) FROM executions GROUP BY state'))
+            if snapshot == database_files():
+                executions = counts
+        except (OSError, RuntimeError, sqlite3.DatabaseError):
+            pass
+        if self.local_bundle_scope() != scope or self.settings() != settings or self.local_identity_bundle() != bundle:
+            raise RuntimeError('Legacy gateway changed during bundle review')
+        return {'scope': scope, 'bundle': bundle, 'remoteEnabled': enabled, 'transactionsSettled': settled,
+                'executions': executions}
+
     def install_bundle(self, manifest, contents, *, bundle_digest=None):
         if manifest['purpose'] != 'identity':
             raise RuntimeError('Identity import requires an identity-purpose bundle; use rotate-bundle')
@@ -2511,6 +2557,8 @@ def main():
         identity.add_argument('--' + name, required=True)
     identity.add_argument('--transfer-signer')
     actions.add_parser('inspect-local-import', help='Read the original import operation and publication state')
+    actions.add_parser('inspect-local-bundle-scope', help='Read the current legacy bundle installation fence')
+    actions.add_parser('review-local-bundle-maintenance', help='Review legacy identity bundle and local writers')
     finish = actions.add_parser('finish-local-import', help='Finish a proven retained-bundle import')
     finish.add_argument('--operation', required=True)
     actions.add_parser('review-local-bundle', help='Read public fields from the retained gateway identity bundle')
@@ -2592,6 +2640,12 @@ def main():
             return
         elif args.action == 'finish-local-import':
             print(json.dumps(setup.finish_local_import(args.operation)))
+            return
+        elif args.action == 'inspect-local-bundle-scope':
+            print(json.dumps(setup.local_bundle_scope()))
+            return
+        elif args.action == 'review-local-bundle-maintenance':
+            print(json.dumps(setup.local_bundle_review()))
             return
         elif args.action == 'review-local-bundle':
             print(json.dumps(setup.local_identity_bundle()))
