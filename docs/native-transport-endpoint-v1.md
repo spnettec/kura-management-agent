@@ -37,3 +37,9 @@ Python 全集 266 selected，264 通过、2 个既有导出夹具排除；包含
 随后由原 GWT 单次开启、HTTP200/`//OK`；原 revision `148047bd-0da7-4b65-86a8-e75893f701ee` 到 `c693589f-03e5-4dc1-be19-56bd87363ea8`，actor `kura-uid:996`。本机与中心均在线，原叶证书 `3681eb86…79f1a`、同网关/generation1，真实心跳 epoch `4b8e3040-33d7-47b6-b8a4-62f160fceaa9`。agent UID/GID997、五 capability 集 0、NNP1；Core 11/13 capabilities、NNP0 仍待办。业务/任务尚为 0。
 
 完整 Root GUI、跨刷新开关 UNKNOWN 原请求留存、受限实际任务、保留业务/续期/TLS/UNKNOWN 的安装升级、typed broker/Core 最小权限和完整发行矩阵仍内部 pending。详细公开记录在 console `docs/reviews/native-first-mtls-review-20261118.md`；目标保持 active。
+
+## 2026-12-03 已有执行历史的换端口
+
+新的原维护意图使用 schema 2，保存由当前配对 Agent 二进制以 native UID、无附加权限检查的原 SQLite/WAL 副本报告。已结算的执行可以保留，存在 RUNNING、UNKNOWN 或其他非终态时，在落盘前拒绝。原号续接在同一安装及代码代再次核对原数据库输入、逻辑库存和身份摘要。原 schema 1 的完成记录与待补全记录继续按其原空库条件处理。公开配置仍按原 15 字段、同主机名及显式端口读取。
+
+实装使用 Debian 13 ARM64、正式 Agent 和 Cockpit。已绑定网关保留三条成功执行及原 CSR、证书、绑定代，实际 gRPC 连接进入新端口。关闭通道后复读原执行库存与中心任务。证据位于同一工作空间的中心仓 `docs/checkpoints/20261201/transport-business-r165/`。
