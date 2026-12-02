@@ -1,0 +1,36 @@
+[Unit]
+Description=Verify the original native writer lock and Kura handover
+PartOf=kura-management-nm-writer.socket
+
+[Service]
+Type=exec
+User=root
+Group=kura-management
+ExecStart=/usr/bin/yofc-management-agent serve-native-nm-writer
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+TemporaryFileSystem=/var/lib:ro
+BindReadOnlyPaths=-/var/lib/kura-management-agent
+InaccessiblePaths=-/etc/kura-management-agent-runtime -/run/kura-management-agent-runtime -/run/dbus/system_bus_socket
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProcSubset=pid
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+TasksMax=12
+MemoryMax=96M
+LimitNOFILE=32
+RuntimeMaxSec=12

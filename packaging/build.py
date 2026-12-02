@@ -57,6 +57,8 @@ def nm_observer_deb(version, destination, source_manifest):
     files = {
         'usr/lib/systemd/system/kura-management-nm-observer.socket': 'kura-management-nm-observer.socket',
         'usr/lib/systemd/system/kura-management-nm-observer@.service': 'kura-management-nm-observer@.service',
+        'usr/lib/systemd/system/kura-management-nm-writer.socket': 'kura-management-nm-writer.socket',
+        'usr/lib/systemd/system/kura-management-nm-writer@.service': 'kura-management-nm-writer@.service',
         'usr/share/doc/kura-management-nm-observer/config.json.example': 'nm-observer.json.example',
     }
     for name, source in files.items():
@@ -74,13 +76,13 @@ Priority: optional
 Maintainer: YOFC Kura maintainers
 Depends: kura-management-agent (= {version}), systemd
 Description: Fixed NetworkManager observation for the native Kura Agent
- The socket is enabled separately after a local administrator selects its interfaces.
+ Observation and native writer review sockets are enabled separately.
 ''')
     for script, command in {
         'postinst': 'systemctl daemon-reload',
         'prerm': 'case "$1" in remove|deconfigure)\n'
-                 '  systemctl stop kura-management-nm-observer.socket\n'
-                 '  systemctl disable kura-management-nm-observer.socket\n'
+                 '  systemctl stop kura-management-nm-observer.socket kura-management-nm-writer.socket\n'
+                 '  systemctl disable kura-management-nm-observer.socket kura-management-nm-writer.socket\n'
                  'esac',
         'postrm': 'systemctl daemon-reload',
     }.items():

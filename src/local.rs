@@ -1274,6 +1274,20 @@ impl Local {
         #[cfg(target_os = "linux")]
         if self.native_nm_observer {
             let params = f.params.clone().unwrap_or(Value::Null);
+            if f.method == "network.nm.writer.review" {
+                if peer != 0 {
+                    return Err("FORBIDDEN".into());
+                }
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                struct Review {
+                    handover_operation_id: Uuid,
+                }
+                let review: Review = serde_json::from_value(params).map_err(|_| "INVALID_ARGUMENT")?;
+                return crate::nm::writer_broker::review(review.handover_operation_id)
+                    .await
+                    .map_err(|error| crate::network::error_code(&error).into());
+            }
             let request = match f.method.as_str() {
                 "network.nm.inspect" => {
                     if !params.is_null() && params != json!({}) {

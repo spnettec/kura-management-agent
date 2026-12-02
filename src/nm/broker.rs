@@ -93,7 +93,7 @@ async fn write(stream: &mut UnixStream, value: &impl Serialize, limit: usize) ->
     Ok(())
 }
 
-fn service_client(pid: i32, uid: u32) -> Result<()> {
+pub(super) fn service_client(pid: i32, uid: u32) -> Result<()> {
     let account = std::ffi::CString::new(runtime_identity::USER)?;
     let passwd = unsafe { libc::getpwnam(account.as_ptr()) };
     ensure!(

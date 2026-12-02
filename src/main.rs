@@ -50,6 +50,11 @@ async fn run() -> Result<()> {
         ensure!(args.len() == 2, "INVALID_ARGUMENT: fixed NM observation service");
         return nm::broker::serve().await;
     }
+    #[cfg(target_os = "linux")]
+    if args.get(1).map(String::as_str) == Some("serve-native-nm-writer") {
+        ensure!(args.len() == 2, "INVALID_ARGUMENT: fixed NM writer service");
+        return nm::writer_broker::serve().await;
+    }
     if args.get(1).map(String::as_str) == Some("observe-original-nm-fence") {
         ensure!(args.len() == 3 && unsafe { libc::geteuid() } == 0,
             "FORBIDDEN: original Root fence observation requires Root and the original operation");

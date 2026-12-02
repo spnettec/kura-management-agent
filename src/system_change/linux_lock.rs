@@ -3,9 +3,33 @@ use std::{
     fs::{File, Metadata},
     io::Read,
     os::{fd::AsRawFd, unix::fs::MetadataExt},
+    path::Path,
 };
 
 const FDINFO_LIMIT: u64 = 16 * 1024;
+
+pub(super) fn require_named(file: &File, expected: &Path, uid: u32) -> Result<()> {
+    let metadata = file.metadata()?;
+    ensure!(
+        uid != 0
+            && metadata.uid() == uid
+            && metadata.is_file()
+            && metadata.nlink() == 1
+            && metadata.mode() & 0o7777 == 0o600,
+        "FORBIDDEN: unsafe original native writer descriptor"
+    );
+    let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+    let require_name = || -> Result<()> {
+        ensure!(
+            std::fs::read_link(&path)? == expected,
+            "CONFLICT: original native writer lock name changed"
+        );
+        Ok(())
+    };
+    require_name()?;
+    require_exclusive(file, &metadata)?;
+    require_name()
+}
 
 /// Kernel evidence belongs to this open file description. An independently
 /// opened descriptor of the same inode cannot prove exclusive ownership from

@@ -147,6 +147,21 @@ impl Guard {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn native_writer_descriptor(&self) -> Result<&File> {
+        self.require_original_exclusive(Path::new(crate::runtime_identity::STATE))?;
+        Ok(&self.file)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn verify_native_writer_descriptor(file: &File, uid: u32) -> Result<()> {
+        linux_lock::require_named(
+            file,
+            &Path::new(crate::runtime_identity::STATE).join("system-change.lock"),
+            uid,
+        )
+    }
+
     #[cfg(not(target_os = "linux"))]
     fn require_exclusive_portable(&self, contender: &File) -> Result<()> {
         let shared = unsafe { libc::flock(contender.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
@@ -402,7 +417,7 @@ mod tests {
             let mut peer = unsafe { UnixStream::from_raw_fd(9) };
             let mut fds = Vec::new();
             let mut marker = [0; 1];
-            let count = crate::enrollment::reader::receive_test_descriptors(
+            let count = crate::enrollment::reader::receive_descriptors(
                 &peer, &mut marker, &mut fds, Instant::now() + Duration::from_secs(3),
             ).unwrap();
             assert_eq!((count, marker, fds.len()), (1, *b"L", 1));

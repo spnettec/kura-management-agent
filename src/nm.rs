@@ -1071,6 +1071,8 @@ impl Nm {
 
 #[cfg(target_os = "linux")]
 pub(crate) mod broker;
+#[cfg(target_os = "linux")]
+pub(crate) mod writer_broker;
 
 #[cfg(test)]
 mod tests;
