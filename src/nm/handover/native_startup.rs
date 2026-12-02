@@ -173,7 +173,7 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
     };
     let id = template::operation(operation)?;
     let method = match phase.as_str() {
-        "original" | "seal" | "stopped-source" | "retire" | "retirement-original" | "retired-inverse-review" | "retired-inverse-prepare" | "retired-inverse-apply" | "retired-inverse-original" => None,
+        "retired-handback-source" | "original" | "seal" | "stopped-source" | "retire" | "retirement-original" | "retired-inverse-review" | "retired-inverse-prepare" | "retired-inverse-apply" | "retired-inverse-original" => None,
         "prepare" => Some("network.nm.ownership.startup.prepare"),
         "verify" => Some("network.nm.ownership.startup.verify"),
         "stop" => Some("network.nm.ownership.startup.stop"),
@@ -184,20 +184,21 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
         _ => anyhow::bail!("INVALID_ARGUMENT: fixed native startup phase required"),
     };
     let inverse_digest = matches!(phase.as_str(), "retired-inverse-prepare" | "retired-inverse-apply");
-    ensure!(rest.len() == usize::from(phase == "seal" || inverse_digest),
+    ensure!(rest.len() == usize::from(phase == "seal" || phase == "retired-handback-source" || inverse_digest),
         "INVALID_ARGUMENT: unexpected native startup arguments");
     let expected = if inverse_digest {
         ensure!(hex(&rest[0], 64), "INVALID_ARGUMENT: expected a reviewed SHA-256");
         Some(rest[0].clone())
     } else { None };
     let phase = phase.clone();
+    let rest_id = rest.first().cloned();
     let request = rest.first().map(PathBuf::from);
     tokio::task::spawn_blocking(move || {
         let approval = Approval::read(matches!(phase.as_str(), "verify" | "stop" | "publish" | "start" | "complete"))?;
         let root = writer_broker::writer_root()?.context("UNSUPPORTED: original native NM writer Root is absent")?;
         let store = Store::new(root);
         {
-            let guard = if inverse_digest {
+            let guard = if inverse_digest || phase == "retired-handback-source" {
                 Guard::acquire_existing_for(root, Subsystem::RetiredInverse, Duration::from_secs(3))?
             } else if phase == "retire" {
                 Guard::acquire_existing_for(root, Subsystem::NmOwnership, Duration::from_secs(3))?
@@ -212,6 +213,17 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
             }
             if phase == "retirement-original" {
                 return store.retirement_original(&journal, &plan);
+            }
+            if phase == "retired-handback-source" {
+                let matrix = template::operation(rest_id.as_deref().context("INVALID_ARGUMENT: original NM transaction required")?)?;
+                let retired = store.retirement_original(&journal, &plan)?;
+                let transfer = plan.baseline.native_transfer.as_ref().context("CONFLICT: original native transfer missing")?;
+                let mut coordinator = Coordinator::observer(broker::open_reviewed_scope()?, root);
+                coordinator.use_native_startup_profile();
+                let source = store.handback_source(root, &retired, transfer, &coordinator, matrix)?;
+                ensure!(retired == store.retirement_original(&journal, &plan)?, "CONFLICT: retirement changed during handback observation");
+                guard.require_original_exclusive(root)?;
+                return Ok(source);
             }
             if phase.starts_with("retired-inverse-") {
                 let retired = store.retirement_original(&journal, &plan)?;

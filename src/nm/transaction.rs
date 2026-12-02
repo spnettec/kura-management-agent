@@ -242,6 +242,32 @@ pub(super) fn load(root: &Path) -> Result<Option<(Journal, bool)>> {
     }
     let j: Journal = serde_json::from_slice(&read_private(&journal)?)?;
     ensure!(
+        private_directory(&dir.join("intents"))?,
+        "CONFLICT: missing NM intent directory"
+    );
+    let intent = read_private(&dir.join("intents").join(format!("{}.json", j.operation_id)))?;
+    validate_intent(&j, &intent)?;
+    if !j.state.terminal() {
+        ensure!(
+            j.terminal_receipt_sha256.is_none(),
+            "CONFLICT: contradictory NM terminal receipt"
+        );
+        return Ok(Some((j, false)));
+    }
+    ensure!(
+        private_directory(&dir.join("receipts"))?,
+        "CONFLICT: missing NM receipt directory"
+    );
+    let bytes = read_private(
+        &dir.join("receipts")
+            .join(format!("{}.json", j.operation_id)),
+    )?;
+    validate_receipt(&j, &bytes)?;
+    Ok(Some((j, true)))
+}
+
+pub(super) fn validate_intent(j: &Journal, intent: &[u8]) -> Result<()> {
+    ensure!(
         j.schema_version == 1
             && !j.operation_id.is_nil()
             && [&j.source_digest, &j.candidate_digest, &j.intent_sha256]
@@ -250,15 +276,10 @@ pub(super) fn load(root: &Path) -> Result<Option<(Journal, bool)>> {
         "CONFLICT: NM transaction identity"
     );
     ensure!(
-        private_directory(&dir.join("intents"))?,
-        "CONFLICT: missing NM intent directory"
-    );
-    let intent = read_private(&dir.join("intents").join(format!("{}.json", j.operation_id)))?;
-    ensure!(
-        crate::durable::hash(&intent) == j.intent_sha256,
+        crate::durable::hash(intent) == j.intent_sha256,
         "CONFLICT: NM intent changed"
     );
-    let i: IntentHeader = serde_json::from_slice(&intent)?;
+    let i: IntentHeader = serde_json::from_slice(intent)?;
     ensure!(
         i.schema_version == 1
             && i.operation_id == j.operation_id
@@ -279,31 +300,21 @@ pub(super) fn load(root: &Path) -> Result<Option<(Journal, bool)>> {
             && target.get("nat") == j.input.as_ref().and_then(|v| v.get("nat")),
             "CONFLICT: NM automatic NAT target changed");
     }
-    if !j.state.terminal() {
-        ensure!(
-            j.terminal_receipt_sha256.is_none(),
-            "CONFLICT: contradictory NM terminal receipt"
-        );
-        return Ok(Some((j, false)));
-    }
+    Ok(())
+}
+
+pub(super) fn validate_receipt(j: &Journal, bytes: &[u8]) -> Result<()> {
+    ensure!(j.state.terminal(), "CONFLICT: terminal NM decision required");
     let receipt_hash = j
         .terminal_receipt_sha256
         .as_deref()
         .filter(|s| hash_shape(s))
         .context("CONFLICT: NM terminal receipt required")?;
     ensure!(
-        private_directory(&dir.join("receipts"))?,
-        "CONFLICT: missing NM receipt directory"
-    );
-    let bytes = read_private(
-        &dir.join("receipts")
-            .join(format!("{}.json", j.operation_id)),
-    )?;
-    ensure!(
-        crate::durable::hash(&bytes) == receipt_hash,
+        crate::durable::hash(bytes) == receipt_hash,
         "CONFLICT: NM terminal receipt changed"
     );
-    let receipt: Receipt = serde_json::from_slice(&bytes)?;
+    let receipt: Receipt = serde_json::from_slice(bytes)?;
     ensure!(
         receipt.schema_version == 1
             && receipt.operation_id == j.operation_id
@@ -313,7 +324,7 @@ pub(super) fn load(root: &Path) -> Result<Option<(Journal, bool)>> {
             && receipt.state == j.state,
         "CONFLICT: NM terminal receipt binding"
     );
-    Ok(Some((j, true)))
+    Ok(())
 }
 
 #[cfg(test)]

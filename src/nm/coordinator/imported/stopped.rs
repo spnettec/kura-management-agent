@@ -172,3 +172,64 @@ impl Coordinator {
         proof.require(snapshot)
     }
 }
+
+#[cfg(target_os = "linux")]
+impl Coordinator {
+    pub(in crate::nm) fn retired_handback_network(
+        &self, transfer: &handover::native::Transfer, expected_epoch: &handover::native::epoch::Epoch,
+        inverse: &Value, journal: &transaction::Journal, action: &Value,
+    ) -> Result<Value> {
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let snapshot = Snapshot::take(&self.root)?;
+        self.require_retirement_children_settled(deadline)?;
+        let check_inverse = |epoch: &handover::native::epoch::Epoch, kernel: &Value| {
+            expected_epoch.require(epoch)?;
+            ensure!(snapshot.retired_readback(transfer, kernel)? == *inverse,
+                "CONFLICT: observed firewall differs from the completed inverse");
+            Ok(())
+        };
+        let (context, ()) = self.imported_stopped_context(&snapshot, deadline, check_inverse)?;
+        ensure!(context.active.baseline.native_transfer.as_ref() == Some(transfer)
+            && journal.delegation_binding.as_ref() == Some(&context.active.binding),
+            "CONFLICT: archived matrix belongs to another native owner");
+        let (source, devices) = self.source.capture(deadline)?;
+        context.active.baseline.validate_current(&self.source.config.interfaces, &devices)?;
+        let input = self.input(journal)?;
+        let edited = edited_surface(&input.changes)?;
+        let rows = action["profiles"].as_array().context("CONFLICT: missing archived profile edits")?;
+        let mut seen = std::collections::BTreeSet::new();
+        for row in rows {
+            let name = row["interface"].as_str().context("CONFLICT: missing archived interface")?;
+            ensure!(seen.insert(name) && edited.get(name) == Some(&row["edited"]),
+                "CONFLICT: archived edits differ from the original matrix");
+            let profile = devices.iter().find(|d| d.interface == name)
+                .and_then(|d| d.active_profile.as_ref()).context("CONFLICT: original active profile absent")?;
+            ensure!(Some(profile.uuid.as_str()) == row["uuid"].as_str() && !profile.unsaved,
+                "CONFLICT: archived profile differs from the current persistent profile");
+            for (live, key) in [(&profile.settings, "settings"), (&profile.applied, "applied")] {
+                let wanted = row.get(key).filter(|v| v.is_object()).context("CONFLICT: missing archived settings")?;
+                self.verify_edited_fields(live, &json!({"settings":wanted}), &row["edited"])
+                    .map_err(|_| anyhow::anyhow!("CONFLICT: current NM fields differ from the committed matrix"))?;
+                // The typed family edit clears its gateway when none was supplied.
+                // Older archives listed the gateway only when a value was written.
+                for family in ["ipv4", "ipv6"] {
+                    if row["edited"].get(family).is_some() {
+                        ensure!(live[family]["gateway"] == wanted[family]["gateway"],
+                            "CONFLICT: current NM gateway differs from the committed matrix");
+                    }
+                }
+            }
+        }
+        ensure!(!seen.is_empty() && Some(seen.len()) == edited.as_object().map(|v| v.len()),
+            "CONFLICT: incomplete archived network edits");
+        self.recheck_stopped_context(&snapshot, &context, deadline, check_inverse)?;
+        ensure!(self.source.snapshot(deadline)?["sourceDigest"] == source["sourceDigest"],
+            "CONFLICT: active NM profiles changed during handback observation");
+        self.require_retirement_children_settled(deadline)?;
+        snapshot.require_current(&self.root)?;
+        Ok(json!({"schemaVersion":1,"state":"RETIRED_HANDBACK_SOURCE_VERIFIED",
+            "operationId":transfer.operation_id,"matrixOperationId":journal.operation_id,
+            "physicalEpoch":expected_epoch,"networkSourceDigest":source["sourceDigest"],
+            "cohortDigest":context.cohort,"runtimeSha256":context.runtime_hash,"ownerGrant":false}))
+    }
+}
