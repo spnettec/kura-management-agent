@@ -44,9 +44,6 @@ pub(crate) fn maintenance_state(root: &Path, root_gid: u32) -> Result<Value> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     };
-    if !present("nm")? && !present("nm-ownership")? && !present("nm-template")? {
-        return Ok(json!({"networkManager":"ABSENT","nmOwnership":"ABSENT"}));
-    }
     let unavailable = || json!({"networkManager":"UNVERIFIED","nmOwnership":"UNVERIFIED"});
     let guard = if present("system-change.lock")? {
         match crate::system_change::Guard::observe_existing_shared_for(root, Duration::from_millis(25)) {

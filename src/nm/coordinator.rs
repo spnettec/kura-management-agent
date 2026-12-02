@@ -3530,6 +3530,29 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn maintenance_checks_the_first_writer_before_any_journal_exists() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = std::env::temp_dir().join(format!("nm-maintenance-{}", uuid::Uuid::new_v4()));
+        crate::durable::directory(&root).unwrap();
+        let read = || super::super::maintenance_state(&root, unsafe { libc::getegid() }).unwrap();
+        let lock = root.join("system-change.lock");
+        let absent = json!({"networkManager":"ABSENT","nmOwnership":"ABSENT"});
+        assert_eq!(read(), absent);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+
+        let writer = crate::system_change::Guard::observe(&root).unwrap();
+        let inode = lock.metadata().unwrap().ino();
+        assert_eq!(read(), json!({"networkManager":"UNVERIFIED","nmOwnership":"UNVERIFIED"}));
+        drop(writer);
+        assert_eq!(read(), absent);
+        assert_eq!(lock.metadata().unwrap().ino(), inode);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn maintenance_uses_the_original_nm_journal_and_terminal_receipt() {
         let mut fixture = Fixture::new(&["eth0"], &[("eth0", 4, 3)]);
         let root = fixture.root.clone();
