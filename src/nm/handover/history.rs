@@ -251,6 +251,10 @@ fn head(root: &Path) -> Result<Option<Generation>> {
     Ok(Some(generation))
 }
 
+pub(crate) fn released_firewall_slot(root: &Path) -> Result<bool> {
+    head(root)?.map_or(Ok(false), |generation| generation.complete())
+}
+
 pub(crate) fn require_settled(root: &Path) -> Result<()> {
     if let Some(current) = head(root)? {
         ensure!(

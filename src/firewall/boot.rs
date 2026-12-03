@@ -510,7 +510,17 @@ fn canonical_root_at(root: &'static Path) -> Result<&'static Path> {
         directory(ancestor, false)?;
     }
     directory(root, true)?;
-    directory(&root.join("firewall"), true)?;
+    let firewall = root.join("firewall");
+    #[cfg(target_os = "linux")]
+    if root == Path::new(crate::nm::writer_broker::STATE)
+        && fs::symlink_metadata(&firewall).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        && crate::nm::handover::history::released_firewall_slot(root)?
+    {
+        // A completed archive has vacated this slot. The ordinary Core gate
+        // independently verifies the archived release and the live arguments.
+        return Ok(root);
+    }
+    directory(&firewall, true)?;
     Ok(root)
 }
 
