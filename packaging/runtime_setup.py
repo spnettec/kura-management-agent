@@ -2426,7 +2426,7 @@ class KuraPeer:
 
     def authority_core(self, original, authorization_sha):
         """Check the exact approved Core for authorities whose scope outlives its code."""
-        current=self.core()
+        bridge=None
         pending=self.source.optional(self.source.PENDING)
         if pending is not None and 'peerTransition' in pending:
             transition=self.source.peer_transition(pending)
@@ -2439,8 +2439,15 @@ class KuraPeer:
             intent=self.source.optional(self.source.record(pending['requestId'],'intent.json'))
             if intent==pending:
                 permitted.append(transition['incoming'])
+                if 'installedCoreLoader' in pending:
+                    update=InstalledCoreLoaderUpdate(self.source)
+                    if update.companion.installed_version('kura-core')==pending['installedCoreLoader']['core']['version']:
+                        update.verify_before(pending)
+                    else:
+                        bridge=update.verify_after(pending)
         else:
             permitted=[self.source.current_peer(original['peer'],authorization_sha)]
+        current=self.core() if bridge is None else self.core(bridge=bridge)
         core_fields={'kuraUid','kuraGid','coreUnitSha256','coreNetworkingDropInSha256',
                      'coreLoaderSha256','javaBridgeMetadataSha256'}
         if self.members()==['kurad']:

@@ -167,6 +167,40 @@ class KuraPeerTests(unittest.TestCase):
         self.assertEqual(self.dispatches, 1)
         self.assert_state_preserved()
 
+    def test_pending_installed_loader_uses_only_the_signed_incoming_core_for_authority(self):
+        self.peer.authorize(self.operation)
+        original, digest = self.peer.original()
+        previous = self.peer.check()
+        source = self.peer.source
+        operation = str(uuid.uuid4())
+        incoming_bytes = b'reviewed successor loader'
+        self.setup.path('/opt/eclipse/kura/bin/gen_config_ini.sh').write_bytes(incoming_bytes)
+        bridge = {**source.bridge(), 'coreLoaderSha256': hashlib.sha256(incoming_bytes).hexdigest(),
+                  'metadataSha256': 'e' * 64}
+        incoming = {**previous, 'coreLoaderSha256': bridge['coreLoaderSha256'],
+                    'javaBridgeMetadataSha256': bridge['metadataSha256']}
+        transition = dict(authorizationId=self.operation, authorizationResultSha256=digest,
+                          previous=previous, incoming=incoming)
+        request = dict(requestId=operation, previousPair=None, peerTransition=transition,
+                       installedCoreLoader={'core': {'version': '6.0.0'}})
+        original_optional = source.optional
+
+        def records(name, mode=0o600):
+            if name in (source.PENDING, source.record(operation, 'intent.json')):
+                return request
+            return original_optional(name, mode)
+
+        with (patch.object(source, 'optional', side_effect=records),
+              patch.object(source, 'peer_transition', return_value=transition),
+              patch.object(native.KuraCompanionUpdate, 'installed_version', return_value='6.0.1'),
+              patch.object(native.InstalledCoreLoaderUpdate, 'verify_after',
+                           side_effect=RuntimeError('Core capture differs')) as verify):
+            with self.assertRaisesRegex(RuntimeError, 'Core capture differs'):
+                self.peer.authority_core(original, digest)
+            verify.side_effect = None
+            verify.return_value = bridge
+            self.assertEqual(self.peer.authority_core(original, digest), self.peer.core(bridge=bridge))
+
     def prepare_deployment_assertion(self):
         machine=b'0'*32+b'\n'
         self.case.case.write('/etc/machine-id',machine)
