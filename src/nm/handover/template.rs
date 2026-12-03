@@ -354,6 +354,19 @@ impl Transfer {
         Ok(json!({"schemaVersion":1,"operationId":id,"templateSha256":m.template_sha256,"chunkIndex":p.chunk_index,
             "state":if j.phase==Phase::Ready {"EXPORTED"} else {"STORED"}}))
     }
+    /// Check that the caller names a retained export before any live source
+    /// is requested. Unpublished cancellation remains recoverable by its ID.
+    #[cfg(target_os = "linux")]
+    pub(in crate::nm) fn require_original_recovery(&self, id: uuid::Uuid, actor: &str) -> Result<()> {
+        if !self.journal().try_exists()? && self.path(id, "cancel.json").try_exists()? {
+            self.cancellable(id, actor)?;
+        } else {
+            let (journal, intent) = self.load()?.context("NOT_FOUND: original template export")?;
+            Self::authorize(&journal, &intent, id, actor)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn recover(&self,id:uuid::Uuid,actor:&str)->Result<Value> {
         if !self.journal().try_exists()? && self.path(id,"cancel.json").try_exists()? {
             let (mut j,_,_)=self.cancellable(id,actor)?;

@@ -85,9 +85,13 @@ impl Guard {
     }
 
     pub(crate) fn acquire_existing_for(root: &Path, caller: Subsystem, timeout: std::time::Duration) -> Result<Self> {
-        let guard = Self::wait_lock(Self::open_existing(root)?, libc::LOCK_EX, timeout)?;
+        let guard = Self::observe_existing_exclusive_for(root, timeout)?;
         Self::admit(root, caller)?;
         Ok(guard)
+    }
+
+    pub(crate) fn observe_existing_exclusive_for(root: &Path, timeout: std::time::Duration) -> Result<Self> {
+        Self::wait_lock(Self::open_existing(root)?, libc::LOCK_EX, timeout)
     }
 
     pub(crate) fn acknowledge_original_firewall_boot(root: &Path) -> Result<Self> {

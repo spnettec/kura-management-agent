@@ -518,9 +518,12 @@ async fn exchange(request: Request) -> Result<Value> {
         Request::Commission { .. } => Duration::from_secs(36),
         _ => IO_TIMEOUT,
     };
+    let original_read = matches!(&request, Request::Commission {
+        command: commissioning::Command::Original { .. }, source: None,
+    });
     let may_write = match &request {
         Request::Execute { command, .. } => command.may_write(),
-        Request::Commission { command, .. } => command.may_write(),
+        Request::Commission { command, .. } => !original_read && command.may_write(),
         Request::Deposit { .. } => true,
         _ => false,
     };
@@ -549,7 +552,12 @@ async fn exchange(request: Request) -> Result<Value> {
     let mut stream = stream.into_std()?;
     stream.set_nonblocking(false)?;
     tokio::task::spawn_blocking(move || {
-        let guard = Guard::acquire(Path::new(runtime_identity::STATE), subsystem)?;
+        let state = Path::new(runtime_identity::STATE);
+        let guard = if original_read {
+            Guard::observe_existing_exclusive_for(state, IO_TIMEOUT)?
+        } else {
+            Guard::acquire(state, subsystem)?
+        };
         stream.set_read_timeout(Some(response_timeout))?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
         let request = frame(&request)?;

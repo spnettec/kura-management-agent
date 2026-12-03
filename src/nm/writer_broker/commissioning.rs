@@ -169,6 +169,20 @@ impl roles::Source for RegisteredSource {
     }
 }
 
+fn observe_original(
+    root: &Path, store: &crate::nm::handover::Store, operation: Uuid, actor: &str,
+) -> Result<Option<Value>> {
+    let _guard = Guard::observe_existing_shared_for(root, Duration::from_secs(2))?;
+    if let Some(archived) = crate::nm::handover::history::original(root, operation)? {
+        return Ok(Some(archived));
+    }
+    if let Some(current) = store.original(operation, actor)? {
+        return Ok(Some(current));
+    }
+    crate::nm::handover::template::Transfer::new(root).require_original_recovery(operation, actor)?;
+    Ok(None)
+}
+
 pub(super) fn worker(
     command: Command,
     source: Option<RegisteredSource>,
@@ -177,6 +191,12 @@ pub(super) fn worker(
 ) -> Result<Value> {
     command.validate()?;
     let root = writer_root()?.context("UNSUPPORTED: provision the native NM writer Root first")?;
+    if let Command::Original { operation_id } = &command
+        && source.is_none()
+    {
+        let store = crate::nm::handover::Store::new(root);
+        return Ok(observe_original(root, &store, *operation_id, ACTOR)?.unwrap_or(Value::Null));
+    }
     let mut coordinator =
         Coordinator::observer(broker::open_reviewed_scope()?, root).with_native_loan(lock, uid)?;
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -253,6 +273,16 @@ pub(crate) async fn commission(local: &crate::local::Local, params: Value) -> Re
     if matches!(command, Command::NativeOriginal { .. }) {
         return exchange(Request::Commission { command, source: None }).await;
     }
+    if let Command::Original { operation_id } = &command {
+        let observed = exchange(Request::Commission {
+            command: Command::Original { operation_id: *operation_id }, source: None,
+        }).await?;
+        // Only a matching retained export without a published plan needs the
+        // current registered source. A missing or foreign ID is already refused.
+        if !observed.is_null() {
+            return Ok(observed);
+        }
+    }
     let mut source = RegisteredSource::read(local).await?;
     if command.requires_drain() {
         let drain = local.network_role_fence().await
@@ -326,6 +356,57 @@ pub(crate) async fn commission(local: &crate::local::Local, params: Value) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_original_lookup_only_needs_live_source_for_the_exact_unpublished_export() {
+        use crate::nm::handover::{Baseline, ProfileBinding, Store, template::Transfer};
+
+        let root = std::env::temp_dir().join(format!("nm-original-lookup-{}", Uuid::new_v4()));
+        drop(Guard::observe(&root).unwrap());
+        let installed = root.join("installed");
+        crate::durable::directory(&installed).unwrap();
+        let store = Store::relocated(&root, installed.join("network-owner-agent"));
+        let operation = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let observation = roles::Observation::new(Uuid::new_v4(), 1, json!({
+            "schemaVersion":1,"pid":roles::PID,"revision":"ordinary",
+            "interfaces":[{"id":"eth0","type":"ETHERNET","ipv4Status":"netIPv4StatusEnabledWAN","natEnabled":null}]
+        })).unwrap();
+        let baseline = Baseline {
+            source_digest: "a".repeat(64),
+            roles: observation,
+            profiles: vec![ProfileBinding { interface: "eth0".into(), profile_uuid: None, origin_cas: None }],
+            firewall_digest: "b".repeat(64),
+            automatic_nat: Value::Null,
+            firewall_source: None,
+            firewall_fence: None,
+            native_transfer: None,
+        };
+
+        let error = observe_original(&root, &store, operation, ACTOR).unwrap_err();
+        assert!(error.to_string().starts_with("NOT_FOUND"));
+        Transfer::new(&root).start(operation, ACTOR.into(), baseline.clone()).unwrap();
+        let export_journal = root.join("nm-template/transaction.json");
+        let before = std::fs::read(&export_journal).unwrap();
+        assert!(observe_original(&root, &store, operation, ACTOR).unwrap().is_none());
+        assert!(observe_original(&root, &store, other, ACTOR).is_err());
+        assert!(observe_original(&root, &store, operation, "other-actor").is_err());
+        assert_eq!(std::fs::read(&export_journal).unwrap(), before);
+
+        let prepared = store.plan(operation, ACTOR.into(), baseline.clone()).unwrap();
+        let token = prepared["confirmationToken"].as_str().unwrap();
+        store.fence(token, ACTOR, || Ok(baseline.clone())).unwrap();
+        store.activate(token, ACTOR, |_| Ok(())).unwrap();
+        let ownership = root.join("nm-ownership/transaction.json");
+        let published = std::fs::read(&ownership).unwrap();
+        let observed = observe_original(&root, &store, operation, ACTOR).unwrap().unwrap();
+        assert_eq!(observed["state"], "COMMITTED");
+        assert_eq!(observed["operationId"], json!(operation));
+        assert_eq!(observed["confirmationToken"], prepared["confirmationToken"]);
+        assert_eq!(std::fs::read(&ownership).unwrap(), published);
+        assert_eq!(std::fs::read(&export_journal).unwrap(), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn commissioning_inputs_cannot_supply_a_role_source_or_export_again() {
