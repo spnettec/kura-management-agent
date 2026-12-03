@@ -622,6 +622,45 @@ impl Coordinator {
         Ok((baseline, nonce))
     }
 
+    #[cfg(target_os = "linux")]
+    fn review_recommission(&self, release: &Value, deadline: Instant) -> Result<Value> {
+        let capture = || {
+            ensure!(self.journal()?.is_none() && self.checkpoints(deadline)?.is_empty(),
+                "CONFLICT: a completed handback with no active NM transaction or checkpoint is required");
+            let source = self.role_source.as_ref().context("UNSUPPORTED: registered ordinary Kura source required")?;
+            let roles = source.raw(deadline)?;
+            let (network, devices) = self.source.capture(deadline)?;
+            let firewall = source.firewall_source(&roles, deadline)?;
+            let origin = source.firewall_origin(&roles, deadline)?
+                .context("UNSUPPORTED: ordinary Kura writer model required for recommission")?;
+            ensure!(firewall == origin.stored(&roles)?,
+                "CONFLICT: ordinary Kura model differs from stored firewall source");
+            let firewall_fence = self.handover.observe_firewall_fence()?;
+            ensure!(firewall_fence.was_absent(), "CONFLICT: a live firewall fence prevents recommission review");
+            let original_nat = original_automatic_nat(&origin, &roles, &devices)?;
+            self.require_forwarding(original_nat.as_ref())?;
+            let native = self.original_native_source(deadline)?;
+            let kernel_sha = handover::native::classify::kernel_digest(&native)?;
+            ensure!(native["nftables"].as_array().is_some_and(|rows|
+                !rows.iter().any(ownership::is_automatic_nat_object)),
+                "CONFLICT: active Agent NAT prevents recommission review");
+            let source_digest = digest(&json!({"domain":"nm.recommission.source.v1",
+                "previousRelease":digest(release)?,"network":network["sourceDigest"],
+                "roles":roles,"firewall":firewall,"ordinaryNat":original_nat,"kernel":kernel_sha}))?;
+            let reviewed = handover::native::factory::Reviewed::new(&source_digest, &origin, &roles, &native)?;
+            Ok::<_, anyhow::Error>(json!({"sourceDigest":reviewed.binding(),"kernelSha256":kernel_sha,
+                "kernelGeneration":native["kernelGeneration"],"networkSourceDigest":network["sourceDigest"],
+                "networkRevision":roles.source_revision(),"nativeSource":reviewed.parameters()}))
+        };
+        let candidate = capture()?;
+        ensure!(capture()? == candidate
+            && self.handover.completed_handback_for_review()?.as_ref() == Some(release),
+            "CONFLICT: released owner or ordinary source changed during review");
+        Ok(json!({"schemaVersion":1,"state":"HANDBACK_RELEASED","operationId":release["operationId"],
+            "releaseReceiptSha256":digest(release)?,"recommissionSource":candidate,
+            "preparationReady":false,"ownerGrant":false,"kernelEffect":false}))
+    }
+
     pub(in crate::nm) fn ownership_status(&self,value:Value)->Result<Value> {
         let input:Status=if value.is_null(){Status::default()}else{serde_json::from_value(value).context("INVALID_ARGUMENT: ownership status fields")?};
         ensure!(!(input.include_preparation_source && input.include_legacy_kernel_source),
@@ -630,6 +669,10 @@ impl Coordinator {
         let mut result=if parent["state"]!="UNMANAGED" {parent} else {Transfer::new(&self.root).status()?};
         if input.include_preparation_source || input.include_legacy_kernel_source {
             let deadline=Instant::now()+Duration::from_secs(60);
+            #[cfg(target_os = "linux")]
+            if let Some(release) = self.handover.completed_handback_for_review()? {
+                return self.review_recommission(&release, deadline);
+            }
             self.handover.ensure_unmanaged()?;
             ensure!(matches!(Transfer::new(&self.root).admission()?,handover::template::Admission::Empty),
                 "OUTCOME_UNKNOWN: original preparation already exists");

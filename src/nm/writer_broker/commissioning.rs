@@ -76,7 +76,7 @@ fn valid_confirmation_token(token: &str) -> bool {
     token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct RegisteredSource {
     roles: roles::Observation,
@@ -273,6 +273,16 @@ pub(crate) async fn commission(local: &crate::local::Local, params: Value) -> Re
         local.require_network_writer_peer(&roles, pid).await
             .map_err(|_| anyhow::anyhow!("OUTCOME_UNKNOWN: Kura registered peer changed after the original fence arm"))?;
         return Ok(armed);
+    }
+    if matches!(&command, Command::Review {}) {
+        let result = exchange(Request::Commission {
+            command, source: Some(Box::new(source.clone())),
+        }).await?;
+        if result["state"] == "HANDBACK_RELEASED" {
+            ensure!(RegisteredSource::read(local).await? == source,
+                "CONFLICT: registered ordinary Kura source changed during recommission review");
+        }
+        return Ok(result);
     }
     let Command::Prepare { operation_id, .. } = &command else {
         return exchange(Request::Commission {

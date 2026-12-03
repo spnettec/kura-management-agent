@@ -21,7 +21,7 @@ enum Kind {
 
 impl Origin {
     #[cfg(target_os = "linux")]
-    pub(super) fn was_absent(&self) -> bool {
+    pub(in crate::nm) fn was_absent(&self) -> bool {
         self.kind == Kind::Absent
     }
 

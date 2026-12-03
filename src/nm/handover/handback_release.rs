@@ -199,6 +199,18 @@ impl Store {
         Ok(plan)
     }
 
+    pub(in crate::nm) fn completed_handback_for_review(&self) -> Result<Option<Value>> {
+        let Some((journal, plan)) = self.load()? else { return Ok(None) };
+        let Some(execution) = self.release_execution(journal.operation_id)? else { return Ok(None) };
+        let retirement = self.retirement_original(&journal, &plan)?;
+        let receipt = execution.completed(self)?
+            .context("OUTCOME_UNKNOWN: finish the original handback before reviewing a new owner")?;
+        let release = self.read_release_plan(journal.operation_id)?;
+        ensure!(release["review"]["retirementSha256"] == retirement["retirementSha256"],
+            "CONFLICT: original handback retirement changed");
+        Ok(Some(receipt))
+    }
+
     pub(super) fn historical_release_fence(&self, journal: &Journal, path: &Path) -> Result<Option<MarkerIdentity>> {
         if !execution::absent(path)? {
             return Ok(None);
