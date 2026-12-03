@@ -150,7 +150,7 @@ class NativeProfileTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'synchronized stopped Main'):
                 peer.peer_loader(digest)
 
-    def test_cold_peer_uses_the_archived_capture_only_for_its_signed_ready_upgrade(self):
+    def test_cold_peer_requires_a_paired_ready_upgrade_across_retirement_and_release(self):
         peer = native.KuraPeer(self.native)
         boot, operation = (str(uuid.uuid4()) for _ in range(2))
         self.write('/proc/sys/kernel/random/boot_id', boot + '\n')
@@ -189,7 +189,7 @@ class NativeProfileTests(unittest.TestCase):
         synchronized = 'MainPID=0\nControlPID=0\nNeedDaemonReload=no\n'
         digest = hashlib.sha256(loader).hexdigest()
         with patch.object(self.setup, 'run', side_effect=dpkg), patch.object(
-                self.setup, 'systemctl', return_value=SimpleNamespace(stdout=synchronized)):
+                self.setup, 'systemctl', return_value=SimpleNamespace(stdout=synchronized)) as systemd:
             with self.assertRaisesRegex(RuntimeError, 'Configured Core required'):
                 peer.peer_loader(digest)
             self.native.starting_daemon = True
@@ -206,6 +206,38 @@ class NativeProfileTests(unittest.TestCase):
             set_phase(ready)
             self.write(path + '/ready.json', json.dumps(dict(ready, tag='b' * 64)), 0o600)
             with self.assertRaisesRegex(RuntimeError, 'Invalid signed Core'):
+                peer.peer_loader(digest)
+            set_phase(ready)
+
+            # The released fence admits a previously granted peer even if Main
+            # was enabled and came up before the daemon on the next boot.
+            self.setup.path(peer.CORE_STATE + '/maintenance.json').unlink()
+            history = peer.CORE_STATE + '/package-history'
+            self.setup.path(history).mkdir(mode=0o700)
+            predecessor = str(uuid.uuid4())
+            initial = dict(schema=1, maintenanceId=predecessor, firstAction='install',
+                           previousMaintenanceId=None, manifestSha256='0' * 64)
+            self.write(f'{history}/{predecessor}.json', json.dumps(initial), 0o600)
+            head = dict(schema=1, maintenanceId=operation, firstAction='upgrade',
+                        previousMaintenanceId=predecessor, manifestSha256=ready['manifestSha256'])
+            self.write(f'{history}/{operation}.json', json.dumps(head), 0o600)
+            systemd.return_value.stdout = synchronized.replace('MainPID=0', 'MainPID=31')
+            self.assertEqual(peer.peer_loader(digest), self.setup.path('/opt/eclipse/kura'))
+            self.native.starting_daemon = False
+            with self.assertRaisesRegex(RuntimeError, 'Configured Core required'):
+                peer.peer_loader(digest)
+            self.native.starting_daemon = True
+            for changes, error in (
+                    ({'previousMaintenanceId': None}, 'one current head'),
+                    ({'manifestSha256': 'f' * 64}, 'READY receipt does not match'),
+                    ({'firstAction': 'remove'}, 'does not describe a released upgrade')):
+                with self.subTest(changes=changes):
+                    self.write(f'{history}/{operation}.json', json.dumps(head | changes), 0o600)
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        peer.peer_loader(digest)
+            self.write(f'{history}/{operation}.json', json.dumps(head), 0o600)
+            systemd.return_value.stdout = synchronized.replace('NeedDaemonReload=no', 'NeedDaemonReload=yes')
+            with self.assertRaisesRegex(RuntimeError, 'synchronized systemd manager'):
                 peer.peer_loader(digest)
 
     def test_new_runtime_and_root_administration_are_separate_without_start_or_data_adoption(self):

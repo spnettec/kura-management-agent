@@ -2015,7 +2015,43 @@ class KuraPeer:
             raise RuntimeError('Invalid signed Core upgrade record')
         return record
 
-    def retired_core_upgrade(self, operation, version, key):
+    def released_core_upgrade(self):
+        path = self.CORE_STATE + '/package-history'
+        directory = self.profile.directory(path, 0, 0, 0o700)
+        records = {}
+        for entry in directory.iterdir():
+            operation = self.source.uuid(entry.stem)
+            if entry.name != operation + '.json':
+                raise RuntimeError('Unexpected record in Core package history')
+            record = self.source.json(path + '/' + entry.name)
+            if (record.get('maintenanceId') != operation or record.get('schema') not in (1, 2)
+                    or 'previousMaintenanceId' not in record):
+                raise RuntimeError('Invalid Core package history record')
+            if record['previousMaintenanceId'] is not None:
+                self.source.uuid(record['previousMaintenanceId'])
+            records[operation] = record
+        parents = {record['previousMaintenanceId'] for record in records.values()}
+        heads = records.keys() - parents
+        if len(heads) != 1:
+            raise RuntimeError('Core package history must have one current head')
+        head, = heads
+        visited = set()
+        current = head
+        while current is not None:
+            if current not in records or current in visited:
+                raise RuntimeError('Interrupted or cyclic Core package history')
+            visited.add(current)
+            current = records[current]['previousMaintenanceId']
+        manifest = records[head].get('manifestSha256')
+        if (visited != records.keys() or records[head].get('firstAction') != 'upgrade'
+                or not isinstance(manifest, str) or re.fullmatch('[0-9a-f]{64}', manifest) is None):
+            raise RuntimeError('Current Core package history does not describe a released upgrade')
+        retired = self.CORE_UPGRADE + '.retired.' + head
+        if any(os.path.lexists(self.legacy.path(name)) for name in (retired, '/var/lib/kura-retained')):
+            raise RuntimeError('A released Core upgrade still has an active recovery copy')
+        return head, manifest
+
+    def retired_core_upgrade(self, operation, version, key, *, manifest=None):
         path = self.CORE_CONFIGURE + '/' + operation
         self.profile.directory(self.CORE_CONFIGURE, 0, 0, 0o700)
         self.profile.directory(path, 0, 0, 0o700)
@@ -2024,6 +2060,7 @@ class KuraPeer:
         if (ready.get('schema') != 1 or ready.get('maintenanceId') != operation or ready.get('phase') != 'ready'
                 or ready.get('packageVersion') != version
                 or ready.get('postinstSha256') != self.profile.asset(self.CORE_POSTINST, mode=0o755)
+                or (manifest is not None and ready.get('manifestSha256') != manifest)
                 or not isinstance(recovery, dict) or set(recovery) != {'mode', 'device', 'inode'}
                 or recovery['mode'] != 'upgrade'):
             raise RuntimeError('Original Core READY receipt does not match this upgrade')
@@ -2039,14 +2076,21 @@ class KuraPeer:
                                                  'install ok half-configured'):
             raise RuntimeError('Configured Core required for local peer authorization')
         self.profile.directory(self.CORE_STATE, 0, 0, 0o700)
-        marker = self.source.json(self.CORE_STATE + '/maintenance.json')
-        operation = self.source.uuid(marker.get('id'))
-        if marker != dict(schema=1, id=operation, state='MAINTENANCE', firstAction='upgrade'):
-            raise RuntimeError('Original Core upgrade fence is required for Agent startup')
         key = self.source.raw(self.CORE_STATE + '/journal.key')
         if len(key) != 32 or not version:
             raise RuntimeError('Core upgrade is missing its original trust material or package version')
-        if os.path.lexists(self.legacy.path(self.CORE_UPGRADE)):
+        marker = self.source.optional(self.CORE_STATE + '/maintenance.json')
+        staged = os.path.lexists(self.legacy.path(self.CORE_UPGRADE))
+        manifest = None
+        if marker is None:
+            if status != 'install ok half-configured' or staged:
+                raise RuntimeError('Original Core upgrade fence is required for Agent startup')
+            operation, manifest = self.released_core_upgrade()
+        else:
+            operation = self.source.uuid(marker.get('id'))
+            if marker != dict(schema=1, id=operation, state='MAINTENANCE', firstAction='upgrade'):
+                raise RuntimeError('Original Core upgrade fence is required for Agent startup')
+        if staged:
             stage = self.profile.directory(self.CORE_UPGRADE, 0, 0, 0o700).stat()
             stage_identity = dict(device=stage.st_dev, inode=stage.st_ino)
             path = self.CORE_UPGRADE + '/.capture.json'
@@ -2054,7 +2098,7 @@ class KuraPeer:
         else:
             if status != 'install ok half-configured':
                 raise RuntimeError('Original Core upgrade copy required before configure')
-            path, stage_identity = self.retired_core_upgrade(operation, version, key)
+            path, stage_identity = self.retired_core_upgrade(operation, version, key, manifest=manifest)
             allowed_versions = ('newVersion',)
         capture = self.signed_core_record(path, key, b'kura-core-preinst-capture-v1\0')
         root = self.legacy.root.stat()
@@ -2067,7 +2111,9 @@ class KuraPeer:
             raise RuntimeError('Original Core upgrade capture does not match this package, Root and boot')
         result = self.legacy.systemctl('show', 'kura.service', '--property=MainPID,ControlPID,NeedDaemonReload')
         fields = {} if result is None else dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
-        if fields != dict(MainPID='0', ControlPID='0', NeedDaemonReload='no'):
+        if fields.get('NeedDaemonReload') != 'no':
+            raise RuntimeError('Core upgrade requires a synchronized systemd manager for Agent startup')
+        if marker is not None and fields != dict(MainPID='0', ControlPID='0', NeedDaemonReload='no'):
             raise RuntimeError('Core upgrade requires the synchronized stopped Main for Agent startup')
 
     def peer_loader(self, expected):
