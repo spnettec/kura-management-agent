@@ -798,6 +798,7 @@ class SourceUpdate:
     RECORDS = V2_ADMIN + '/source-pairs'
     PRERM = '/var/lib/dpkg/info/kura-management-agent.prerm'
     MASK = '/run/systemd/system/' + V2_UNIT
+    INSTALLED_LOADER_MASK = '/etc/systemd/system/' + V2_UNIT
     PINS = {'unitSha256', 'binarySha256', 'sourceManifestSha256'}
     TABLES = {'results', 'imported_remote_originals', 'imported_remote_connection_barriers',
               'imported_remote_connection_confirmations', 'firewall_execution_authorities',
@@ -817,6 +818,7 @@ class SourceUpdate:
     def __init__(self, profile):
         self.profile, self.legacy = profile, profile.legacy
         self.uninstalled_core_loader = False
+        self.installed_core_loader = None
         self.unbound_java_bridge = False
         self.local_kura_peer = False
         self.material_kura_peer = False
@@ -852,19 +854,20 @@ class SourceUpdate:
                 if not os.path.lexists(folder/'result.json'):
                     raise RuntimeError('Lost native maintenance marker; preserve the original source records')
 
-    def mask_path(self):
+    def mask_path(self, *, installed_loader=False):
         # Setup.path intentionally refuses symlinks. Inspect only this fixed
         # runtime mask, with separate strict parent/owner/target checks.
-        return self.legacy.root / self.MASK.lstrip('/')
+        name = self.INSTALLED_LOADER_MASK if installed_loader else self.MASK
+        return self.legacy.root / name.lstrip('/')
 
-    def verify_mask(self):
-        path = self.mask_path(); self.legacy.authorization_parents(path)
+    def verify_mask(self, *, installed_loader=False):
+        path = self.mask_path(installed_loader=installed_loader); self.legacy.authorization_parents(path)
         m = path.lstat()
         if not stat.S_ISLNK(m.st_mode) or m.st_uid != 0 or m.st_gid != 0 or os.readlink(path) != '/dev/null':
             raise RuntimeError('Original native maintenance mask changed')
 
-    def install_mask(self):
-        path = self.mask_path(); self.legacy.authorization_parents(path)
+    def install_mask(self, *, installed_loader=False):
+        path = self.mask_path(installed_loader=installed_loader); self.legacy.authorization_parents(path)
         path.parent.mkdir(parents=True,exist_ok=True)
         os.symlink('/dev/null',path)
         fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
@@ -872,10 +875,10 @@ class SourceUpdate:
         finally:os.close(fd)
         self.legacy.systemctl('daemon-reload')
 
-    def remove_mask(self):
-        path=self.mask_path()
+    def remove_mask(self, *, installed_loader=False):
+        path=self.mask_path(installed_loader=installed_loader)
         if os.path.lexists(path):
-            self.verify_mask(); path.unlink()
+            self.verify_mask(installed_loader=installed_loader); path.unlink()
         fd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
         try:os.fsync(fd)
         finally:os.close(fd)
@@ -968,6 +971,8 @@ class SourceUpdate:
                     [required, required | {'retainedRemoval'},
                      required | {'retainedRemoval','peerTransition','materialTransition'},
                      required | {'loaderTransition'}, required | {'javaBridgeTransition'}, required | {'peerTransition'},
+                     required | {'loaderTransition','installedCoreLoader','peerTransition'},
+                     required | {'loaderTransition','installedCoreLoader','peerTransition','materialTransition'},
                      required | {'peerTransition','companionTransition'},
                      required | {'peerTransition','materialTransition'},
                      required | {'peerTransition','materialTransition','retainedEnrollment'},
@@ -1000,6 +1005,10 @@ class SourceUpdate:
                 if plan is None or removal.successor_source_receipt(ticket, plan) != value:
                     raise RuntimeError('Original retained removal source publication differs')
             intent=self.optional(self.record(operation,'intent.json'))
+            if 'installedCoreLoader' in value or (isinstance(intent,dict) and 'installedCoreLoader' in intent):
+                if (not isinstance(intent,dict) or 'installedCoreLoader' not in intent
+                        or self.source_result(intent, intent['identity'])!=value):
+                    raise RuntimeError('Original installed Core loader maintenance proof changed')
             if 'javaBridgeTransition' in value or (isinstance(intent,dict) and 'javaBridgeTransition' in intent):
                 if (not isinstance(intent,dict) or 'javaBridgeTransition' not in intent
                         or self.source_result(intent, intent['identity'])!=value):
@@ -1247,11 +1256,13 @@ class SourceUpdate:
     def peer_transition(self, value):
         transition=value.get('peerTransition')
         companion='companionTransition' in value
+        installed='installedCoreLoader' in value
         fields={'schemaVersion','profile','requestId','initializationId','nativeIdentitySha256',
                 'controlGid','kuraUid','kuraGid','coreUnitSha256','coreLoaderSha256','javaBridgeMetadataSha256'}
         if (not isinstance(transition,dict) or set(transition)!=
                 {'authorizationId','authorizationResultSha256','previous','incoming'}
-                or 'loaderTransition' in value
+                or ('loaderTransition' in value) != installed
+                or (installed and companion)
                 or not isinstance(transition['authorizationResultSha256'],str)
                 or not re.fullmatch('[0-9a-f]{64}',transition['authorizationResultSha256'])):
             raise RuntimeError('Invalid original local Kura source transition')
@@ -1260,6 +1271,8 @@ class SourceUpdate:
         if isinstance(previous,dict) and previous.get('schemaVersion')==2:
             fields.add('coreNetworkingDropInSha256')
         mutable=({'coreUnitSha256','coreNetworkingDropInSha256'} if companion else {'nativeIdentitySha256'})
+        if installed:
+            mutable |= {'coreLoaderSha256','javaBridgeMetadataSha256'}
         if (not isinstance(previous,dict) or not isinstance(incoming,dict)
                 or set(previous)!=fields or set(incoming)!=fields
                 or any(previous[k]!=incoming[k] for k in fields-mutable)
@@ -1267,10 +1280,12 @@ class SourceUpdate:
                 or previous['initializationId']!=value['initializationId']
                 or previous['nativeIdentitySha256']!=self.digest(self.profile.encode(value['previousIdentity']).encode())
                 or incoming['nativeIdentitySha256']!=self.digest(self.profile.encode(value['identity']).encode())
-                or not companion and previous['nativeIdentitySha256']==incoming['nativeIdentitySha256']):
+                or not (companion or installed) and previous['nativeIdentitySha256']==incoming['nativeIdentitySha256']):
             raise RuntimeError('Local Kura source transition changed original permission scope')
         if companion:
             KuraCompanionUpdate(self).transition(value, previous, incoming)
+        if installed:
+            InstalledCoreLoaderUpdate(self).transition(value, previous, incoming)
         return transition
 
     def current_peer(self, original, authorization_sha):
@@ -1301,9 +1316,10 @@ class SourceUpdate:
 
     def material_transition(self, value):
         transition=value.get('materialTransition')
+        installed='installedCoreLoader' in value
         if (not isinstance(transition,dict) or set(transition)!=
                 {'authorizationId','authorizationResultSha256','previous','incoming'}
-                or 'loaderTransition' in value or 'peerTransition' not in value
+                or ('loaderTransition' in value) != installed or 'peerTransition' not in value
                 or not isinstance(transition['authorizationResultSha256'],str)
                 or not re.fullmatch('[0-9a-f]{64}',transition['authorizationResultSha256'])):
             raise RuntimeError('Invalid original material source transition')
@@ -1320,7 +1336,7 @@ class SourceUpdate:
                     or public['relayGrantSha256']!=self.digest(raw)):
                 raise RuntimeError('Material source transition changed original permission scope')
         if (any(previous[k]!=incoming[k] for k in set(previous)-mutable)
-                or previous['nativeIdentitySha256']==incoming['nativeIdentitySha256']):
+                or not installed and previous['nativeIdentitySha256']==incoming['nativeIdentitySha256']):
             raise RuntimeError('Material source transition changed original permission scope')
         return transition
 
@@ -1356,9 +1372,14 @@ class SourceUpdate:
     def bind_authorities(self, ticket, local_peer, local_material):
         _, authorization_sha = KuraPeer(self.profile).original()
         identity_sha = self.digest(self.profile.encode(ticket['identity']).encode())
+        incoming_peer = {**local_peer, 'nativeIdentitySha256': identity_sha}
+        if 'installedCoreLoader' in ticket:
+            _, bridge = self.loader_transition(ticket)
+            incoming_peer.update(coreLoaderSha256=bridge['coreLoaderSha256'],
+                                 javaBridgeMetadataSha256=bridge['metadataSha256'])
         ticket['peerTransition'] = {
             'authorizationId': local_peer['requestId'], 'authorizationResultSha256': authorization_sha,
-            'previous': local_peer, 'incoming': {**local_peer, 'nativeIdentitySha256': identity_sha}}
+            'previous': local_peer, 'incoming': incoming_peer}
         self.peer_transition(ticket)
         if local_material is not None:
             material = KuraMaterial(self.profile)
@@ -1370,7 +1391,7 @@ class SourceUpdate:
                 'previous': local_material, 'incoming': incoming}
             self.material_transition(ticket)
 
-    def ticket_snapshot(self, ticket, publishing=False):
+    def ticket_snapshot(self, ticket, publishing=False, *, installed_loader_ready=False):
         business=None
         if 'retainedBusiness' in ticket:
             retained=RetainedBusiness.bundle(ticket['retainedBusiness'],ticket)
@@ -1386,12 +1407,19 @@ class SourceUpdate:
         transition=self.peer_transition(ticket)
         peer=KuraPeer(self.profile);original,authorization_sha=peer.original()
         self.profile.stopped('kura.service')
-        context=peer.peer(transition['authorizationId'],ticket['initializationId'])
         allowed=[transition['previous'],transition['incoming']] if publishing else [transition['previous']]
+        context_allowed=allowed
+        if installed_loader_ready:
+            _, bridge = self.loader_transition(ticket)
+            context=peer.peer(transition['authorizationId'],ticket['initializationId'],bridge=bridge)
+            context_allowed=[{**value,'coreLoaderSha256':bridge['coreLoaderSha256'],
+                              'javaBridgeMetadataSha256':bridge['metadataSha256']} for value in allowed]
+        else:
+            context=peer.peer(transition['authorizationId'],ticket['initializationId'])
         if (authorization_sha!=transition['authorizationResultSha256']
                 or original['requestId']!=transition['authorizationId']
                 or self.optional(KuraPeer.PUBLIC,0o644) not in allowed
-                or context not in allowed or peer.members()!=['kurad']
+                or context not in context_allowed or peer.members()!=['kurad']
                   or self.digest(self.raw(peer.ENV))!=KuraRemoteSwitch(self.profile).expected_env_sha(original)):
             raise RuntimeError('Original local Kura authority changed during source maintenance')
         if companion:
@@ -1694,13 +1722,14 @@ class SourceUpdate:
                         or any(old[key] != new[key] for key in old.keys() - {'sha256', 'version'})):
                     raise RuntimeError('Unbound Java bridge update requires the same Core loader and bridge contract')
             else:
-                if (not self.uninstalled_core_loader or old==new or
+                if (not (self.uninstalled_core_loader or self.installed_core_loader) or old==new or
                         {k:v for k,v in old.items() if k!='coreLoaderSha256'}!=
                         {k:v for k,v in new.items() if k!='coreLoaderSha256'}):
                     raise RuntimeError('A Java/Core cohort change requires its separate native maintenance flow')
-                self.core_absent()
-        elif self.uninstalled_core_loader:
-            raise RuntimeError('The uninstalled Core loader action requires an actual loader transition')
+                if self.uninstalled_core_loader:
+                    self.core_absent()
+        elif self.uninstalled_core_loader or self.installed_core_loader:
+            raise RuntimeError('Core loader maintenance requires an actual loader transition')
         elif self.unbound_java_bridge:
             raise RuntimeError('The unbound Java bridge action requires an actual adapter transition')
         for script in ['preinst','postinst','prerm','postrm']:
@@ -1732,16 +1761,22 @@ class SourceUpdate:
 
     def prepare(self, operation, package, expected):
         self.uuid(operation)
+        joint = InstalledCoreLoaderUpdate(self) if self.installed_core_loader else None
         if os.path.lexists(self.legacy.path(self.PENDING)):
             pending=self.json(self.PENDING)
             if pending.get('requestId')!=operation:
                 raise RuntimeError('Retain the original native maintenance UUID')
             if pending.get('packageSha256') != expected:
                 raise RuntimeError('Original native maintenance package differs')
+            if joint:
+                joint.check_request(pending, self.installed_core_loader[1])
             return self.status(operation)
         if os.path.lexists(self.legacy.path(self.record(operation,'intent.json'))):
-            if self.json(self.record(operation,'intent.json')).get('packageSha256') != expected:
+            original = self.json(self.record(operation,'intent.json'))
+            if original.get('packageSha256') != expected:
                 raise RuntimeError('Original native maintenance package differs')
+            if joint:
+                joint.check_request(original, self.installed_core_loader[1])
             return self.status(operation)
         self.profile.check()
         previous = self.profile.descriptor()
@@ -1784,7 +1819,7 @@ class SourceUpdate:
                 previous['binarySha256'], bridge['jarSha256']))
         pair, prerm = reviewed if reviewed is not None else self.candidate(package, expected)
         incoming_bridge=getattr(self,'incoming_bridge',bridge)
-        if all(previous[key] == pair[key] for key in self.PINS):
+        if not joint and all(previous[key] == pair[key] for key in self.PINS):
             raise RuntimeError('The same native source cohort is not a new update')
         folder = self.record(operation,'intent.json').rsplit('/',1)[0]
         if os.path.lexists(self.legacy.path(folder)):
@@ -1807,6 +1842,10 @@ class SourceUpdate:
             else:
                 ticket['loaderTransition']={'previous':bridge,'incoming':incoming_bridge}
                 self.loader_transition(ticket)
+        if joint:
+            if local_peer is None or 'loaderTransition' not in ticket:
+                raise RuntimeError('Installed Core loader maintenance requires the original paired Kura peer and changed loader')
+            ticket['installedCoreLoader'] = joint.prepare(ticket, self.installed_core_loader)
         if local_peer is not None:
             self.bind_authorities(ticket,local_peer,local_material)
         if business is not None:
@@ -1817,7 +1856,12 @@ class SourceUpdate:
         # record. Every interruption blocks a new ID as well as startup.
         with self.package_locks():
             self.profile.check()
-            if 'loaderTransition' in ticket: self.core_absent()
+            if joint:
+                joint.verify_before(ticket)
+                if any(os.path.lexists(self.mask_path(installed_loader=mode)) for mode in (False, True)):
+                    raise RuntimeError('Preserve the existing native Agent service override')
+            elif 'loaderTransition' in ticket:
+                self.core_absent()
             if 'javaBridgeTransition' in ticket: self.verify_bridge_core(ticket)
             if (self.profile.descriptor()!=previous or self.ticket_snapshot(ticket)!=snapshot
                     or self.optional(self.CURRENT)!=ticket['previousPair']
@@ -1829,7 +1873,7 @@ class SourceUpdate:
             self.immutable(self.record(operation,'previous.prerm'),previous_prerm)
             self.immutable(self.record(operation,'incoming.prerm'),prerm)
             self.immutable(self.record(operation,'intent.json'),self.profile.encode(ticket))
-            self.install_mask()
+            self.install_mask(installed_loader=bool(joint))
             # Exact previous code is retained. This reviewed bootstrap is necessary
             # for the first candidate whose old prerm refused every retained profile.
             self.replace(self.PRERM,prerm,0o755)
@@ -1840,7 +1884,10 @@ class SourceUpdate:
         if 'companionTransition' in ticket:
             raise RuntimeError('Original companion maintenance does not authorize changes to the Native Agent package')
         if 'retainedBusiness' in ticket:self.namespace(ticket['initializationId'])
-        if 'loaderTransition' in ticket:
+        installed_loader_ready = 'installedCoreLoader' in ticket
+        if installed_loader_ready:
+            InstalledCoreLoaderUpdate(self).verify_after(ticket)
+        elif 'loaderTransition' in ticket:
             self.loader_transition(ticket); self.core_absent()
         if 'javaBridgeTransition' in ticket:
             self.verify_bridge_core(ticket)
@@ -1849,9 +1896,10 @@ class SourceUpdate:
         if target_version is not None and ticket['packageVersion']!=target_version:
             raise RuntimeError('Incoming native package version differs from original maintenance')
         actual = self.legacy.reader_json(self.raw(V2_IDENTITY,0o644))
-        self.verify_mask()
+        self.verify_mask(installed_loader=installed_loader_ready)
         if (actual != ticket['previousIdentity'] or self.profile.descriptor() != actual
-                  or self.ticket_snapshot(ticket) != ticket['state'] or self.optional(self.CURRENT) != ticket['previousPair']
+                  or self.ticket_snapshot(ticket, installed_loader_ready=installed_loader_ready) != ticket['state']
+                  or self.optional(self.CURRENT) != ticket['previousPair']
                 or self.bridge()!=ticket['bridge']
                 or self.digest(self.raw(self.PRERM,0o755)) != ticket['prermSha256']):
             raise RuntimeError('Original native source maintenance input changed')
@@ -1870,12 +1918,16 @@ class SourceUpdate:
             raise RuntimeError('Original native source intent differs from its pending publication')
         descriptor = self.profile.descriptor()
         incoming_bridge=ticket['bridge']
-        if 'loaderTransition' in ticket:
+        installed_loader_ready = 'installedCoreLoader' in ticket
+        if installed_loader_ready:
+            incoming_bridge = InstalledCoreLoaderUpdate(self).verify_after(ticket)
+        elif 'loaderTransition' in ticket:
             _,incoming_bridge=self.loader_transition(ticket); self.core_absent()
         if 'javaBridgeTransition' in ticket:
             incoming_bridge = self.verify_bridge_core(ticket)
         if ({key:descriptor[key] for key in self.PINS} != expected or descriptor != ticket['identity']
-                or self.ticket_snapshot(ticket,publishing=True) != ticket['state'] or self.bridge()!=incoming_bridge
+                or self.ticket_snapshot(ticket,publishing=True,installed_loader_ready=installed_loader_ready) != ticket['state']
+                or self.bridge()!=incoming_bridge
                 or self.optional(self.record(operation,'admitted.json'))!=
                    {'schemaVersion':1,'requestId':operation,'incomingPair':expected}):
             raise RuntimeError('Native source update cannot publish changed authority or state')
@@ -1886,7 +1938,7 @@ class SourceUpdate:
             'initializationReceiptSha256':ticket['initializationReceiptSha256'],'previousPair':ticket['previousPair'],
             'previousIdentity':ticket['previousIdentity'],'identity':descriptor,'packageSha256':ticket['packageSha256'],
             'stateFingerprintSha256':self.digest(self.profile.encode(ticket['state']).encode()),'unitStarted':False}
-        for key in ('loaderTransition','javaBridgeTransition','peerTransition','materialTransition','retainedEnrollment',
+        for key in ('loaderTransition','installedCoreLoader','javaBridgeTransition','peerTransition','materialTransition','retainedEnrollment',
                     'retainedBusiness','companionTransition'):
             if key in ticket:
                 result[key]=ticket[key]
@@ -1917,7 +1969,7 @@ class SourceUpdate:
             if self.optional(material.PUBLIC,0o644)!=incoming:
                 self.replace(material.PUBLIC,self.profile.encode(incoming).encode(),0o644)
         if 'companionTransition' not in ticket:
-            self.remove_mask()
+            self.remove_mask(installed_loader='installedCoreLoader' in ticket)
         self.legacy.path(self.PENDING).unlink()
         fd=os.open(self.legacy.path(V2_ADMIN),os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
         try:os.fsync(fd)
@@ -2330,8 +2382,8 @@ class KuraPeer:
                 'coreLoaderSha256':bridge['coreLoaderSha256'],
                 'javaBridgeMetadataSha256':bridge['metadataSha256']}
 
-    def peer(self, operation, initialization):
-        core=self.core()
+    def peer(self, operation, initialization, *, bridge=None):
+        core=self.core() if bridge is None else self.core(bridge=bridge)
         paired='coreNetworkingDropInSha256' in core
         return {'schemaVersion':2 if paired else 1,'profile':'local-kura-v2' if paired else 'local-kura-v1','requestId':operation,
                 'initializationId':initialization,'nativeIdentitySha256':self.source.digest(self.source.raw(V2_IDENTITY,0o644)),
@@ -2918,6 +2970,113 @@ class KuraCompanionUpdate:
         if current!=transition['incoming'] or observed!=expected:
             raise RuntimeError('Installed companions or retained state differ from the original approved pair')
         return source.publish_source_result(ticket,ticket['identity'])
+
+
+class InstalledCoreLoaderUpdate:
+    """Carry the original peer through an exact Core-first loader update."""
+
+    def __init__(self, source):
+        self.source = source
+        self.profile = source.profile
+        self.companion = KuraCompanionUpdate(source)
+        self.peer = KuraPeer(self.profile)
+
+    def prepare(self, ticket, core_archive):
+        old, new = self.source.loader_transition(ticket)
+        core = self.source.stopped_bridge_core(old['coreLoaderSha256'])
+        package, files = self.companion.candidate('kura-core', *core_archive)
+        previous_agent = self.companion.installed_version('kura-management-agent')
+        self.companion.command('/usr/bin/dpkg', '--compare-versions', ticket['packageVersion'], 'gt', previous_agent)
+        if (not files['preservesData'] or files['home'] != Path(core['home']).name
+                or self.source.digest(files['unit']) != core['unitSha256']
+                or self.source.digest(files['loader']) != new['coreLoaderSha256']):
+            raise RuntimeError('Reviewed Core must keep its Main and data layout and provide the incoming loader')
+        return {'core': core, 'package': package,
+                'keySha256': self.profile.asset(self.companion.KEY, 0o400, 32),
+                'journalKeySha256': self.source.digest(self.journal_key())}
+
+    def check_request(self, ticket, expected):
+        self.source.peer_transition(ticket)
+        proof = ticket.get('installedCoreLoader', {})
+        if proof.get('package', {}).get('sha256') != expected or proof['core']['root'] != self.companion.root():
+            raise RuntimeError('Retain the original installed Core loader maintenance Root and archive')
+
+    def transition(self, ticket, previous, incoming):
+        old, new = self.source.loader_transition(ticket)
+        proof = ticket['installedCoreLoader']
+        if (not isinstance(proof, dict) or proof.keys() != {'core','package','keySha256','journalKeySha256'}
+                or any(not self.companion.hash(proof[key]) for key in ('keySha256','journalKeySha256'))):
+            raise RuntimeError('Invalid installed Core loader maintenance proof')
+        core, package = proof['core'], proof['package']
+        if (not isinstance(core, dict) or core.keys() != {'root','version','home','unitSha256','lastStarted'}
+                or not isinstance(core['root'], dict) or core['root'].keys() != {'device','inode','boot'}
+                or any(type(core['root'][key]) is not int or core['root'][key] < 1 for key in ('device','inode'))
+                or not isinstance(core['home'], str) or not re.fullmatch(r'/opt/eclipse/kura_[A-Za-z0-9.+~_-]+_linux', core['home'])
+                or type(core['lastStarted']) is not int or core['lastStarted'] < 0
+                or core['unitSha256'] != previous['coreUnitSha256'] or not self.companion.hash(core['unitSha256'])
+                or not isinstance(package, dict) or package.keys() != {'sha256','previousVersion','version','controls'}
+                or not self.companion.hash(package['sha256']) or package['previousVersion'] != core['version']
+                or package['previousVersion'] == package['version']
+                or any(not isinstance(package[key], str) or not re.fullmatch(r'[0-9][A-Za-z0-9.+:~\-]*', package[key])
+                       for key in ('previousVersion','version'))
+                or not isinstance(package['controls'], dict) or package['controls'].keys() != set(self.companion.CONTROLS)
+                or any(not self.companion.hash(value) for value in package['controls'].values())
+                or any(peer['coreLoaderSha256'] != bridge['coreLoaderSha256']
+                       or peer['javaBridgeMetadataSha256'] != bridge['metadataSha256']
+                       for peer, bridge in ((previous, old), (incoming, new)))):
+            raise RuntimeError('Invalid pinned Core loader, peer or package transition')
+        self.source.uuid(core['root']['boot'])
+
+    def journal_key(self):
+        key = self.source.raw(self.peer.CORE_STATE + '/journal.key')
+        if len(key) != 32:
+            raise RuntimeError('Original Core upgrade journal key required')
+        return key
+
+    def verify_keys(self, proof):
+        key = self.journal_key()
+        if (self.source.digest(key) != proof['journalKeySha256']
+                or self.profile.asset(self.companion.KEY, 0o400, 32) != proof['keySha256']):
+            raise RuntimeError('Original installed Core maintenance keys changed')
+        return key
+
+    def verify_before(self, ticket):
+        self.source.peer_transition(ticket)
+        proof = ticket['installedCoreLoader']
+        old, _ = self.source.loader_transition(ticket)
+        if self.source.stopped_bridge_core(old['coreLoaderSha256']) != proof['core']:
+            raise RuntimeError('Original stopped Core changed before loader maintenance')
+        self.verify_keys(proof)
+
+    def verify_after(self, ticket):
+        self.source.peer_transition(ticket)
+        _, new = self.source.loader_transition(ticket)
+        proof = ticket['installedCoreLoader']
+        core, package = proof['core'], proof['package']
+        current = self.source.stopped_bridge_core(new['coreLoaderSha256'])
+        if (current['version'] != package['version'] or current['lastStarted'] > core['lastStarted']
+                or any(current[key] != core[key] for key in ('root','home','unitSha256'))):
+            raise RuntimeError('Configure the original reviewed Core release before installing its Agent')
+        key = self.verify_keys(proof)
+        for action, expected in package['controls'].items():
+            if self.profile.asset('/var/lib/dpkg/info/kura-core.' + action, 0o755, 2*1024*1024) != expected:
+                raise RuntimeError('Installed Core maintainer differs from the original reviewed archive')
+        operation, manifest = self.peer.released_core_upgrade()
+        capture_path, stage = self.peer.retired_core_upgrade(operation, package['version'], key, manifest=manifest)
+        capture = self.peer.signed_core_record(capture_path, key, b'kura-core-preinst-capture-v1\0')
+        root = core['root']
+        expected_capture = dict(schema=2, maintenanceId=operation, bootId=root['boot'], stage=stage,
+                                root={key:root[key] for key in ('device','inode')},
+                                oldVersion=package['previousVersion'], newVersion=package['version'])
+        if any(capture.get(field) != value for field, value in expected_capture.items()):
+            raise RuntimeError('Original signed Core capture differs from loader maintenance')
+        prefix = self.peer.CORE_CONFIGURE + '/' + operation + '/'
+        domain = b'kura-core-postinst-v1\0'
+        ready = self.peer.signed_core_record(prefix + 'ready.json', key, domain)
+        for phase in ('brokers-resumed','configured'):
+            if self.peer.signed_core_record(prefix + phase + '.json', key, domain) != {**ready, 'phase':phase}:
+                raise RuntimeError('Original Core configuration has not completed')
+        return new
 
 
 class KuraMaterial:
@@ -5250,6 +5409,9 @@ def main():
     loader_update.add_argument('--request-id', required=True)
     loader_update.add_argument('--package', required=True)
     loader_update.add_argument('--sha256', required=True)
+    installed_loader = actions.add_parser('prepare-installed-core-loader-update')
+    for name in ('request-id','package','sha256','core-package','core-sha256'):
+        installed_loader.add_argument('--'+name, required=True)
     bridge_update = actions.add_parser('prepare-unbound-java-bridge-update')
     bridge_update.add_argument('--request-id', required=True)
     bridge_update.add_argument('--package', required=True)
@@ -5270,7 +5432,7 @@ def main():
     business_update.add_argument('--request-id',required=True)
     business_update.add_argument('--package',required=True)
     business_update.add_argument('--sha256',required=True)
-    for command in [update,loader_update,bridge_update,local_update,material_update,enrolled_update,business_update]:
+    for command in [update,loader_update,installed_loader,bridge_update,local_update,material_update,enrolled_update,business_update]:
         command.add_argument('--initialization-id',required=True)
     companion_update = actions.add_parser('prepare-kura-companion-update')
     companion_update.add_argument('--request-id',required=True)
@@ -5381,6 +5543,13 @@ def main():
                 (args.core_package,args.core_sha256),(args.networking_package,args.networking_sha256),
                 args.preserve_material_authorization,args.preserve_enrollment,
                 remote_switch_authorization=args.preserve_remote_switch_authorization)))
+        elif args.action == 'prepare-installed-core-loader-update':
+            source=SourceUpdate(setup)
+            source.namespace(args.initialization_id)
+            source.installed_core_loader=(args.core_package,args.core_sha256)
+            source.material_kura_peer=KuraMaterial(setup).present()
+            source.local_kura_peer=not source.material_kura_peer
+            print(json.dumps(source.prepare(args.request_id, args.package, args.sha256)))
         elif args.action in ['prepare-source-update','prepare-uninstalled-core-loader-update','prepare-unbound-java-bridge-update',
                              'prepare-local-kura-source-update','prepare-material-kura-source-update',
                              'prepare-enrolled-material-kura-source-update',
