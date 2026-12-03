@@ -1933,6 +1933,8 @@ class KuraPeer:
     NETWORKING_DROP_IN='/usr/lib/systemd/system/kura.service.d/kura-networking.conf'
     GENERATION_DROP_IN='/etc/systemd/system/kura.service.d/40-kura-key-generations.conf'
     NM_STARTUP_DROP_IN='/etc/systemd/system/kura.service.d/60-kura-nm-startup.conf'
+    DEPLOYMENT_ASSERTION='/run/systemd/generator.early/kura.service.d/90-kura-deployment-maintenance.conf'
+    DEPLOYMENT_TRANSITION='/opt/eclipse/kura-deployment-main-gate/transition.json'
     NM_STARTUP_TEMPLATE='/usr/share/kura-management-agent/kura-nm-startup.conf'
     NM_STARTUP_TEMPLATE_SHA256='c60c93b40ef3df85c0e4a6977892b6740f706d8f152d4269f3c9c0c55212edd3'
     NM_STARTUP_ARGUMENTS='/etc/kura-startup/nm-owner.jvm.args'
@@ -2057,6 +2059,34 @@ class KuraPeer:
                 or sorted(unset) != ['JAVA_TOOL_OPTIONS','JDK_JAVA_OPTIONS','_JAVA_OPTIONS']):
             raise RuntimeError('Core NM startup drop-in requires the synchronized systemd argument wiring')
 
+    def deployment_assertion(self):
+        # Deployment can fence Main across a cold package interruption. A
+        # restrictive assertion can coexist with the original local peer.
+        digest = self.source.digest(b'[Unit]\nAssertPathExists=!/\n')
+        if self.profile.asset(self.DEPLOYMENT_ASSERTION, maximum=64) != digest:
+            raise RuntimeError('Core Deployment maintenance assertion has unexpected content')
+        record = self.source.json(self.DEPLOYMENT_TRANSITION)
+        root = self.legacy.root.stat()
+        machine = self.profile.asset('/etc/machine-id', maximum=64, alternate_layout=(0, 0o444))
+        if (record.get('root') != f'{root.st_dev}:{root.st_ino}:{machine}'
+                or record.get('action') not in ('remove', 'replace', 'deconfigure')):
+            raise RuntimeError('Core Deployment maintenance assertion lacks its original Root transition')
+        properties = 'NeedDaemonReload,ActiveState,MainPID,ControlPID'
+        effective = self.legacy.systemctl('show', 'kura.service', '--property=' + properties)
+        fields = {} if effective is None else dict(line.split('=', 1) for line in effective.stdout.splitlines() if '=' in line)
+        if fields.get('ActiveState') not in ('inactive', 'failed') or any(
+                fields.get(key) != value for key, value in
+                (('NeedDaemonReload', 'no'), ('MainPID', '0'), ('ControlPID', '0'))):
+            raise RuntimeError('Core Deployment maintenance assertion requires a synchronized stopped Main')
+        result = self.legacy.run(['/usr/bin/busctl', '--system', '--json=short', 'get-property',
+                                  'org.freedesktop.systemd1', '/org/freedesktop/systemd1/unit/kura_2eservice',
+                                  'org.freedesktop.systemd1.Unit', 'Asserts'], check=True, capture_output=True,
+                                 text=True, timeout=10, env={'PATH':'/usr/bin:/bin','LC_ALL':'C'})
+        value = json.loads(result.stdout)
+        if value.get('type') != 'a(sbbsi)' or not any(
+                item[:4] == ['AssertPathExists', False, True, '/'] for item in value.get('data', [])):
+            raise RuntimeError('Core Deployment maintenance assertion is not enforced by systemd')
+
     def core(self, descriptor=None, bridge=None):
         if descriptor is None:
             descriptor = self.profile.descriptor()
@@ -2075,7 +2105,8 @@ class KuraPeer:
         result=self.legacy.systemctl('show','kura.service','--property=LoadState,FragmentPath,DropInPaths,User,Group')
         fields={} if result is None else dict(line.split('=',1) for line in result.stdout.splitlines() if '=' in line)
         drop_ins = reviewed_dropins(fields.pop('DropInPaths', ''))
-        expected = {path for path in (self.NETWORKING_DROP_IN, self.GENERATION_DROP_IN, self.NM_STARTUP_DROP_IN)
+        expected = {path for path in (self.NETWORKING_DROP_IN, self.GENERATION_DROP_IN, self.NM_STARTUP_DROP_IN,
+                                      self.DEPLOYMENT_ASSERTION)
                     if os.path.lexists(self.legacy.path(path))}
         if (fields!={'LoadState':'loaded','FragmentPath':self.CORE_UNIT,'User':'kurad','Group':'kurad'}
                 or len(drop_ins) != len(expected) or set(drop_ins) != expected):
@@ -2088,6 +2119,8 @@ class KuraPeer:
             self.generation_drop_in(core_home)
         if self.NM_STARTUP_DROP_IN in expected:
             self.nm_startup_drop_in()
+        if self.DEPLOYMENT_ASSERTION in expected:
+            self.deployment_assertion()
         networking=({'coreNetworkingDropInSha256':self.networking_drop_in(core_sha,core_home)}
                     if self.NETWORKING_DROP_IN in expected else {})
         return {'kuraUid':account.pw_uid,'kuraGid':group.gr_gid,

@@ -31,6 +31,8 @@ class KuraPeerTests(unittest.TestCase):
         self.core_fields={'LoadState':'loaded','FragmentPath':native.KuraPeer.CORE_UNIT,
                           'DropInPaths':'','User':'kurad','Group':'kurad'}
         self.capability_fields={}
+        self.deployment_fields={'NeedDaemonReload':'no','ActiveState':'inactive','MainPID':'0','ControlPID':'0'}
+        self.deployment_asserts={'type':'a(sbbsi)','data':[['AssertPathExists',False,True,'/',0]]}
         self.networking_owner='kura-networking'
         self.setup.systemctl=self.systemctl
         self.real_run=self.setup.run;self.setup.run=self.run_boundary
@@ -47,6 +49,8 @@ class KuraPeerTests(unittest.TestCase):
         if args[:2]==('show','kura.service'):
             if 'LoadState' in args[-1]:
                 fields=self.core_fields
+            elif 'ControlPID' in args[-1]:
+                fields=self.deployment_fields
             elif 'NeedDaemonReload' in args[-1]:
                 fields=self.capability_fields
             else:
@@ -55,6 +59,9 @@ class KuraPeerTests(unittest.TestCase):
         return None
 
     def run_boundary(self,argv,**kwargs):
+        if argv[0]=='/usr/bin/busctl':
+            self.assertEqual(argv[-1], 'Asserts')
+            return subprocess.CompletedProcess(argv,0,stdout=json.dumps(self.deployment_asserts),stderr='')
         if argv[0]=='/usr/bin/dpkg-query':
             output=self.networking_owner+': '+argv[2] if argv[1]=='-S' else 'installed'
             return subprocess.CompletedProcess(argv,0,stdout=output,stderr='')
@@ -123,6 +130,49 @@ class KuraPeerTests(unittest.TestCase):
         self.assertEqual((result['state'],result['currentReadiness']),('APPLIED','READY'))
         self.assertEqual(self.peer.check()['coreNetworkingDropInSha256'],native.KuraPeer.NETWORKING_DROP_IN_SHA256)
         self.capability_fields['AmbientCapabilities']+=' cap_net_raw'
+        self.assertEqual(self.peer.status(self.operation)['currentReadiness'],'REFUSED')
+        self.assertEqual(self.dispatches,1)
+
+    def prepare_deployment_assertion(self):
+        machine=b'0'*32+b'\n'
+        self.case.case.write('/etc/machine-id',machine)
+        root=self.setup.root.stat()
+        transition={'root':f'{root.st_dev}:{root.st_ino}:{hashlib.sha256(machine).hexdigest()}',
+                    'action':'remove'}
+        self.case.case.write(self.peer.DEPLOYMENT_TRANSITION,json.dumps(transition).encode(),mode=0o600)
+        self.case.case.write(self.peer.DEPLOYMENT_ASSERTION,b'[Unit]\nAssertPathExists=!/\n')
+        self.core_fields['DropInPaths']+=' '+self.peer.DEPLOYMENT_ASSERTION
+
+    def test_existing_peer_survives_reviewed_deployment_maintenance(self):
+        self.prepare_reviewed_networking(legacy=False)
+        self.peer.authorize(self.operation)
+        original=self.peer.check()
+        self.prepare_deployment_assertion()
+        self.profile.check()
+        self.assertEqual(self.peer.check(),original)
+        self.assertEqual(self.peer.status(self.operation)['currentReadiness'],'READY')
+        self.assertEqual(self.dispatches,1)
+        self.assert_state_preserved()
+
+    def test_unverified_deployment_assertion_keeps_existing_peer_refused(self):
+        self.prepare_reviewed_networking(legacy=False)
+        self.peer.authorize(self.operation)
+        self.prepare_deployment_assertion()
+        for field, value in [('NeedDaemonReload','yes'),('ActiveState','active'),('MainPID','42'),('ControlPID','43')]:
+            with self.subTest(field=field):
+                original=self.deployment_fields[field]
+                self.deployment_fields[field]=value
+                self.assertEqual(self.peer.status(self.operation)['currentReadiness'],'REFUSED')
+                self.deployment_fields[field]=original
+        self.deployment_asserts['data']=[]
+        self.assertEqual(self.peer.status(self.operation)['currentReadiness'],'REFUSED')
+        self.deployment_asserts['data']=[['AssertPathExists',False,True,'/',0]]
+        transition=self.setup.path(self.peer.DEPLOYMENT_TRANSITION)
+        original=transition.read_bytes()
+        transition.write_text(json.dumps({'root':'wrong Root','action':'remove'}))
+        self.assertEqual(self.peer.status(self.operation)['currentReadiness'],'REFUSED')
+        transition.write_bytes(original)
+        self.setup.path(self.peer.DEPLOYMENT_ASSERTION).write_text('[Service]\nUser=root\n')
         self.assertEqual(self.peer.status(self.operation)['currentReadiness'],'REFUSED')
         self.assertEqual(self.dispatches,1)
 
