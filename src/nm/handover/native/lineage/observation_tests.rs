@@ -43,6 +43,56 @@ fn foreign_change(native: &Value) -> Value {
 }
 
 #[test]
+fn confirmed_initial_nat_observation_requires_exact_successor_and_complete_raw_policy() {
+    let (current, source, epoch, _) = current();
+    let operation = uuid::Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
+    let authority: crate::nm::ownership::AutomaticNatBoot = serde_json::from_value(json!({
+        "schemaVersion":1,"operationId":"11111111-1111-4111-8111-111111111111",
+        "receiptSha256":"a".repeat(64),"nat":{"wan":"wan0","lan":["lan0"]}
+    })).unwrap();
+    let commands = authority.commands().unwrap();
+    let mut candidate = source.clone();
+    for (i, command) in commands.iter().enumerate() {
+        let mut entry = command.as_object().unwrap().values().next().unwrap().clone();
+        let body = entry.as_object_mut().unwrap().values_mut().next().unwrap();
+        body["handle"] = json!(700_000 + i);
+        if entry.get("rule").is_some() {
+            let payload = emitted_payload(&entry["rule"]);
+            candidate["ruleFingerprints"].as_array_mut().unwrap()
+                .push(serde_json::to_value(raw::fixture_fingerprint(&payload)).unwrap());
+        }
+        candidate["nftables"].as_array_mut().unwrap().push(entry);
+    }
+    let next = next_generation(current.snapshot.generation.unwrap());
+    candidate["kernelGeneration"] = json!(next);
+    let verify = |value: &Value| current.require_initial_nat(&Snapshot::read(value).unwrap(), &commands);
+    verify(&candidate).unwrap();
+    let plan = current.observe_initial_automatic_nat(operation, &epoch, &candidate, &authority).unwrap();
+    let persisted = serde_json::to_vec(&plan).unwrap();
+    let restored = current.decode_observation(&persisted).unwrap();
+    assert!(restored == plan);
+    let source_after = restored.settled_source(&current).unwrap();
+    assert_eq!(source_after.revision, current.revision);
+    source_after.require_native(&candidate).unwrap();
+
+    for generation in [current.snapshot.generation.unwrap(), next_generation(next)] {
+        let mut changed = candidate.clone();
+        changed["kernelGeneration"] = json!(generation);
+        assert!(verify(&changed).unwrap_err().to_string().contains("immediately succeeding"));
+    }
+    let mut outside = foreign_change(&candidate);
+    outside["kernelGeneration"] = candidate["kernelGeneration"].clone();
+    assert!(verify(&outside).unwrap_err().to_string().contains("outside"));
+
+    let mut different = candidate.clone();
+    let mut different_rule = different["nftables"].as_array().unwrap().last().unwrap()["rule"].clone();
+    different_rule["expr"][0]["match"]["right"] = json!("lan1");
+    let changed_raw = raw::fixture_fingerprint(&emitted_payload(&different_rule));
+    *different["ruleFingerprints"].as_array_mut().unwrap().last_mut().unwrap() = serde_json::to_value(changed_raw).unwrap();
+    assert!(verify(&different).unwrap_err().to_string().contains("raw expression"));
+}
+
+#[test]
 fn foreign_observation_advances_only_physical_source_and_preserves_strict_update_fence() {
     let (current, native, physical_epoch, _) = current();
     let witness = current.witness().unwrap();

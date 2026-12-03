@@ -238,6 +238,37 @@ pub(in crate::nm) fn prepare_remote(root:&Path,snapshot:&Snapshot,input:Change,
     finish(root,&record).context("OUTCOME_UNKNOWN: original source observation settlement;query original only")
 }
 
+#[cfg(target_os = "linux")]
+fn stopped_nat_input(parent: uuid::Uuid, operation: uuid::Uuid, original_token: &str, review: &Value) -> Result<Change> {
+    ensure!(review["state"] == "STOPPED_NAT_SOURCE_REVIEWED" && review["operationId"] == json!(parent)
+        && review["nmOperationId"] == json!(operation), "CONFLICT: reviewed automatic NAT identity differs");
+    let owner_key = digest(&json!(["firewall.stopped-nat.owner.v1", parent, operation, original_token, review]))?;
+    serde_json::from_value(json!({"ownerKey":owner_key,"operationId":operation,"expectedRevision":review["revision"],
+        "sourceDigest":review["sourceDigest"],"cohortDigest":review["cohortDigest"],
+        "observedNativeSha256":review["nativePlan"]["observedNativeSha256"]}))
+        .context("INVALID_ARGUMENT: reviewed stopped NAT source")
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::nm) fn prepare_stopped_nat(root: &Path, snapshot: &Snapshot, parent: uuid::Uuid,
+    original_token: &str, review: &Value, proof: &Observed,
+) -> Result<Value> {
+    let operation = proof.plan().operation();
+    let input = stopped_nat_input(parent, operation, original_token, review)?;
+    let request_id = principal::stopped_nat_request(operation);
+    let principal = principal::Preparation { uid: 0, request_id: &request_id, origin: None };
+    let record = begin_owned(root, snapshot, input, principal, proof)?;
+    finish(root, &record).context("OUTCOME_UNKNOWN: original stopped NAT observation settlement; query original only")
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::nm) fn stopped_nat_original(root: &Path, parent: uuid::Uuid, operation: uuid::Uuid,
+    original_token: &str, review: &Value,
+) -> Result<Value> {
+    outcome(root, 0, Outcome { original_request_id: principal::stopped_nat_request(operation),
+        change: stopped_nat_input(parent, operation, original_token, review)? })
+}
+
 /// A fresh storage fault model stops before the first publication attempt.
 #[cfg(test)]
 pub(in crate::nm) fn stage_fixture(
@@ -315,7 +346,7 @@ fn begin_owned(root:&Path,snapshot:&Snapshot,input:Change,principal:principal::P
     let mut record = Record {
         forward_command:None,inverse_command:None,confirmation_command:None,cancellation_command:None,
         backend: Backend::Imported,
-        schema_version: if origin.is_some() {5} else if owner.is_stopped() {4} else {3},
+        schema_version: if origin.is_some() {5} else if uid == 0 {6} else if owner.is_stopped() {4} else {3},
         origin,
         kind: Some(Kind::SourceObservation),
         expiry: None,

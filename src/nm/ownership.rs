@@ -190,6 +190,32 @@ impl AutomaticNatBoot {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(in crate::nm) fn initial_archive(root: &Path, owner: &str, operation: uuid::Uuid) -> Result<Self> {
+        let record = raw(root)?.context("CONFLICT: archived automatic NAT ownership missing")?;
+        let authority = Self(record);
+        authority.require_initial_archive(root, owner, operation)?;
+        Ok(authority)
+    }
+
+    pub(in crate::nm) fn require_initial_archive(&self, root: &Path, owner: &str, operation: uuid::Uuid) -> Result<()> {
+        ensure!(self.0.operation_id == operation && self.0.nat.is_some(),
+            "CONFLICT: original automatic NAT operation differs");
+        let journal = require_record(root, &self.0)?;
+        let previous = journal.nat_before.as_ref().context("CONFLICT: original NAT baseline missing")?;
+        let (nat, previous_owner) = baseline(previous)?;
+        ensure!(journal.confirmed_decision && nat.is_none() && previous_owner.is_none(),
+            "CONFLICT: original NM edit did not first publish confirmed automatic NAT");
+        ensure!(journal.delegation_binding.as_ref().is_some_and(|binding| binding.lease_hash() == owner),
+            "CONFLICT: automatic NAT archive belongs to another owner lease");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::nm) fn receipt_sha256(&self) -> &str {
+        &self.0.receipt_sha256
+    }
+
     pub(crate) fn needs_forwarding(&self) -> bool {
         self.0.nat.is_some()
     }

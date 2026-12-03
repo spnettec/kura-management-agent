@@ -249,16 +249,22 @@ impl<'a> Preparation<'a> {
     }
 }
 
-/// Pointer and original lookup shape only. The loaded Record must then prove
-/// schema5+OriginAudit for uid0. Local creation continues to use request().
+pub(in crate::nm) fn stopped_nat_request(operation: uuid::Uuid) -> String {
+    format!("stopped-nat:{operation}")
+}
+
+/// Pointer and original lookup shape only. A Root record must prove its
+/// remote or stopped native scope during validation.
 pub(in crate::nm) fn original_request(uid: u32, value: &str) -> Result<()> {
     request_shape(uid, value)?;
     if uid == 0 {
         ensure!(
             value
                 .strip_prefix("remote-")
-                .is_some_and(|suffix| hex(suffix, 64)),
-            "CONFLICT: root service requires remote original identity"
+                .is_some_and(|suffix| hex(suffix, 64))
+                || value.strip_prefix("stopped-nat:").and_then(|id| uuid::Uuid::parse_str(id).ok())
+                    .is_some_and(|id| !id.is_nil() && stopped_nat_request(id) == value),
+            "CONFLICT: Root requires a remote or stopped native original identity"
         );
         Ok(())
     } else {

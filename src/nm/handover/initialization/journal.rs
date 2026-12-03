@@ -190,7 +190,10 @@ struct Record {
 impl Record {
     fn validate(&self) -> Result<()> {
         if let Some(origin)=&self.origin {origin.require(self.uid,&self.request_id,self.id)?;}
-        else {request(self.uid, &self.request_id)?;}
+        else if self.schema_version == 6 {
+            ensure!(self.uid == 0 && self.request_id == producer::principal::stopped_nat_request(self.id),
+                "CONFLICT: original Root automatic NAT observation identity");
+        } else {request(self.uid, &self.request_id)?;}
         if let Some(origin)=&self.origin {
             for (command,operation) in [(&self.forward_command,41),(&self.inverse_command,43),(&self.confirmation_command,42),(&self.cancellation_command,44)] {
                 if let Some(command)=command {command.require(origin,operation)?;}
@@ -218,6 +221,8 @@ impl Record {
                     3=>self.origin.is_none() && self.authorization.is_some() && self.kind==Some(Kind::SourceObservation) && !stopped && self.expiry.is_none(),
                     4=>self.origin.is_none() && self.authorization.is_some() && (stopped || self.expiry.is_some()),
                     5=>self.origin.is_some() && self.authorization.is_some(),
+                    6=>self.origin.is_none() && self.kind == Some(Kind::SourceObservation) && self.expiry.is_none()
+                        && self.authorization.as_ref().is_some_and(producer::Authorization::stopped_authority),
                     _=>false,
                 }
                 && !self.id.is_nil()
@@ -409,7 +414,9 @@ impl Record {
         ensure!(plan.operation() == self.id
             && plan.parameters()?["initializationReceiptSha256"] == self.initialization_receipt_sha256,
             "CONFLICT: source observation operation/initialization identity");
-        self.authorization.as_ref().unwrap().require_source(root, &self.base, parent, original)?;
+        let authority = self.authorization.as_ref().unwrap();
+        authority.require_source(root, &self.base, parent, original)?;
+        plan.require_archive(root, authority.lease_hash(), self.schema_version == 6)?;
         Ok(plan)
     }
     fn checked_evidence(&self, root: &Path, parent: &CurrentSource, original: &Value) -> Result<()> {

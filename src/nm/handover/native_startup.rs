@@ -148,18 +148,21 @@ impl roles::Source for Registered {
 struct Approval {
     confirmation_token: String,
     startup_confirmation_token: Option<String>,
+    stopped_nat_review: Option<Value>,
 }
 
 impl Approval {
-    fn read(require_child: bool) -> Result<Self> {
+    fn read(require_child: bool, require_nat_review: bool) -> Result<Self> {
         let mut raw = Vec::new();
-        std::io::stdin().take(1025).read_to_end(&mut raw)?;
-        ensure!(raw.len() <= 1024, "RESOURCE_EXHAUSTED: native startup approval bounds");
+        let limit = if require_nat_review {4096} else {1024};
+        std::io::stdin().take(limit + 1).read_to_end(&mut raw)?;
+        ensure!(raw.len() <= limit as usize, "RESOURCE_EXHAUSTED: native startup approval bounds");
         let approval: Self = serde_json::from_slice(&raw)
             .context("INVALID_ARGUMENT: original native startup approval fields")?;
         ensure!(hex(&approval.confirmation_token, 32)
             && approval.startup_confirmation_token.as_ref().is_some_and(|value| hex(value, 32)) == require_child
-            && (require_child || approval.startup_confirmation_token.is_none()),
+            && (require_child || approval.startup_confirmation_token.is_none())
+            && approval.stopped_nat_review.is_some() == require_nat_review,
             "INVALID_ARGUMENT: original native startup approval shape");
         Ok(approval)
     }
@@ -173,7 +176,9 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
     };
     let id = template::operation(operation)?;
     let method = match phase.as_str() {
-        "retired-handback-source-fd" | "retired-handback-source" | "original" | "seal" | "stopped-source" | "retire" | "retirement-original" | "retired-inverse-review" | "retired-inverse-prepare" | "retired-inverse-apply" | "retired-inverse-original" => None,
+        "retired-handback-source-fd" | "retired-handback-source" | "original" | "seal" | "stopped-source"
+        | "stopped-nat-review" | "stopped-nat-apply" | "stopped-nat-original" | "retire" | "retirement-original" | "retired-inverse-review"
+        | "retired-inverse-prepare" | "retired-inverse-apply" | "retired-inverse-original" => None,
         "prepare" => Some("network.nm.ownership.startup.prepare"),
         "verify" => Some("network.nm.ownership.startup.verify"),
         "stop" => Some("network.nm.ownership.startup.stop"),
@@ -186,7 +191,9 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
     let inverse_digest = matches!(phase.as_str(), "retired-inverse-prepare" | "retired-inverse-apply");
     let borrowed = phase == "retired-handback-source-fd";
     let handback = phase == "retired-handback-source" || borrowed;
-    ensure!(rest.len() == usize::from(phase == "seal" || handback || inverse_digest) + usize::from(borrowed),
+    let stopped_nat = matches!(phase.as_str(), "stopped-nat-review" | "stopped-nat-apply" | "stopped-nat-original");
+    let review_required = matches!(phase.as_str(), "stopped-nat-apply" | "stopped-nat-original");
+    ensure!(rest.len() == usize::from(phase == "seal" || handback || inverse_digest || stopped_nat) + usize::from(borrowed),
         "INVALID_ARGUMENT: unexpected native startup arguments");
     let expected = if inverse_digest {
         ensure!(hex(&rest[0], 64), "INVALID_ARGUMENT: expected a reviewed SHA-256");
@@ -197,7 +204,7 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
     let rest_id = rest.first().cloned();
     let request = rest.first().map(PathBuf::from);
     tokio::task::spawn_blocking(move || {
-        let approval = Approval::read(matches!(phase.as_str(), "verify" | "stop" | "publish" | "start" | "complete"))?;
+        let approval = Approval::read(matches!(phase.as_str(), "verify" | "stop" | "publish" | "start" | "complete"), review_required)?;
         let root = writer_broker::writer_root()?.context("UNSUPPORTED: original native NM writer Root is absent")?;
         let store = Store::new(root);
         {
@@ -205,6 +212,8 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
                 Guard::borrowed_retired_inverse(root, fd)?
             } else if inverse_digest || handback {
                 Guard::acquire_existing_for(root, Subsystem::RetiredInverse, Duration::from_secs(3))?
+            } else if review_required {
+                Guard::acquire_existing_for(root, Subsystem::Firewall, Duration::from_secs(3))?
             } else if phase == "retire" {
                 Guard::acquire_existing_for(root, Subsystem::NmOwnership, Duration::from_secs(3))?
             } else {
@@ -218,6 +227,12 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
             }
             if phase == "retirement-original" {
                 return store.retirement_original(&journal, &plan);
+            }
+            if phase == "stopped-nat-original" {
+                let matrix = template::operation(rest_id.as_deref().context("INVALID_ARGUMENT: archived NM operation required")?)?;
+                guard.require_original_exclusive(root)?;
+                return initialization::producer::observation::stopped_nat_original(root, id, matrix,
+                    &approval.confirmation_token, approval.stopped_nat_review.as_ref().unwrap());
             }
             if handback {
                 let matrix = template::operation(rest_id.as_deref().context("INVALID_ARGUMENT: original NM transaction required")?)?;
@@ -249,9 +264,14 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
                 return Ok(review);
             }
             store.require_unretired()?;
-            if phase == "stopped-source" || phase == "retire" {
+            if phase == "stopped-source" || phase == "retire" || stopped_nat {
                 let mut coordinator = Coordinator::observer(broker::open_reviewed_scope()?, root);
                 coordinator.use_native_startup_profile();
+                if stopped_nat {
+                    let matrix = template::operation(rest_id.as_deref().context("INVALID_ARGUMENT: archived NM operation required")?)?;
+                    let reviewed = approval.stopped_nat_review.as_ref().map(|review| (&guard, approval.confirmation_token.as_str(), review));
+                    return coordinator.stopped_nat(id, matrix, reviewed);
+                }
                 if phase == "retire" {
                     let source = coordinator.review_stopped_retirement(id)?;
                     guard.require_original_exclusive(root)?;

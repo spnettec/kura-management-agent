@@ -101,6 +101,8 @@ Core 完全停止后，本机 Root 可使用同一安装版的 `native-nm-startu
 
 本机 Root 使用同一原号和确认令牌调用 `native-nm-startup <原接管 ID> retire`。实际 Core 全停、当前来源通过核验、NM 子事务已归档、NetworkManager 检查点清零且导入策略历史已结算后，命令发布一次保留原记录的退役回执。退役阻止本机 writer 和已接管 Core 再次启动。NetworkManager 持续运行，冷启仍按原确认回执恢复防火墙保护。遇到输出丢失时，使用 `retirement-original` 沿原号读取退役回执。
 
+首次确认自动 NAT 后，停机来源可能仍绑定创建该表之前的内核代。Core 完全停止且 NM 事务已归档时，使用同一原接管号和令牌调用 `native-nm-startup <原接管 ID> stopped-nat-review <原 NM 事务 ID>`。该命令验证原租约、归档回执、紧邻的内核代际、表外完整来源和 NAT 的原始规则。将完整审查返回值作为标准输入 JSON 的 `stoppedNatReview`，连同原 `confirmationToken` 交给同参数的 `stopped-nat-apply`，可登记这次物理来源观察。它保持逻辑防火墙修订，并返回 `OBSERVED`。后续可用原 `stopped-source` 核定。如果登记响应丢失，以同一份输入调用 `stopped-nat-original` 查询同号结果。观察只登记元数据，明确返回 `kernelEffect=false` 和 `dispatchEnabled=false`。
+
 退役后可用同一原号和令牌执行 `native-nm-startup <原接管 ID> retired-inverse-review`。该命令在共享锁内核对原退役回执、当前已停 Core、NetworkManager 和防火墙来源，并按当前规则句柄编码逆向批次。返回值包含启动代、内核代际、命令数、批次及线格式 SHA-256。审查期间内核规则保持原状。
 
 使用同一安装版、原接管 ID、主组和标准输入确认令牌，按以下阶段执行已审查的退役逆向。

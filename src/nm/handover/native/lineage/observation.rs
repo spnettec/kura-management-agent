@@ -11,6 +11,8 @@ pub(in crate::nm) struct ObservationPlan {
     revision: u64,
     physical_epoch: epoch::Epoch,
     observed: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automatic_nat: Option<crate::nm::ownership::AutomaticNatBoot>,
 }
 
 fn object_table(kind: &str, value: &Value) -> Result<(String, String)> {
@@ -28,6 +30,57 @@ fn object_table(kind: &str, value: &Value) -> Result<(String, String)> {
 }
 
 impl CurrentSource {
+    /// Recognize a single, independently authorized creation of automatic NAT.
+    /// Full outside-table identity and the immediate kernel generation are required.
+    pub(super) fn require_initial_nat(&self, observed: &Snapshot, commands: &[Value]) -> Result<()> {
+        let table = crate::nm::coordinator::NAT_TABLE;
+        let generation = self.snapshot.generation.context("CONFLICT: original native generation missing")?;
+        ensure!(self.snapshot.table_absent(table) && observed.generation == Some(next_generation(generation)),
+            "CONFLICT: automatic NAT must be the immediately succeeding native generation");
+
+        let mut remainder = observed.clone();
+        super::boot::remove_automatic_nat(&mut remainder);
+        remainder.generation = Some(generation);
+        ensure!(remainder.digest()? == self.snapshot.digest()?,
+            "CONFLICT: native source changed outside the confirmed automatic NAT table");
+
+        let [table_command, chain_command, rule_commands @ ..] = commands else {
+            anyhow::bail!("CONFLICT: automatic NAT policy has no table and chain");
+        };
+        let declarations = observed.objects.iter().filter(|entry| crate::nm::ownership::is_automatic_nat_object(entry));
+        let actual: BTreeMap<_, _> = declarations.map(|entry| {
+            let (kind, body) = entry.as_object().unwrap().iter().next().unwrap();
+            (kind.as_str(), without_handle(body))
+        }).collect();
+        ensure!(actual.len() == 2 && observed.objects.len() == remainder.objects.len() + 2
+            && actual.get("table") == Some(&table_command["create"]["table"])
+            && actual.get("chain") == Some(&chain_command["add"]["chain"]),
+            "CONFLICT: automatic NAT declarations differ from the confirmed policy");
+        let key = Chain { family: "inet".into(), table: table.into(), name: "postrouting".into() };
+        let rows = observed.rules.get(&key).context("CONFLICT: automatic NAT rules missing")?;
+        ensure!(!rule_commands.is_empty() && rows.len() == rule_commands.len()
+            && observed.rules.len() == remainder.rules.len() + 1,
+            "CONFLICT: automatic NAT rule count or chain differs from the confirmed policy");
+        for (row, command) in rows.iter().zip(rule_commands) {
+            let wanted = &command["add"]["rule"];
+            let raw = observed.payloads.get(&(key.clone(), handle(row)?))
+                .context("CONFLICT: automatic NAT raw rule missing")?;
+            ensure!(without_handle(row) == *wanted && raw::matcher::replacement_matches(raw, wanted)?,
+                "CONFLICT: automatic NAT rule or raw expression differs from the confirmed policy");
+        }
+        Ok(())
+    }
+
+    pub(in crate::nm) fn observe_initial_automatic_nat(
+        &self, operation_id: uuid::Uuid, physical_epoch: &epoch::Epoch, live: &Value,
+        authority: &crate::nm::ownership::AutomaticNatBoot,
+    ) -> Result<ObservationPlan> {
+        self.require_initial_nat(&Snapshot::read(&canonical_source(live)?)?, &authority.commands()?)?;
+        let mut plan = self.observe_source(operation_id, physical_epoch, live)?;
+        plan.automatic_nat = Some(authority.clone());
+        Ok(plan)
+    }
+
     fn protected_objects(&self, snapshot: &Snapshot) -> Result<Vec<Value>> {
         let mut chains: BTreeSet<Chain> = self.selected.keys().cloned().collect();
         for family in ["ip", "ip6"] {
@@ -178,6 +231,7 @@ impl CurrentSource {
             revision: self.revision,
             physical_epoch: physical_epoch.clone(),
             observed,
+            automatic_nat: None,
         })
     }
 
@@ -186,7 +240,11 @@ impl CurrentSource {
             serde_json::from_slice(bytes).context("CONFLICT: source observation encoding")?;
         let id = serde_json::from_value(claimed["operationId"].clone())?;
         let physical_epoch = serde_json::from_value(claimed["physicalEpoch"].clone())?;
-        let actual = self.observe_source(id, &physical_epoch, &claimed["observed"])?;
+        let actual = match claimed.get("automaticNat") {
+            Some(value) => self.observe_initial_automatic_nat(id, &physical_epoch, &claimed["observed"],
+                &serde_json::from_value(value.clone())?)?,
+            None => self.observe_source(id, &physical_epoch, &claimed["observed"])?,
+        };
         ensure!(
             claimed == serde_json::to_value(&actual)?,
             "CONFLICT: source observation differs from its original parent"
@@ -196,6 +254,14 @@ impl CurrentSource {
 }
 
 impl ObservationPlan {
+    pub(in crate::nm) fn require_archive(&self, root: &Path, lease: &str, stopped_nat: bool) -> Result<()> {
+        match &self.automatic_nat {
+            Some(authority) if stopped_nat => authority.require_initial_archive(root, lease, self.operation_id),
+            None if !stopped_nat => Ok(()),
+            _ => anyhow::bail!("CONFLICT: automatic NAT observation authority and journal differ"),
+        }
+    }
+
     pub(in crate::nm) fn operation(&self) -> uuid::Uuid {
         self.operation_id
     }
@@ -211,8 +277,11 @@ impl ObservationPlan {
         self.physical_epoch.require(physical_epoch)
     }
     pub(in crate::nm) fn settled_source(&self, parent: &CurrentSource) -> Result<CurrentSource> {
-        let actual =
-            parent.observe_source(self.operation_id, &self.physical_epoch, &self.observed)?;
+        let actual = match &self.automatic_nat {
+            Some(authority) => parent.observe_initial_automatic_nat(
+                self.operation_id, &self.physical_epoch, &self.observed, authority)?,
+            None => parent.observe_source(self.operation_id, &self.physical_epoch, &self.observed)?,
+        };
         ensure!(
             self == &actual,
             "CONFLICT: source observation parent changed"

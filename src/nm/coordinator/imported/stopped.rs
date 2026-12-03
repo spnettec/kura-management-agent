@@ -57,6 +57,41 @@ impl Coordinator {
         Ok(())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(in crate::nm) fn stopped_nat(&self, parent: uuid::Uuid, operation: uuid::Uuid,
+        approval: Option<(&Guard, &str, &Value)>,
+    ) -> Result<Value> {
+        let deadline = Instant::now() + Duration::from_secs(35);
+        self.require_retirement_children_settled(deadline)?;
+        let snapshot = Snapshot::take(&self.root)?;
+        let (original, _) = self.handover.active_owner()?
+            .context("FORBIDDEN: original stopped NM writer lease required")?;
+        let owner = original.binding.lease_hash();
+        let authority = ownership::AutomaticNatBoot::initial_archive(&self.root, owner, operation)?;
+        let (context, plan) = self.imported_stopped_context(&snapshot, deadline, |epoch, kernel| {
+            snapshot.stopped_nat_plan(operation, epoch, kernel, &authority)
+        })?;
+        ensure!(context.active.binding.operation() == parent && context.active.binding.lease_hash() == owner,
+            "CONFLICT: automatic NAT belongs to another stopped owner");
+        self.recheck_stopped_context(&snapshot, &context, deadline, |epoch, kernel| {
+            plan.require_epoch(epoch)?;
+            plan.require_native(kernel)
+        })?;
+        ensure!(authority == ownership::AutomaticNatBoot::initial_archive(&self.root, owner, operation)?,
+            "CONFLICT: archived automatic NAT changed during observation");
+        self.require_retirement_children_settled(deadline)?;
+        snapshot.require_current(&self.root)?;
+        let review = json!({"schemaVersion":1,"state":"STOPPED_NAT_SOURCE_REVIEWED","operationId":parent,
+            "nmOperationId":operation,"nmReceiptSha256":authority.receipt_sha256(),"sourceDigest":snapshot.source(),
+            "revision":snapshot.revision(),"cohortDigest":context.cohort,"nativePlan":plan.parameters()?,
+            "kernelEffect":false,"ownerGrant":false});
+        let Some((guard, original_token, expected)) = approval else { return Ok(review); };
+        ensure!(review == *expected, "CONFLICT: approved stopped automatic NAT review changed");
+        guard.require_original_exclusive(&self.root)?;
+        let proof = Observed { context, plan };
+        producer::observation::prepare_stopped_nat(&self.root, &snapshot, parent, original_token, &review, &proof)
+    }
+
     /// The fixed local Root entry point holds the original shared guard across
     /// authentication and this entire read. No live JVM or mutation is needed.
     #[cfg(target_os = "linux")]

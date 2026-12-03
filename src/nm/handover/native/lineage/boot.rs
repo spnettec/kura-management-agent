@@ -308,7 +308,7 @@ fn automatic_nat_entries(value: &Value) -> Result<Vec<Value>> {
         .filter(|entry| ownership::is_automatic_nat_object(entry)).cloned().collect())
 }
 
-fn remove_automatic_nat(snapshot: &mut Snapshot) {
+pub(super) fn remove_automatic_nat(snapshot: &mut Snapshot) {
     let owns_table = |chain: &Chain| chain.family == "inet" && chain.table == crate::nm::coordinator::NAT_TABLE;
     snapshot.objects.retain(|entry| !ownership::is_automatic_nat_object(entry));
     snapshot.rules.retain(|chain, _| !owns_table(chain));

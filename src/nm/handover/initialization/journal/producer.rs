@@ -23,6 +23,7 @@ pub(super) struct Authorization {
 }
 impl Authorization {
     pub(super) fn stopped_authority(&self)->bool { self.owner.is_stopped() }
+    pub(super) fn lease_hash(&self) -> &str { self.delegation.lease_hash() }
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(
             hex(&self.token, 32)
@@ -247,6 +248,15 @@ impl Snapshot {
             "CONFLICT: original initialization operation cannot be reused for observation");
         self.current.observe_source(id, epoch, kernel)
     }
+    #[cfg(target_os = "linux")]
+    pub(in crate::nm) fn stopped_nat_plan(&self, id: uuid::Uuid, epoch: &native::epoch::Epoch,
+        kernel: &Value, authority: &crate::nm::ownership::AutomaticNatBoot,
+    ) -> Result<native::lineage::ObservationPlan> {
+        ensure!(self.pending.is_none() && self.physical.is_none() && self.original["operationId"] != json!(id),
+            "CONFLICT: automatic NAT observation requires the settled original source");
+        self.current.observe_initial_automatic_nat(id, epoch, kernel, authority)
+    }
+
     pub(in crate::nm) fn require_observation(&self, plan: &native::lineage::ObservationPlan) -> Result<()> {
         ensure!(self.pending.is_none() && self.physical.is_none(),
             "OUTCOME_UNKNOWN: source observation requires a settled original source");
