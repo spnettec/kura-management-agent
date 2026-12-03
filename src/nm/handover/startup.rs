@@ -702,8 +702,11 @@ pub(super) fn require_lease(root:&Path,id:uuid::Uuid,parent:&str,template:&str,r
 #[cfg(target_os = "linux")]
 pub(super) fn retired_release_files(root: &Path, id: uuid::Uuid, parent: &str) -> Result<Value> {
     let (plan, journal) = load(root, id, parent)?.context("NOT_FOUND: original completed startup")?;
-    ensure!(plan.legacy_source.is_some() && journal.publication_receipt_sha256.is_some(),
-        "CONFLICT: handback requires an original native startup from the legacy Main");
+    let association = proof(root, &plan, &journal)?;
+    ensure!(association.is_some() && association == journal.old_association_sha256
+        && journal.stop_receipt_sha256.is_some() && journal.publication_receipt_sha256.is_some()
+        && journal.completion_receipt_sha256.is_some(),
+        "CONFLICT: handback requires the acknowledged original Main association and completed native startup");
     publication::retired_release_files(root, &plan, &journal)
 }
 pub(super) fn recovery_prepare(root:&Path,original:&Requirements,actor:&str,token:&str,id:uuid::Uuid,systemctl:&Path)->Result<Value> {
