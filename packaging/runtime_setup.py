@@ -77,6 +77,7 @@ class SnapshotRequestRejected(RuntimeError):
 class RuntimeSetup:
     def __init__(self, legacy):
         self.legacy = legacy
+        self.starting_daemon = False
 
     def account(self):
         account = pwd.getpwnam(V2_USER)
@@ -559,8 +560,7 @@ class RuntimeSetup:
             raise SnapshotRequestRejected('Snapshot operation refused: ' + error)
         return result.get('result')
 
-    def attest_snapshot_validation_peer(self, descriptor):
-        """Publish only for the reviewed native service's current ExecStartPre."""
+    def daemon_invocation(self):
         invocation = os.environ.get('INVOCATION_ID', '')
         result = self.legacy.systemctl('show', V2_UNIT, '--property=ActiveState,ControlPID,InvocationID')
         if result is None or re.fullmatch('[0-9a-f]{32}', invocation) is None:
@@ -568,6 +568,19 @@ class RuntimeSetup:
         properties = dict(line.split('=', 1) for line in result.stdout.splitlines())
         if properties != dict(ActiveState='activating', ControlPID=str(os.getpid()), InvocationID=invocation):
             raise RuntimeError('Native snapshot validation requires the exact packaged pre-start controller')
+        return invocation
+
+    def check_daemon_start(self):
+        self.daemon_invocation()
+        self.starting_daemon = True
+        try:
+            self.attest_snapshot_validation_peer(self.check())
+        finally:
+            self.starting_daemon = False
+
+    def attest_snapshot_validation_peer(self, descriptor):
+        """Publish only for the reviewed native service's current ExecStartPre."""
+        invocation = self.daemon_invocation()
         raw = self.legacy.reader_file(V2_IDENTITY, limit=4096)
         if self.legacy.reader_json(raw) != descriptor:
             raise RuntimeError('Native snapshot validation identity changed before publication')
@@ -1956,6 +1969,8 @@ class KuraPeer:
     GENERATION_DROP_IN_SHA256='1bd470f1d538623fb3c02201a52feb21f25b57e49bb7c2e7d45b8511802adb45'
     NETWORKING_TEMPLATE='/opt/eclipse/kura/libexec/addons/networking/kura-networking.conf'
     NETWORKING_REMOVAL='/var/lib/kura-networking/capabilities-removed'
+    CORE_UPGRADE='/opt/eclipse/.kura-preserve'
+    CORE_STATE='/var/lib/kura-key-service'
     LEGACY_NETWORKING_DROP_IN_SHA256='eb1079ba9bc662b196ef873cfc860cc1b53ab3b50813c2ee4437352c4cd65b18'
     NETWORKING_DROP_IN_SHA256='06589b8dede5926f63d760ec0a94a51aa6ef6ce6ddffee1c78dfcf978ec30473'
     REVIEWED_NETWORKING_DROP_INS=(LEGACY_NETWORKING_DROP_IN_SHA256,NETWORKING_DROP_IN_SHA256)
@@ -1988,6 +2003,50 @@ class KuraPeer:
         if group.gr_gid != expected_gid:
             raise RuntimeError('Native Kura control group changed')
         return sorted(group.gr_mem)
+
+    def core_upgrade(self):
+        """Verify the caller's current Core upgrade before reusing its existing peer."""
+        package = self.legacy.run(['/usr/bin/dpkg-query', '-W', '-f=${Status}\t${Version}', 'kura-core'],
+                                  capture_output=True, text=True,
+                                  env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'})
+        status, _, version = package.stdout.strip().partition('\t')
+        if package.returncode or status not in ('install ok half-installed', 'install ok unpacked',
+                                                 'install ok half-configured'):
+            raise RuntimeError('Configured Core required for local peer authorization')
+        directory = self.profile.directory(self.CORE_UPGRADE, 0, 0, 0o700)
+        self.profile.directory(self.CORE_STATE, 0, 0, 0o700)
+        marker = self.source.json(self.CORE_STATE + '/maintenance.json')
+        operation = self.source.uuid(marker.get('id'))
+        if marker != dict(schema=1, id=operation, state='MAINTENANCE', firstAction='upgrade'):
+            raise RuntimeError('Original Core upgrade fence is required for Agent startup')
+        capture = self.source.json(self.CORE_UPGRADE + '/.capture.json')
+        tag = capture.pop('tag', '')
+        root = self.legacy.root.stat()
+        stage = directory.stat()
+        boot = self.legacy.path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        key = self.source.raw(self.CORE_STATE + '/journal.key')
+        canonical = json.dumps(capture, sort_keys=True, separators=(',', ':')).encode('ascii')
+        expected = hmac.new(key, b'kura-core-preinst-capture-v1\0' + canonical, hashlib.sha256).hexdigest()
+        if (len(key) != 32 or not isinstance(tag, str) or not hmac.compare_digest(tag, expected)
+                or capture.get('schema') != 2 or capture.get('maintenanceId') != operation
+                or capture.get('root') != dict(device=root.st_dev, inode=root.st_ino)
+                or capture.get('stage') != dict(device=stage.st_dev, inode=stage.st_ino)
+                or capture.get('bootId') != boot or self.source.uuid(boot) != boot
+                or not version or version not in (capture.get('oldVersion'), capture.get('newVersion'))):
+            raise RuntimeError('Original Core upgrade capture does not match this package, Root and boot')
+        result = self.legacy.systemctl('show', 'kura.service', '--property=MainPID,ControlPID,NeedDaemonReload')
+        fields = {} if result is None else dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+        if fields != dict(MainPID='0', ControlPID='0', NeedDaemonReload='no'):
+            raise RuntimeError('Core upgrade requires the synchronized stopped Main for Agent startup')
+
+    def peer_loader(self, expected):
+        core_home = self.legacy.guard_core_loader(expected)
+        if core_home is None and self.profile.starting_daemon:
+            self.core_upgrade()
+            core_home = self.legacy.require_core_loader(expected)
+        if core_home is None:
+            raise RuntimeError('Configured Core required for local peer authorization')
+        return core_home
 
     def core_template(self, core_home, relative):
         if core_home is None:
@@ -2061,7 +2120,7 @@ class KuraPeer:
             base.update(schemaVersion=1, profile='local-kura-v1')
         if observed != base:
             return False
-        core_home = self.legacy.guard_core_loader(observed['coreLoaderSha256'])
+        core_home = self.peer_loader(observed['coreLoaderSha256'])
         template = core_home / self.NETWORKING_TEMPLATE.removeprefix('/opt/eclipse/kura/')
         if os.path.lexists(template):
             return False
@@ -2154,8 +2213,10 @@ class KuraPeer:
             raise RuntimeError('Exact separate packaged Kura identity required')
         result=self.legacy.run(['/usr/bin/dpkg-query','-W','-f=${db:Status-Status}','kura-core'],
                                capture_output=True,text=True,env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C'})
-        if result.returncode!=0 or result.stdout.strip()!='installed':
-            raise RuntimeError('Configured Core required for local peer authorization')
+        if result.returncode != 0 or result.stdout.strip() != 'installed':
+            if not self.profile.starting_daemon:
+                raise RuntimeError('Configured Core required for local peer authorization')
+            self.core_upgrade()
         result=self.legacy.systemctl('show','kura.service','--property=LoadState,FragmentPath,DropInPaths,User,Group')
         fields={} if result is None else dict(line.split('=',1) for line in result.stdout.splitlines() if '=' in line)
         drop_ins = reviewed_dropins(fields.pop('DropInPaths', ''))
@@ -2168,7 +2229,7 @@ class KuraPeer:
         core_sha=self.profile.asset(self.CORE_UNIT,maximum=65536)
         if bridge is None:
             bridge = self.source.bridge()
-        core_home=self.legacy.guard_core_loader(bridge['coreLoaderSha256'])
+        core_home=self.peer_loader(bridge['coreLoaderSha256'])
         if self.GENERATION_DROP_IN in expected:
             self.generation_drop_in(core_home)
         if self.NM_STARTUP_DROP_IN in expected:
@@ -5277,9 +5338,10 @@ def main():
             enabled = args.enabled == 'yes' if args.action == 'configure-configuration-write' else None
             print(json.dumps(setup.configuration_write_action(args.initialization_id, enabled)))
         else:
-            descriptor = setup.check()
             if args.publish_snapshot_validation_peer:
-                setup.attest_snapshot_validation_peer(descriptor)
+                setup.check_daemon_start()
+            else:
+                setup.check()
 
 
 if __name__ == '__main__':

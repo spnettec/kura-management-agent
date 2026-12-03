@@ -1004,6 +1004,11 @@ class Setup:
             return  # Standalone agent or an unconfigured Core; no Core dependency.
         if state not in {'installed', 'triggers-awaited', 'triggers-pending'}:
             raise RuntimeError('Unknown Core package state; preserve the component cohort')
+        return self.require_core_loader(expected)
+
+    def require_core_loader(self, expected):
+        if not isinstance(expected, str) or not re.fullmatch('[0-9a-f]{64}', expected):
+            raise RuntimeError('Missing reviewed Core loader binding')
         home = self.root / 'opt/eclipse/kura'
         if home.is_symlink():
             target = home.resolve(strict=True)

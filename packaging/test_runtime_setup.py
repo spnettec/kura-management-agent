@@ -1,6 +1,7 @@
 """Native profile filesystem/command fixtures; not an installed systemd result."""
 import importlib.util
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -103,6 +104,51 @@ class NativeProfileTests(unittest.TestCase):
         self.assertEqual((0, 0, 0o600), (target.stat().st_uid, target.stat().st_gid, stat.S_IMODE(target.stat().st_mode)))
         publish('2' * 32, os.getpid())
         self.assertEqual(expected | {'invocationId': '2' * 32}, json.loads(target.read_bytes()))
+
+    def test_cold_peer_requires_the_original_signed_core_upgrade_and_installed_loader(self):
+        peer = native.KuraPeer(self.native)
+        boot = str(uuid.uuid4())
+        self.write('/proc/sys/kernel/random/boot_id', boot + '\n')
+        stage = self.setup.path(peer.CORE_UPGRADE)
+        for directory in (stage, self.setup.path(peer.CORE_STATE)):
+            directory.mkdir(parents=True, mode=0o700)
+        operation = str(uuid.uuid4())
+        key = b'K' * 32
+        self.write(peer.CORE_STATE + '/journal.key', key, 0o600)
+        self.write(peer.CORE_STATE + '/maintenance.json', json.dumps(
+            dict(schema=1, id=operation, state='MAINTENANCE', firstAction='upgrade')), 0o600)
+        def identity(path):
+            value = path.stat()
+            return dict(device=value.st_dev, inode=value.st_ino)
+        def capture(boot_id):
+            body = dict(schema=2, root=identity(self.root), stage=identity(stage), bootId=boot_id,
+                        maintenanceId=operation, oldVersion='6.0.0-1', newVersion='6.0.0-2')
+            raw = json.dumps(body, sort_keys=True, separators=(',', ':')).encode('ascii')
+            tag = hmac.new(key, b'kura-core-preinst-capture-v1\0' + raw, hashlib.sha256).hexdigest()
+            self.write(peer.CORE_UPGRADE + '/.capture.json', json.dumps(dict(body, tag=tag)), 0o600)
+        loader = b'original paired Core loader\n'
+        self.write('/opt/eclipse/kura/bin/gen_config_ini.sh', loader, 0o755)
+        digest = hashlib.sha256(loader).hexdigest()
+        def dpkg(argv, **_):
+            state = 'install ok unpacked\t6.0.0-2' if '${Status}' in argv[-2] else 'unpacked'
+            return subprocess.CompletedProcess(argv, 0, state)
+        synchronized = 'MainPID=0\nControlPID=0\nNeedDaemonReload=no\n'
+        with patch.object(self.setup, 'run', side_effect=dpkg), patch.object(
+                self.setup, 'systemctl', return_value=SimpleNamespace(stdout=synchronized)) as systemd:
+            capture(boot)
+            with self.assertRaisesRegex(RuntimeError, 'Configured Core required'):
+                peer.peer_loader(digest)
+            self.native.starting_daemon = True
+            self.assertEqual(peer.peer_loader(digest), self.setup.path('/opt/eclipse/kura'))
+            with self.assertRaisesRegex(RuntimeError, 'paired Core'):
+                peer.peer_loader('a' * 64)
+            capture(str(uuid.uuid4()))
+            with self.assertRaisesRegex(RuntimeError, 'does not match this package, Root and boot'):
+                peer.peer_loader(digest)
+            capture(boot)
+            systemd.return_value.stdout = synchronized.replace('MainPID=0', 'MainPID=22')
+            with self.assertRaisesRegex(RuntimeError, 'synchronized stopped Main'):
+                peer.peer_loader(digest)
 
     def test_new_runtime_and_root_administration_are_separate_without_start_or_data_adoption(self):
         self.assertTrue(self.native.initialize(self.operation))
