@@ -55,6 +55,7 @@ def reviewed_dropins(value):
 V2_CONTINUITY = V2_PUBLIC + '/continuity.json'
 SNAPSHOT_VALIDATION_PEER = '/run/kura-native-snapshot-validation/agent.json'
 SNAPSHOT_VALIDATION_PURPOSE = 'yofc.kura.native-snapshot-validation-peer.v1'
+NETWORKING_REMOVAL_PEER = '/run/kura-native-peer/networking-removal.json'
 CONFIGURATION_WRITE = V2_PUBLIC + '/configuration-write.json'
 NATIVE_FILES = {
     '/usr/lib/kura-management-agent/runtime_setup.py': 'runtime_setup.py',
@@ -574,18 +575,31 @@ class RuntimeSetup:
         boot = self.legacy.path('/proc/sys/kernel/random/boot_id').read_text().strip()
         if str(uuid.UUID(boot)) != boot:
             raise RuntimeError('Invalid boot identity')
-        parent = str(Path(SNAPSHOT_VALIDATION_PEER).parent)
-        self.directory(parent, 0, 0, 0o700, create=True)
-        value = dict(schema=1, purpose=SNAPSHOT_VALIDATION_PURPOSE, invocationId=invocation,
-                     bootId=boot, rootDevice=root.st_dev, rootInode=root.st_ino,
-                     identitySha256=hashlib.sha256(raw).hexdigest())
-        target = self.legacy.path(SNAPSHOT_VALIDATION_PEER)
-        fd, name = tempfile.mkstemp(prefix='.attestation-', dir=target.parent)
-        temporary = Path(name)
+        binding = dict(schema=1, invocationId=invocation, bootId=boot,
+                       rootDevice=root.st_dev, rootInode=root.st_ino,
+                       identitySha256=hashlib.sha256(raw).hexdigest())
+        if not os.path.lexists(self.legacy.path(KuraPeer.NETWORKING_DROP_IN)):
+            peer = KuraPeer(self).check()
+            if peer is not None and 'coreNetworkingDropInSha256' in peer:
+                published = self.legacy.reader_file(KuraPeer.PUBLIC, limit=8192)
+                if self.legacy.reader_json(published) != peer:
+                    raise RuntimeError('Original Kura peer changed during Networking removal review')
+                self.publish_prestart_attestation(NETWORKING_REMOVAL_PEER,
+                    dict(binding, peerSha256=hashlib.sha256(published).hexdigest()), 0o644)
+        self.publish_prestart_attestation(SNAPSHOT_VALIDATION_PEER,
+            dict(binding, purpose=SNAPSHOT_VALIDATION_PURPOSE), 0o600)
+
+    def publish_prestart_attestation(self, name, value, mode):
+        parent = str(Path(name).parent)
+        self.directory(parent, 0, 0, 0o700 if mode == 0o600 else 0o755, create=True)
+        target = self.legacy.path(name)
+        fd, temporary_name = tempfile.mkstemp(prefix='.attestation-', dir=target.parent)
+        temporary = Path(temporary_name)
         try:
             with os.fdopen(fd, 'wb') as output:
                 output.write(self.encode(value).encode())
                 output.flush()
+                os.fchmod(output.fileno(), mode)
                 os.fsync(output.fileno())
             os.replace(temporary, target)
             directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -1941,6 +1955,7 @@ class KuraPeer:
     GENERATION_TEMPLATE='share/key-management/key-generations.conf'
     GENERATION_DROP_IN_SHA256='1bd470f1d538623fb3c02201a52feb21f25b57e49bb7c2e7d45b8511802adb45'
     NETWORKING_TEMPLATE='/opt/eclipse/kura/libexec/addons/networking/kura-networking.conf'
+    NETWORKING_REMOVAL='/var/lib/kura-networking/capabilities-removed'
     LEGACY_NETWORKING_DROP_IN_SHA256='eb1079ba9bc662b196ef873cfc860cc1b53ab3b50813c2ee4437352c4cd65b18'
     NETWORKING_DROP_IN_SHA256='06589b8dede5926f63d760ec0a94a51aa6ef6ce6ddffee1c78dfcf978ec30473'
     REVIEWED_NETWORKING_DROP_INS=(LEGACY_NETWORKING_DROP_IN_SHA256,NETWORKING_DROP_IN_SHA256)
@@ -2014,6 +2029,11 @@ class KuraPeer:
         if (template_sha not in self.REVIEWED_NETWORKING_DROP_INS
                 or self.profile.asset(self.NETWORKING_DROP_IN, maximum=4096) != template_sha):
             raise RuntimeError('Core Networking drop-in differs from its reviewed package template')
+        legacy_caps={'cap_net_admin','cap_net_raw'} if template_sha == self.LEGACY_NETWORKING_DROP_IN_SHA256 else set()
+        self.networking_capability_scope(core_sha, legacy_caps)
+        return template_sha
+
+    def networking_capability_scope(self, core_sha, required):
         core=self.legacy.reader_file(self.CORE_UNIT)
         if self.source.digest(core)!=core_sha:
             raise RuntimeError('Core unit changed during Networking drop-in review')
@@ -2026,12 +2046,46 @@ class KuraPeer:
             declared[name]=set(values[0].split())
         result=self.legacy.systemctl('show','kura.service','--property=NeedDaemonReload,AmbientCapabilities,CapabilityBoundingSet')
         fields={} if result is None else dict(line.split('=',1) for line in result.stdout.splitlines() if '=' in line)
-        legacy_caps={'cap_net_admin','cap_net_raw'} if template_sha == self.LEGACY_NETWORKING_DROP_IN_SHA256 else set()
         if (set(fields)!={'NeedDaemonReload',*names} or fields['NeedDaemonReload']!='no'
-                or not legacy_caps<=declared['AmbientCapabilities']
+                or not required<=declared['AmbientCapabilities']
                 or any(set(fields[name].split())!=declared[name] for name in names)):
             raise RuntimeError('Effective Core capability scope changed with Networking')
-        return template_sha
+
+    def matches_networking_removal(self, observed, approved):
+        field = 'coreNetworkingDropInSha256'
+        if (field in observed or approved.get(field) != self.NETWORKING_DROP_IN_SHA256
+                or os.path.lexists(self.legacy.path(self.NETWORKING_DROP_IN))):
+            return False
+        base = {key: value for key, value in approved.items() if key != field}
+        if 'profile' in base:
+            base.update(schemaVersion=1, profile='local-kura-v1')
+        if observed != base:
+            return False
+        core_home = self.legacy.guard_core_loader(observed['coreLoaderSha256'])
+        template = core_home / self.NETWORKING_TEMPLATE.removeprefix('/opt/eclipse/kura/')
+        if os.path.lexists(template):
+            return False
+        status = self.legacy.run(['/usr/bin/dpkg-query', '-W', '-f=${Status}', 'kura-networking'],
+                                 capture_output=True, text=True,
+                                 env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C'})
+        if status.returncode == 0:
+            if status.stdout.strip() not in ('purge ok half-installed', 'deinstall ok half-installed',
+                                            'deinstall ok config-files', 'purge ok config-files',
+                                            'unknown ok not-installed'):
+                return False
+        elif (status.returncode != 1 or status.stdout
+              or status.stderr.strip() != 'dpkg-query: no packages found matching kura-networking'):
+            return False
+        try:
+            receipt = self.legacy.reader_file(self.NETWORKING_REMOVAL, mode=0o600, limit=33)
+        except FileNotFoundError:
+            return False
+        if re.fullmatch(rb'[a-f0-9]{32}\n', receipt) is None:
+            return False
+        # The reviewed drop-in contributes ordering only. Keep the previously
+        # granted peer bound to the same Core unit and exact effective caps.
+        self.networking_capability_scope(observed['coreUnitSha256'], set())
+        return True
 
     def nm_startup_drop_in(self):
         # An opt-in copy of the packaged template is the only additional Core
@@ -2164,10 +2218,11 @@ class KuraPeer:
         effective=self.source.current_peer(original['peer'],authorization_sha)
         if (not isinstance(public,dict)
                 or any(type(public.get(k)) is not int for k in ['schemaVersion','controlGid','kuraUid','kuraGid'])
-                or public!=expected or effective!=expected or self.members()!=['kurad']
+                or public!=effective or self.members()!=['kurad']
+                or (effective!=expected and not self.matches_networking_removal(expected,effective))
                 or KuraRemoteSwitch(self.profile).expected_env_sha(original)!=self.source.digest(self.source.raw(self.ENV))):
             raise RuntimeError('Kura peer authority differs from its original Root proof')
-        return expected
+        return effective
 
     def authority_core(self, original, authorization_sha):
         """Check the exact approved Core for authorities whose scope outlives its code."""
@@ -2188,11 +2243,13 @@ class KuraPeer:
             permitted=[self.source.current_peer(original['peer'],authorization_sha)]
         core_fields={'kuraUid','kuraGid','coreUnitSha256','coreNetworkingDropInSha256',
                      'coreLoaderSha256','javaBridgeMetadataSha256'}
-        if (self.members()!=['kurad'] or not any(
-                isinstance(binding,dict) and current=={key:binding[key] for key in core_fields & binding.keys()}
-                for binding in permitted)):
-            raise RuntimeError('Original Kura peer scope changed')
-        return current
+        if self.members()==['kurad']:
+            for binding in permitted:
+                if isinstance(binding,dict):
+                    approved = {key: binding[key] for key in core_fields & binding.keys()}
+                    if current==approved or self.matches_networking_removal(current,approved):
+                        return current
+        raise RuntimeError('Original Kura peer scope changed')
 
     def status(self, operation):
         self.source.uuid(operation)

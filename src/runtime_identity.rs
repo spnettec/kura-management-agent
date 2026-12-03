@@ -23,6 +23,9 @@ pub(crate) const READER_SOCKET: &str = "/run/kura-management-agent-enrollment.so
 const PACKAGE_MARKER: &str = "/usr/share/kura-management-agent/package-v2";
 const KURA_PEER: &str = "/etc/kura-management-runtime/kura-peer.json";
 const CORE_NETWORKING_DROP_IN: &str = "/usr/lib/systemd/system/kura.service.d/kura-networking.conf";
+const CORE_NETWORKING_DEPENDENCIES_SHA256: &str =
+    "06589b8dede5926f63d760ec0a94a51aa6ef6ce6ddffee1c78dfcf978ec30473";
+const NETWORKING_REMOVAL_PEER: &str = "/run/kura-native-peer/networking-removal.json";
 const MATERIAL: &str = "/etc/kura-management-runtime/enrollment-reader.json";
 const KURA_REMOTE_SWITCH: &str = "/etc/kura-management-runtime/kura-remote-switch.json";
 const CONFIGURATION_WRITE: &str = "/etc/kura-management-runtime/configuration-write.json";
@@ -58,6 +61,41 @@ struct KuraPeer {
     core_networking_drop_in_sha256: Option<String>,
     core_loader_sha256: String,
     java_bridge_metadata_sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct NetworkingRemovalPeer {
+    schema: u32,
+    invocation_id: String,
+    boot_id: String,
+    root_device: u64,
+    root_inode: u64,
+    identity_sha256: String,
+    peer_sha256: String,
+}
+
+impl NetworkingRemovalPeer {
+    fn validate(
+        &self,
+        invocation: &str,
+        boot: &str,
+        root: (u64, u64),
+        identity: &[u8],
+        peer: &[u8],
+    ) -> Result<()> {
+        ensure!(
+            self.schema == 1
+                && invocation.len() == 32
+                && self.invocation_id == invocation
+                && self.boot_id == boot
+                && (self.root_device, self.root_inode) == root
+                && self.identity_sha256 == crate::durable::hash(identity)
+                && self.peer_sha256 == crate::durable::hash(peer),
+            "CONFLICT: Core Networking removal proof belongs to another native start"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -336,7 +374,12 @@ impl KuraPeer {
     }
 }
 
-fn kura_peer(identity: &Identity, raw: &[u8], kura: u32) -> Result<()> {
+fn kura_peer(
+    identity: &Identity,
+    raw: &[u8],
+    kura: u32,
+    allow_removed_networking: bool,
+) -> Result<()> {
     let path = Path::new(KURA_PEER);
     let present = match fs::symlink_metadata(path) {
         Ok(_) => true,
@@ -350,7 +393,8 @@ fn kura_peer(identity: &Identity, raw: &[u8], kura: u32) -> Result<()> {
         );
         return Ok(());
     }
-    let peer: KuraPeer = serde_json::from_slice(&protected(path, 8192)?)?;
+    let peer_raw = protected(path, 8192)?;
+    let peer: KuraPeer = serde_json::from_slice(&peer_raw)?;
     peer.validate(identity, &crate::durable::hash(raw), kura)?;
     ensure!(
         checksum(
@@ -360,17 +404,35 @@ fn kura_peer(identity: &Identity, raw: &[u8], kura: u32) -> Result<()> {
         )? == peer.core_unit_sha256,
         "CONFLICT: authorized Core unit changed"
     );
+    let networking = Path::new(CORE_NETWORKING_DROP_IN);
+    let drop_in_absent = matches!(fs::symlink_metadata(networking), Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound);
     if let Some(expected) = &peer.core_networking_drop_in_sha256 {
         // The Root pre-start inspector verifies the template inside Core's
         // private home. The native daemon checks the effective vendor copy.
-        ensure!(
-            checksum(Path::new(CORE_NETWORKING_DROP_IN), 0o644, 4096)? == *expected,
-            "CONFLICT: authorized Core Networking unit changed"
-        );
+        if allow_removed_networking
+            && drop_in_absent
+            && expected == CORE_NETWORKING_DEPENDENCIES_SHA256
+        {
+            let proof: NetworkingRemovalPeer =
+                serde_json::from_slice(&protected(Path::new(NETWORKING_REMOVAL_PEER), 2048)?)?;
+            let root = fs::metadata("/")?;
+            proof.validate(
+                &std::env::var("INVOCATION_ID")?,
+                fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim(),
+                (root.dev(), root.ino()),
+                raw,
+                &peer_raw,
+            )?;
+        } else {
+            ensure!(
+                checksum(networking, 0o644, 4096)? == *expected,
+                "CONFLICT: authorized Core Networking unit changed"
+            );
+        }
     } else {
         ensure!(
-            matches!(fs::symlink_metadata(CORE_NETWORKING_DROP_IN), Err(error)
-                if error.kind() == std::io::ErrorKind::NotFound),
+            drop_in_absent,
             "CONFLICT: Core Networking drop-in requires its original authorization"
         );
     }
@@ -654,7 +716,7 @@ pub(crate) fn retained_enrollment_scope() -> Result<(&'static Path, u32)> {
     let raw = protected(Path::new(IDENTITY), 8192)?;
     let identity: Identity = serde_json::from_slice(&raw)?;
     let peer: KuraPeer = serde_json::from_slice(&protected(Path::new(KURA_PEER), 8192)?)?;
-    kura_peer(&identity, &raw, peer.kura_uid)?;
+    kura_peer(&identity, &raw, peer.kura_uid, false)?;
     Ok((Path::new(STATE), peer.kura_uid))
 }
 
@@ -720,7 +782,7 @@ pub(crate) fn enforce(
             )? == identity.source_manifest_sha256,
         "CONFLICT: native runtime program/source pair changed"
     );
-    kura_peer(&identity, &raw, kura)?;
+    kura_peer(&identity, &raw, kura, true)?;
     material(&identity, &raw, kura)?;
     let values = std::env::vars_os()
         .filter(|(key, _)| key.as_encoded_bytes().starts_with(b"AGENT_"))
@@ -931,6 +993,47 @@ mod tests {
         value["schemaVersion"] = json!(1);
         value["profile"] = json!("local-kura-v1");
         assert!(check(value).is_err());
+    }
+
+    #[test]
+    fn networking_removal_proof_is_bound_to_the_exact_native_start() {
+        let invocation = "1".repeat(32);
+        let boot = "420c40ff-2192-4424-85ad-85d16ff0e447";
+        let proof = NetworkingRemovalPeer {
+            schema: 1,
+            invocation_id: invocation.clone(),
+            boot_id: boot.into(),
+            root_device: 120,
+            root_inode: 743,
+            identity_sha256: crate::durable::hash(b"identity"),
+            peer_sha256: crate::durable::hash(b"peer"),
+        };
+        assert!(
+            proof
+                .validate(&invocation, boot, (120, 743), b"identity", b"peer")
+                .is_ok()
+        );
+        for (start, epoch, root, identity, peer) in [
+            (
+                "another-start",
+                boot,
+                (120, 743),
+                &b"identity"[..],
+                &b"peer"[..],
+            ),
+            (
+                &invocation,
+                "another-boot",
+                (120, 743),
+                b"identity",
+                b"peer",
+            ),
+            (&invocation, boot, (120, 744), b"identity", b"peer"),
+            (&invocation, boot, (120, 743), b"other", b"peer"),
+            (&invocation, boot, (120, 743), b"identity", b"other"),
+        ] {
+            assert!(proof.validate(start, epoch, root, identity, peer).is_err());
+        }
     }
 
     #[test]

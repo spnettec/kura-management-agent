@@ -34,6 +34,7 @@ class KuraPeerTests(unittest.TestCase):
         self.deployment_fields={'NeedDaemonReload':'no','ActiveState':'inactive','MainPID':'0','ControlPID':'0'}
         self.deployment_asserts={'type':'a(sbbsi)','data':[['AssertPathExists',False,True,'/',0]]}
         self.networking_owner='kura-networking'
+        self.networking_status='install ok installed'
         self.setup.systemctl=self.systemctl
         self.real_run=self.setup.run;self.setup.run=self.run_boundary
         self.case.case.write(native.KuraPeer.CORE_UNIT,b'Root filesystem unit fixture; not systemd acceptance')
@@ -63,7 +64,12 @@ class KuraPeerTests(unittest.TestCase):
             self.assertEqual(argv[-1], 'Asserts')
             return subprocess.CompletedProcess(argv,0,stdout=json.dumps(self.deployment_asserts),stderr='')
         if argv[0]=='/usr/bin/dpkg-query':
-            output=self.networking_owner+': '+argv[2] if argv[1]=='-S' else 'installed'
+            if argv[1]=='-S':
+                output=self.networking_owner+': '+argv[2]
+            elif argv[2]=='-f=${Status}' and argv[3]=='kura-networking':
+                output=self.networking_status
+            else:
+                output='installed'
             return subprocess.CompletedProcess(argv,0,stdout=output,stderr='')
         if argv[0]=='/usr/bin/gpasswd':
             self.assertEqual(argv,['/usr/bin/gpasswd','--add','kurad','kura-management'])
@@ -132,6 +138,34 @@ class KuraPeerTests(unittest.TestCase):
         self.capability_fields['AmbientCapabilities']+=' cap_net_raw'
         self.assertEqual(self.peer.status(self.operation)['currentReadiness'],'REFUSED')
         self.assertEqual(self.dispatches,1)
+
+    def test_current_networking_removal_keeps_the_original_peer(self):
+        self.prepare_reviewed_networking(legacy=False)
+        self.peer.authorize(self.operation)
+        grant = self.peer.check()
+        for path in (native.KuraPeer.NETWORKING_DROP_IN, native.KuraPeer.NETWORKING_TEMPLATE):
+            self.setup.path(path).unlink()
+        home = self.setup.path('/opt/eclipse/kura')
+        versioned = home.with_name('kura_6.0.0-linux')
+        home.rename(versioned)
+        home.symlink_to(versioned.name)
+        self.core_fields['DropInPaths'] = ''
+        self.networking_status = 'purge ok half-installed'
+        self.assertEqual(self.peer.status(self.operation)['currentReadiness'], 'REFUSED')
+        self.case.case.write(native.KuraPeer.NETWORKING_REMOVAL, b'a' * 32 + b'\n', mode=0o600)
+        for status in ('purge ok half-installed', 'unknown ok not-installed'):
+            self.networking_status = status
+            self.assertEqual(self.peer.check(), grant)
+            original, digest = self.peer.original()
+            self.assertEqual(self.peer.authority_core(original, digest), self.peer.core())
+            self.profile.check()
+        self.networking_status = 'install ok installed'
+        self.assertEqual(self.peer.status(self.operation)['currentReadiness'], 'REFUSED')
+        self.networking_status = 'unknown ok not-installed'
+        self.capability_fields['AmbientCapabilities'] += ' cap_net_raw'
+        self.assertEqual(self.peer.status(self.operation)['currentReadiness'], 'REFUSED')
+        self.assertEqual(self.dispatches, 1)
+        self.assert_state_preserved()
 
     def prepare_deployment_assertion(self):
         machine=b'0'*32+b'\n'
