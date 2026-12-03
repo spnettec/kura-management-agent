@@ -1971,6 +1971,8 @@ class KuraPeer:
     NETWORKING_REMOVAL='/var/lib/kura-networking/capabilities-removed'
     CORE_UPGRADE='/opt/eclipse/.kura-preserve'
     CORE_STATE='/var/lib/kura-key-service'
+    CORE_CONFIGURE='/var/lib/kura-package-configure'
+    CORE_POSTINST='/var/lib/dpkg/info/kura-core.postinst'
     LEGACY_NETWORKING_DROP_IN_SHA256='eb1079ba9bc662b196ef873cfc860cc1b53ab3b50813c2ee4437352c4cd65b18'
     NETWORKING_DROP_IN_SHA256='06589b8dede5926f63d760ec0a94a51aa6ef6ce6ddffee1c78dfcf978ec30473'
     REVIEWED_NETWORKING_DROP_INS=(LEGACY_NETWORKING_DROP_IN_SHA256,NETWORKING_DROP_IN_SHA256)
@@ -2004,6 +2006,29 @@ class KuraPeer:
             raise RuntimeError('Native Kura control group changed')
         return sorted(group.gr_mem)
 
+    def signed_core_record(self, name, key, domain):
+        record = self.source.json(name)
+        tag = record.pop('tag', '')
+        canonical = json.dumps(record, sort_keys=True, separators=(',', ':')).encode('ascii')
+        expected = hmac.new(key, domain + canonical, hashlib.sha256).hexdigest()
+        if not isinstance(tag, str) or not hmac.compare_digest(tag, expected):
+            raise RuntimeError('Invalid signed Core upgrade record')
+        return record
+
+    def retired_core_upgrade(self, operation, version, key):
+        path = self.CORE_CONFIGURE + '/' + operation
+        self.profile.directory(self.CORE_CONFIGURE, 0, 0, 0o700)
+        self.profile.directory(path, 0, 0, 0o700)
+        ready = self.signed_core_record(path + '/ready.json', key, b'kura-core-postinst-v1\0')
+        recovery = ready.get('recovery')
+        if (ready.get('schema') != 1 or ready.get('maintenanceId') != operation or ready.get('phase') != 'ready'
+                or ready.get('packageVersion') != version
+                or ready.get('postinstSha256') != self.profile.asset(self.CORE_POSTINST, mode=0o755)
+                or not isinstance(recovery, dict) or set(recovery) != {'mode', 'device', 'inode'}
+                or recovery['mode'] != 'upgrade'):
+            raise RuntimeError('Original Core READY receipt does not match this upgrade')
+        return path + '/upgrade-capture.json', dict(device=recovery['device'], inode=recovery['inode'])
+
     def core_upgrade(self):
         """Verify the caller's current Core upgrade before reusing its existing peer."""
         package = self.legacy.run(['/usr/bin/dpkg-query', '-W', '-f=${Status}\t${Version}', 'kura-core'],
@@ -2013,26 +2038,32 @@ class KuraPeer:
         if package.returncode or status not in ('install ok half-installed', 'install ok unpacked',
                                                  'install ok half-configured'):
             raise RuntimeError('Configured Core required for local peer authorization')
-        directory = self.profile.directory(self.CORE_UPGRADE, 0, 0, 0o700)
         self.profile.directory(self.CORE_STATE, 0, 0, 0o700)
         marker = self.source.json(self.CORE_STATE + '/maintenance.json')
         operation = self.source.uuid(marker.get('id'))
         if marker != dict(schema=1, id=operation, state='MAINTENANCE', firstAction='upgrade'):
             raise RuntimeError('Original Core upgrade fence is required for Agent startup')
-        capture = self.source.json(self.CORE_UPGRADE + '/.capture.json')
-        tag = capture.pop('tag', '')
-        root = self.legacy.root.stat()
-        stage = directory.stat()
-        boot = self.legacy.path('/proc/sys/kernel/random/boot_id').read_text().strip()
         key = self.source.raw(self.CORE_STATE + '/journal.key')
-        canonical = json.dumps(capture, sort_keys=True, separators=(',', ':')).encode('ascii')
-        expected = hmac.new(key, b'kura-core-preinst-capture-v1\0' + canonical, hashlib.sha256).hexdigest()
-        if (len(key) != 32 or not isinstance(tag, str) or not hmac.compare_digest(tag, expected)
-                or capture.get('schema') != 2 or capture.get('maintenanceId') != operation
+        if len(key) != 32 or not version:
+            raise RuntimeError('Core upgrade is missing its original trust material or package version')
+        if os.path.lexists(self.legacy.path(self.CORE_UPGRADE)):
+            stage = self.profile.directory(self.CORE_UPGRADE, 0, 0, 0o700).stat()
+            stage_identity = dict(device=stage.st_dev, inode=stage.st_ino)
+            path = self.CORE_UPGRADE + '/.capture.json'
+            allowed_versions = ('oldVersion', 'newVersion')
+        else:
+            if status != 'install ok half-configured':
+                raise RuntimeError('Original Core upgrade copy required before configure')
+            path, stage_identity = self.retired_core_upgrade(operation, version, key)
+            allowed_versions = ('newVersion',)
+        capture = self.signed_core_record(path, key, b'kura-core-preinst-capture-v1\0')
+        root = self.legacy.root.stat()
+        boot = self.legacy.path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        if (capture.get('schema') != 2 or capture.get('maintenanceId') != operation
                 or capture.get('root') != dict(device=root.st_dev, inode=root.st_ino)
-                or capture.get('stage') != dict(device=stage.st_dev, inode=stage.st_ino)
+                or capture.get('stage') != stage_identity
                 or capture.get('bootId') != boot or self.source.uuid(boot) != boot
-                or not version or version not in (capture.get('oldVersion'), capture.get('newVersion'))):
+                or version not in (capture.get(name) for name in allowed_versions)):
             raise RuntimeError('Original Core upgrade capture does not match this package, Root and boot')
         result = self.legacy.systemctl('show', 'kura.service', '--property=MainPID,ControlPID,NeedDaemonReload')
         fields = {} if result is None else dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)

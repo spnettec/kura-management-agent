@@ -150,6 +150,64 @@ class NativeProfileTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'synchronized stopped Main'):
                 peer.peer_loader(digest)
 
+    def test_cold_peer_uses_the_archived_capture_only_for_its_signed_ready_upgrade(self):
+        peer = native.KuraPeer(self.native)
+        boot, operation = (str(uuid.uuid4()) for _ in range(2))
+        self.write('/proc/sys/kernel/random/boot_id', boot + '\n')
+        path = peer.CORE_CONFIGURE + '/' + operation
+        for directory in (peer.CORE_STATE, peer.CORE_CONFIGURE, path):
+            self.setup.path(directory).mkdir(parents=True, mode=0o700)
+        key = b'K' * 32
+        self.write(peer.CORE_STATE + '/journal.key', key, 0o600)
+        self.write(peer.CORE_STATE + '/maintenance.json', json.dumps(
+            dict(schema=1, id=operation, state='MAINTENANCE', firstAction='upgrade')), 0o600)
+        loader, control = b'original paired Core loader\n', b'original signed postinst\n'
+        self.write('/opt/eclipse/kura/bin/gen_config_ini.sh', loader, 0o755)
+        self.write(peer.CORE_POSTINST, control, 0o755)
+        root = self.root.stat()
+        stage = dict(device=root.st_dev, inode=42)
+        capture = dict(schema=2, root=dict(device=root.st_dev, inode=root.st_ino), stage=stage, bootId=boot,
+                       maintenanceId=operation, oldVersion='6.0.0-1', newVersion='6.0.0-2')
+        ready = dict(schema=1, maintenanceId=operation, phase='ready', packageVersion='6.0.0-2',
+                     manifestSha256='a' * 64, postinstSha256=hashlib.sha256(control).hexdigest(),
+                     recovery=dict(stage, mode='upgrade'))
+
+        def record(name, domain, body):
+            raw = json.dumps(body, sort_keys=True, separators=(',', ':')).encode('ascii')
+            tag = hmac.new(key, domain + raw, hashlib.sha256).hexdigest()
+            self.write(path + '/' + name, json.dumps(dict(body, tag=tag)), 0o600)
+
+        def set_phase(body):
+            record('ready.json', b'kura-core-postinst-v1\0', body)
+
+        record('upgrade-capture.json', b'kura-core-preinst-capture-v1\0', capture)
+        set_phase(ready)
+        def dpkg(argv, **_):
+            state = 'install ok half-configured\t6.0.0-2' if '${Status}' in argv[-2] else 'half-configured'
+            return subprocess.CompletedProcess(argv, 0, state)
+
+        synchronized = 'MainPID=0\nControlPID=0\nNeedDaemonReload=no\n'
+        digest = hashlib.sha256(loader).hexdigest()
+        with patch.object(self.setup, 'run', side_effect=dpkg), patch.object(
+                self.setup, 'systemctl', return_value=SimpleNamespace(stdout=synchronized)):
+            with self.assertRaisesRegex(RuntimeError, 'Configured Core required'):
+                peer.peer_loader(digest)
+            self.native.starting_daemon = True
+            self.assertEqual(peer.peer_loader(digest), self.setup.path('/opt/eclipse/kura'))
+            for changed in (dict(postinstSha256='b' * 64), dict(packageVersion='6.0.0-1'),
+                            dict(phase='prepared'), dict(recovery=dict(stage, mode='reinstall'))):
+                with self.subTest(changed=changed):
+                    set_phase(ready | changed)
+                    with self.assertRaisesRegex(RuntimeError, 'READY receipt does not match'):
+                        peer.peer_loader(digest)
+            set_phase(ready | {'recovery': dict(stage, mode='upgrade', inode=43)})
+            with self.assertRaisesRegex(RuntimeError, 'does not match this package, Root and boot'):
+                peer.peer_loader(digest)
+            set_phase(ready)
+            self.write(path + '/ready.json', json.dumps(dict(ready, tag='b' * 64)), 0o600)
+            with self.assertRaisesRegex(RuntimeError, 'Invalid signed Core'):
+                peer.peer_loader(digest)
+
     def test_new_runtime_and_root_administration_are_separate_without_start_or_data_adoption(self):
         self.assertTrue(self.native.initialize(self.operation))
         state = self.setup.path(native.V2_STATE).stat()
