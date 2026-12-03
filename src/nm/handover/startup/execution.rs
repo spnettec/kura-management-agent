@@ -33,7 +33,7 @@ impl Execution {
                 "CONFLICT: original startup execution lock unavailable");
             file.write_all(&expected)?;file.sync_all()?;directory.sync_all()?;
             let observed=file.metadata()?;
-            let lock=BoundFile{path:path.clone(),directory,file,bytes:expected.clone(),observed};
+            let lock=BoundFile{path:path.clone(),directory,file,bytes:expected.clone(),observed,layout:FileMetadata::private()};
             lock.verify_binding()?;
             let anchor=Anchor{schema_version:1,operation_id:plan.operation_id,startup_plan_sha256:journal.plan_sha256.clone(),lock:lock.marker()?};
             durable::publish_new(&anchor_path,&serde_json::to_vec(&anchor)?,FileMetadata::private())

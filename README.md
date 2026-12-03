@@ -105,6 +105,8 @@ Core 完全停止后，本机 Root 可使用同一安装版的 `native-nm-startu
 
 退役后可用同一原号和令牌执行 `native-nm-startup <原接管 ID> retired-inverse-review`。该命令在共享锁内核对原退役回执、当前已停 Core、NetworkManager 和防火墙来源，并按当前规则句柄编码逆向批次。返回值包含启动代、内核代际、命令数、批次及线格式 SHA-256。审查期间内核规则保持原状。
 
+Core 正式发布同一 NM 事务的交还快照后，本机 Root 使用原确认令牌调用 `native-nm-startup <原接管 ID> handback-release-review <原 NM 事务 ID> <原 Core 恢复 ID>`。它重读实际退役和逆向来源、Core 发布的 intent/ready/receipt、最新快照及原目录清单，并列出五处安装文件的保留槽位和普通 JVM 参数的原件。调用同参数的 `handback-release-prepare` 并追加准确的 `reviewSha256`，可将经审批的计划记录为 `NM_HANDBACK_RELEASE_PREPARED`。用 `handback-release-original` 加同一组原号核对该计划。准备阶段返回 `kernelEffect=false`、`ownerGrant=false`，具体写入权交还仍由后续操作完成。
+
 使用同一安装版、原接管 ID、主组和标准输入确认令牌，按以下阶段执行已审查的退役逆向。
 
 | 阶段参数 | 结果与核对 |

@@ -698,6 +698,14 @@ pub(super) fn runtime_finish(root:&Path,original:&Requirements,expected:&Current
 pub(super) fn require_lease(root:&Path,id:uuid::Uuid,parent:&str,template:&str,roles:&roles::ConfigurationRoles,hash:&str)->Result<()> {
     completion::require_lease(root,id,parent,template,roles,hash)
 }
+
+#[cfg(target_os = "linux")]
+pub(super) fn retired_release_files(root: &Path, id: uuid::Uuid, parent: &str) -> Result<Value> {
+    let (plan, journal) = load(root, id, parent)?.context("NOT_FOUND: original completed startup")?;
+    ensure!(plan.legacy_source.is_some() && journal.publication_receipt_sha256.is_some(),
+        "CONFLICT: handback requires an original native startup from the legacy Main");
+    publication::retired_release_files(root, &plan, &journal)
+}
 pub(super) fn recovery_prepare(root:&Path,original:&Requirements,actor:&str,token:&str,id:uuid::Uuid,systemctl:&Path)->Result<Value> {
     publication::recovery::prepare(root,original,actor,token,id,systemctl)
 }

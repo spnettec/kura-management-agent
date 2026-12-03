@@ -302,6 +302,56 @@ pub(super) fn selected_raw(root:&Path,plan:&Plan,journal:&Journal)->Result<Vec<u
     let parent=Parent::bound(&intent.steps[5].parent)?;let grant=parent.read(&intent.profile_path,PLAN_LIMIT)?;
     ensure!(grant.image==seen[5].image && grant.bytes==plan.generated_profile.as_bytes(),"CONFLICT: selected original profile material changed");Ok(grant.bytes)
 }
+
+#[cfg(target_os = "linux")]
+pub(super) fn retired_release_files(root: &Path, plan: &Plan, journal: &Journal) -> Result<Value> {
+    let (intent, intent_sha, hashes, receipt) = records(root, plan, journal)?
+        .context("CONFLICT: original startup publication missing")?;
+    ensure!(receipt.is_some() && receipt == journal.publication_receipt_sha256
+        && journal.publication_intent_sha256.as_ref() == Some(&intent_sha),
+        "CONFLICT: original startup publication is not acknowledged");
+    let mut images = Vec::new();
+    for (step, hash) in intent.steps.iter().zip(&hashes) {
+        let bytes = read(&step_path(root, plan.operation_id, step.index))?;
+        ensure!(durable::hash(&bytes) == *hash, "CONFLICT: original startup step changed");
+        let receipt: StepReceipt = serde_json::from_slice(&bytes)?;
+        validate_step(plan, &intent_sha, step, &receipt)?;
+        images.push(receipt);
+    }
+    ensure!(images.len() == 6, "CONFLICT: incomplete original startup images");
+    files(root, plan, &intent, &images, false)?;
+
+    let args = &intent.steps[1];
+    let mut moves = Vec::new();
+    let stage = |path: &Path, parent: &Parent, image: &Image| -> Result<Value> {
+        let name = path.file_name().and_then(|name| name.to_str()).context("CONFLICT: handback file name")?;
+        let retained = path.with_file_name(format!(".{name}.nm-released-{}", plan.operation_id));
+        ensure!(!parent.exists(&retained)?, "CONFLICT: handback retention slot is occupied");
+        Ok(json!({"path":path,"retainAs":retained,"parent":parent.identity,"image":image}))
+    };
+    moves.push(stage(&args.path, &Parent::bound(&args.parent)?, &images[1].image)?);
+    let network = Parent::open(plan.owner_marker.parent().context("CONFLICT: system network fence parent")?)?;
+    let observed = network.read(&plan.owner_marker, 16384)?;
+    ensure!(observed.image.device == plan.owner_marker_identity.device
+        && observed.image.inode == plan.owner_marker_identity.inode
+        && observed.image.sha256 == plan.owner_marker_identity.sha256,
+        "CONFLICT: original system network fence changed");
+    moves.push(stage(&plan.owner_marker, &network, &observed.image)?);
+    let mut fence_names = BTreeSet::new();
+    for (step, receipt) in intent.steps[2..5].iter().zip(&images[2..5]) {
+        let system_firewall = plan.owner_marker.with_file_name("firewall-owner-agent");
+        let expected = if step.path == system_firewall { &Action::PreserveFence } else { &Action::PublishFence };
+        ensure!(&step.action == expected && fence_names.insert(&step.path),
+            "CONFLICT: handback cannot remove a previously retained framework fence");
+        moves.push(stage(&step.path, &Parent::bound(&step.parent)?, &receipt.image)?);
+    }
+    ensure!(fence_names.contains(&plan.owner_marker.with_file_name("firewall-owner-agent")),
+        "CONFLICT: original system firewall fence is missing from startup publication");
+    Ok(json!({"startupReceiptSha256":receipt,"startupIntentSha256":intent_sha,
+        "retainedAgentFiles":moves,"ordinaryArguments":{"copyFrom":intent.backup_path,
+        "path":intent.arguments_path,"image":images[0].image,"parent":args.parent},
+        "sourceProfileSha256":plan.source_profile_digest,"unit":plan.before_unit.unit}))
+}
 pub(in crate::nm) enum StepResult {Observed(Value),Dispatch(Box<Command>)}
 pub(in crate::nm) struct Command {root:PathBuf,systemctl:PathBuf,plan:Plan,journal:Journal,intent:Intent,intent_hash:String,execution:execution::Execution}
 pub(super) fn begin(root:&Path,original:&Requirements,actor:&str,token:&str,systemctl:&Path)->Result<StepResult> {

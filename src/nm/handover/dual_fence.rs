@@ -20,6 +20,11 @@ enum Kind {
 }
 
 impl Origin {
+    #[cfg(target_os = "linux")]
+    pub(super) fn was_absent(&self) -> bool {
+        self.kind == Kind::Absent
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(
             matches!((&self.kind, &self.identity), (Kind::Absent, None))

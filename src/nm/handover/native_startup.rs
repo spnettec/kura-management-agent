@@ -178,7 +178,8 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
     let method = match phase.as_str() {
         "retired-handback-source-fd" | "retired-handback-source" | "original" | "seal" | "stopped-source"
         | "stopped-nat-review" | "stopped-nat-apply" | "stopped-nat-original" | "retire" | "retirement-original" | "retired-inverse-review"
-        | "retired-inverse-prepare" | "retired-inverse-apply" | "retired-inverse-original" => None,
+        | "retired-inverse-prepare" | "retired-inverse-apply" | "retired-inverse-original"
+        | "handback-release-review" | "handback-release-prepare" | "handback-release-original" => None,
         "prepare" => Some("network.nm.ownership.startup.prepare"),
         "verify" => Some("network.nm.ownership.startup.verify"),
         "stop" => Some("network.nm.ownership.startup.stop"),
@@ -191,9 +192,19 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
     let inverse_digest = matches!(phase.as_str(), "retired-inverse-prepare" | "retired-inverse-apply");
     let borrowed = phase == "retired-handback-source-fd";
     let handback = phase == "retired-handback-source" || borrowed;
+    let release = matches!(phase.as_str(), "handback-release-review" | "handback-release-prepare" | "handback-release-original");
+    let release_prepare = phase == "handback-release-prepare";
     let stopped_nat = matches!(phase.as_str(), "stopped-nat-review" | "stopped-nat-apply" | "stopped-nat-original");
     let review_required = matches!(phase.as_str(), "stopped-nat-apply" | "stopped-nat-original");
-    ensure!(rest.len() == usize::from(phase == "seal" || handback || inverse_digest || stopped_nat) + usize::from(borrowed),
+    let release_arguments = if release {
+        let [matrix, restore, expected @ ..] = rest else {
+            anyhow::bail!("INVALID_ARGUMENT: original NM and Core recovery IDs required");
+        };
+        ensure!(expected.len() == usize::from(release_prepare)
+            && expected.first().is_none_or(|sha| hex(sha, 64)), "INVALID_ARGUMENT: approved release review SHA-256 required");
+        Some((template::operation(matrix)?, handback_release::restore_id(restore)?.to_owned(), expected.first().cloned()))
+    } else { None };
+    ensure!(release || rest.len() == usize::from(phase == "seal" || handback || inverse_digest || stopped_nat) + usize::from(borrowed),
         "INVALID_ARGUMENT: unexpected native startup arguments");
     let expected = if inverse_digest {
         ensure!(hex(&rest[0], 64), "INVALID_ARGUMENT: expected a reviewed SHA-256");
@@ -210,7 +221,7 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
         {
             let guard = if let Some(fd) = descriptor {
                 Guard::borrowed_retired_inverse(root, fd)?
-            } else if inverse_digest || handback {
+            } else if inverse_digest || handback || release {
                 Guard::acquire_existing_for(root, Subsystem::RetiredInverse, Duration::from_secs(3))?
             } else if review_required {
                 Guard::acquire_existing_for(root, Subsystem::Firewall, Duration::from_secs(3))?
@@ -227,6 +238,23 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
             }
             if phase == "retirement-original" {
                 return store.retirement_original(&journal, &plan);
+            }
+            if let Some((matrix, restore, expected)) = release_arguments {
+                let retired = store.retirement_original(&journal, &plan)?;
+                guard.require_original_exclusive(root)?;
+                if phase == "handback-release-original" {
+                    return store.release_original(id, matrix, &restore, &retired);
+                }
+                let transfer = plan.baseline.native_transfer.as_ref().context("CONFLICT: original native transfer missing")?;
+                let mut coordinator = Coordinator::observer(broker::open_reviewed_scope()?, root);
+                coordinator.use_native_startup_profile();
+                let source = store.handback_source(root, &retired, transfer, &coordinator, matrix)?;
+                let review = store.review_release(&journal, &plan, matrix, &restore, &retired, &source)?;
+                guard.require_original_exclusive(root)?;
+                if let Some(expected) = expected {
+                    return store.prepare_release(id, review, &expected);
+                }
+                return Ok(json!({"reviewSha256":digest(&review)?,"review":review}));
             }
             if phase == "stopped-nat-original" {
                 let matrix = template::operation(rest_id.as_deref().context("INVALID_ARGUMENT: archived NM operation required")?)?;

@@ -22,6 +22,8 @@ mod native_store;
 #[cfg(target_os = "linux")]
 mod retirement;
 #[cfg(target_os = "linux")]
+mod handback_release;
+#[cfg(target_os = "linux")]
 pub(crate) mod retired_inverse;
 #[cfg(target_os = "linux")]
 pub(crate) use retired_inverse::require_retired_native;
@@ -292,9 +294,13 @@ fn read(path: &Path) -> Result<Vec<u8>> {
 
 /// Read and fsync the same no-follow descriptor. Reopening the pathname after
 /// checking bytes could sync a replacement, including a link to another file.
-struct BoundFile { path: PathBuf, directory: File, file: File, bytes: Vec<u8>, observed: fs::Metadata }
+struct BoundFile { path: PathBuf, directory: File, file: File, bytes: Vec<u8>, observed: fs::Metadata, layout: FileMetadata }
 impl BoundFile {
     fn open(path: &Path, limit: u64) -> Result<Self> {
+        Self::open_owned(path, limit, FileMetadata::private())
+    }
+
+    fn open_owned(path: &Path, limit: u64, layout: FileMetadata) -> Result<Self> {
         let directory = OpenOptions::new().read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path.parent().context("ownership parent")?)?;
@@ -305,7 +311,7 @@ impl BoundFile {
         let mut file = unsafe { File::from_raw_fd(fd) };
         let before = file.metadata()?;
         ensure!(before.is_file() && before.nlink() == 1 && before.len() <= limit
-            && FileMetadata::from_fs(&before) == FileMetadata::private(),
+            && FileMetadata::from_fs(&before) == layout,
             "FORBIDDEN: unsafe ownership evidence file");
         let mut bytes = Vec::new();
         (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
@@ -313,7 +319,7 @@ impl BoundFile {
         ensure!(bytes.len() as u64 == before.len() && bytes.len() as u64 <= limit
             && before.len() == after.len() && before.ctime() == after.ctime()
             && before.ctime_nsec() == after.ctime_nsec(), "CONFLICT: ownership evidence changed during read");
-        let result = Self { path: path.into(), directory, file, bytes, observed: after };
+        let result = Self { path: path.into(), directory, file, bytes, observed: after, layout };
         result.verify_binding()?;
         Ok(result)
     }
@@ -323,9 +329,9 @@ impl BoundFile {
         let path = fs::symlink_metadata(&self.path)?;
         let file = self.file.metadata()?;
         ensure!(parent.is_dir() && parent.dev() == directory.dev() && parent.ino() == directory.ino()
-            && parent.uid() == unsafe { libc::geteuid() } && parent.mode() & 0o022 == 0
+            && parent.uid() == self.layout.uid && parent.mode() & 0o022 == 0
             && path.is_file() && path.dev() == file.dev() && path.ino() == file.ino()
-            && path.nlink() == 1 && FileMetadata::from_fs(&path) == FileMetadata::private()
+            && path.nlink() == 1 && FileMetadata::from_fs(&path) == self.layout
             && file.nlink() == 1 && file.len() == self.observed.len()
             && file.ctime() == self.observed.ctime() && file.ctime_nsec() == self.observed.ctime_nsec(),
             "CONFLICT: ownership evidence path was replaced");
