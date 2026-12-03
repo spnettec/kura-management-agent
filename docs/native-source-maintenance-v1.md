@@ -788,3 +788,46 @@ disabled. Live complete/publication interruption was not injected; only the
 scoped fixture covers those failures. Positive production stage/crypto/channel,
 real retained material/TLS/business/UNKNOWN migration and the full matrix/all12
 parents remain internal pending, with only the original3 external deferrals.
+
+## Installed Core loader maintenance
+
+Use `prepare-installed-core-loader-update` when an initialized native Agent
+already has a local Kura peer and the next Core release changes the loader
+digest with the same Java bridge JAR. The candidate Core must use the same
+packaged Main unit and runtime home. The operation preserves the existing
+local peer, remote-switch delegation, and any staged-material authorization
+for an unbound gateway. It also preserves remote OFF. A gateway with retained
+enrollment material or business data needs its corresponding joint
+maintenance path.
+
+Stage the reviewed Agent and Core Debian archives in a private Root-owned
+directory and verify both against the reviewed release checksums. Extract the
+new Agent archive to a separate private review directory. The reviewed
+`runtime_setup.py` and its adjacent `setup.py` provide the preparation
+entry point before the newer Agent is installed.
+
+```sh
+systemctl stop kura.service kura-management-agent-v2.service \
+  kura-management-agent-enrollment.socket kura-management-enrollment-reader.socket
+python3 -I -B "$review/usr/lib/kura-management-agent/runtime_setup.py" \
+  prepare-installed-core-loader-update --request-id "$operation" \
+  --initialization-id "$initialization" --package "$agent_deb" \
+  --sha256 "$agent_sha256" --core-package "$core_deb" --core-sha256 "$core_sha256"
+dpkg --unpack "$core_deb"
+dpkg --configure kura-core
+dpkg --unpack "$agent_deb"
+dpkg --configure kura-management-agent
+kura-agent-setup source-update-status --request-id "$operation" \
+  --initialization-id "$initialization"
+```
+
+Preparation records the original Root, boot, permissions, releases, and
+unchanged state before installing a persistent maintenance mask for the Agent.
+The same Root can resume after systemd PID 1 restarts while the original Linux
+boot and signed Core fence remain in scope. Stop and drain the two material
+sockets again if systemd activated them during that restart. The Agent package
+requires the reviewed Core package, installed maintainer hashes, and original
+signed capture, READY, broker resume, and configured receipts before it admits
+the new loader. After `APPLIED`, the maintenance mask is removed and both
+units remain stopped until the administrator starts the Agent and then Core.
+Keep the original operation, archives, and receipts for any interrupted step.
