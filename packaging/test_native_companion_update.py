@@ -393,6 +393,17 @@ class CompanionUpdateTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'Invalid Core data handoff signature'):
                 self.complete()
             record.write_text(self.profile.encode({**receipt,'tag':valid_tag}))
+            loader = native.InstalledCoreLoaderUpdate(self.source)
+            joint_ticket = {'installedCoreLoader': {
+                'core': {'root':proof['root'],'home':str(Path(path).parent)},
+                'package':proof['packages']['kura-core'],
+            }, 'state':ticket['state']}
+            observed = {**ticket['state'], path:stamp[:8]+[new_ctime,stamp[9]]}
+            wrong_inode = {**observed, path:[stamp[0],stamp[1]+1,*observed[path][2:]]}
+            with self.assertRaisesRegex(RuntimeError,'Original runtime data directory identity changed'):
+                loader.verify_enrolled_data(joint_ticket,wrong_inode)
+            loader.verify_enrolled_data(joint_ticket,observed)
+            self.assertEqual(observed,ticket['state'])
             original_replace=self.source.replace
 
             def interrupt_peer_publication(name,*args,**kwargs):

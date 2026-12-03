@@ -796,9 +796,12 @@ already has a local Kura peer and the next Core release changes the loader
 digest with the same Java bridge JAR. The candidate Core must use the same
 packaged Main unit and runtime home. The operation preserves the existing
 local peer, remote-switch delegation, and any staged-material authorization
-for an unbound gateway. It also preserves remote OFF. A gateway with retained
-enrollment material or business data needs its corresponding joint
-maintenance path.
+for an unbound gateway. It also preserves remote OFF. For a bound gateway,
+turn off the remote connection through GWT before stopping the services,
+then add `--preserve-enrollment "$current_enrollment_request"` to preparation.
+Use the current enrollment request UUID from that gateway. Preparation checks
+the original certificate and binding lineage and inspects a protected copy of
+the existing execution database and WAL under the native Agent UID.
 
 Stage the reviewed Agent and Core Debian archives in a private Root-owned
 directory and verify both against the reviewed release checksums. Extract the
@@ -828,6 +831,10 @@ boot and signed Core fence remain in scope. Stop and drain the two material
 sockets again if systemd activated them during that restart. The Agent package
 requires the reviewed Core package, installed maintainer hashes, and original
 signed capture, READY, broker resume, and configured receipts before it admits
-the new loader. After `APPLIED`, the maintenance mask is removed and both
-units remain stopped until the administrator starts the Agent and then Core.
+the new loader. For retained enrollment, it also verifies the signed exchange
+of the original Core data directory and compares the original credential and
+business inventory at admission and publication. After `APPLIED`, the
+maintenance mask is removed and both units remain stopped until the
+administrator starts the Agent and then Core. Reopen the remote connection
+explicitly and verify the original registration from the center.
 Keep the original operation, archives, and receipts for any interrupted step.
