@@ -186,6 +186,10 @@ fn run() -> Result<()> {
         );
         return Ok(());
     }
+    if args.as_slice() == [std::ffi::OsStr::new("--supports-firewall-only-boot")] {
+        println!("1");
+        return Ok(());
+    }
     if args.as_slice() == [std::ffi::OsStr::new("--check-receipt")] {
         let mut input = io::stdin().lock();
         let intent = frame(&mut input, 2 * 1024 * 1024)?;

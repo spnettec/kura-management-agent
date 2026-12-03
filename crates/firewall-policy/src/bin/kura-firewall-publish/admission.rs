@@ -255,7 +255,9 @@ mod linux {
                 };
                 ensure!(
                     !exists(Path::new(site))?
-                        && binding["profile"] == "networking"
+                        && (binding["profile"] == "networking"
+                            || (binding["profile"] == "firewall-only"
+                                && binding["scaffold"].is_object()))
                         && binding["root"] == identity(&fs::metadata("/")?)
                         && binding["state"] == identity(&dir)
                         && binding["namespace"] == identity(&fs::metadata("/proc/self/ns/net")?)
