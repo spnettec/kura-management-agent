@@ -2084,7 +2084,17 @@ class KuraPeer:
                 raise RuntimeError('Configured Networking package does not own the reviewed Core drop-in template')
         # The installed source template can use the protected Core code group.
         # The systemd vendor copy continues to require exactly Root:Root 0644.
-        template_sha = self.core_template(core_home, 'libexec/addons/networking/kura-networking.conf')
+        relative = 'libexec/addons/networking/kura-networking.conf'
+        try:
+            template_sha = self.core_template(core_home, relative)
+        except FileNotFoundError:
+            if not self.profile.starting_daemon:
+                raise
+            # Core detaches sibling templates until postinst restores them.
+            # The existing vendor copy and its effective capabilities are
+            # still checked against the reviewed template from this upgrade.
+            self.core_upgrade()
+            template_sha = self.core_template(self.legacy.path(self.CORE_UPGRADE), relative)
         if (template_sha not in self.REVIEWED_NETWORKING_DROP_INS
                 or self.profile.asset(self.NETWORKING_DROP_IN, maximum=4096) != template_sha):
             raise RuntimeError('Core Networking drop-in differs from its reviewed package template')

@@ -348,6 +348,28 @@ class NativeProfileTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'Unreviewed effective Core unit'):
                     peer.core(descriptor, bridge)
 
+    def test_cold_peer_uses_only_the_reviewed_template_from_the_current_core_upgrade(self):
+        peer = native.KuraPeer(self.native)
+        home = self.setup.path('/opt/eclipse/kura')
+        staged = self.setup.path(peer.CORE_UPGRADE)
+        package = subprocess.CompletedProcess([], 0, 'installed')
+        owner = subprocess.CompletedProcess([], 0, 'kura-networking: ' + peer.NETWORKING_TEMPLATE)
+        digest = peer.NETWORKING_DROP_IN_SHA256
+        with patch.object(self.setup, 'run', side_effect=[package, owner] * 3), patch.object(
+                peer, 'core_template', side_effect=[FileNotFoundError(), FileNotFoundError(), digest,
+                                                   FileNotFoundError(), 'f' * 64]) as template, patch.object(
+                peer, 'core_upgrade') as maintenance, patch.object(self.native, 'asset', return_value=digest), \
+                patch.object(peer, 'networking_capability_scope') as capabilities:
+            with self.assertRaises(FileNotFoundError):
+                peer.networking_drop_in('a' * 64, home)
+            maintenance.assert_not_called()
+            self.native.starting_daemon = True
+            self.assertEqual(digest, peer.networking_drop_in('a' * 64, home))
+            self.assertEqual(staged, template.call_args.args[0])
+            capabilities.assert_called_once_with('a' * 64, set())
+            with self.assertRaisesRegex(RuntimeError, 'differs from its reviewed package template'):
+                peer.networking_drop_in('a' * 64, home)
+
     def test_kura_peer_accepts_only_the_reviewed_loaded_generation_wiring(self):
         peer = native.KuraPeer(self.native)
         core_home = self.setup.path('/opt/eclipse/kura')
