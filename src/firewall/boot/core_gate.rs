@@ -35,6 +35,7 @@ struct Proof {
 enum BootState {
     OriginalEpoch,
     Rebound,
+    HandbackReleased,
 }
 
 fn peer(socket: RawFd) -> Result<libc::ucred> {

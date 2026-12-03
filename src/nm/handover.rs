@@ -456,13 +456,24 @@ impl Store {
     }
     fn check_marker(&self, journal: &Journal) -> Result<MarkerIdentity> {
         if let Some(pair) = self.read_root_pair()? {
-            return Self::checked_network_identity(journal, pair.network);
+            #[cfg(target_os = "linux")]
+            let observed = match pair.network {
+                None => self.historical_release_fence(journal, &self.marker)?,
+                present => present,
+            };
+            #[cfg(not(target_os = "linux"))]
+            let observed = pair.network;
+            return Self::checked_network_identity(journal, observed);
         }
         // The fixed system parent may be traversable by Kura; it is not a private
         // journal directory and must never be chmod'ed to 0700 by this code.
         let parent = fs::symlink_metadata(self.marker.parent().context("marker parent")?)?;
         ensure!(parent.is_dir() && parent.uid() == unsafe { libc::geteuid() }
             && parent.mode() & 0o022 == 0, "FORBIDDEN: unsafe network owner marker parent");
+        #[cfg(target_os = "linux")]
+        if let Some(archived) = self.historical_release_fence(journal, &self.marker)? {
+            return Self::checked_network_identity(journal, Some(archived));
+        }
         let file = BoundFile::open(&self.marker, 16384)?;
         ensure!(file.bytes == Self::marker_bytes(journal)?,
             "CONFLICT: network owner marker is not this original operation");

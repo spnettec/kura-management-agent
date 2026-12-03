@@ -4,10 +4,9 @@ use super::*;
 use crate::nm::{coordinator::Coordinator, transaction};
 
 impl Store {
-    pub(in crate::nm::handover) fn handback_source(
-        &self, root: &Path, retirement: &Value, transfer: &native::Transfer,
-        coordinator: &Coordinator, matrix: uuid::Uuid,
-    ) -> Result<Value> {
+    pub(in crate::nm::handover) fn handback_inverse(
+        &self, root: &Path, retirement: &Value,
+    ) -> Result<(Value, Value, Epoch, Value)> {
         let original = self.inverse_original(root, retirement)?;
         ensure!(original["state"] == "RETIRED_INVERSE_APPLIED",
             "OUTCOME_UNKNOWN: original inverse has no completed receipt");
@@ -25,6 +24,14 @@ impl Store {
                 && current["reviewSha256"] == original["reviewSha256"],
             "CONFLICT: retired handback Root or approval changed");
 
+        Ok((original, current, epoch, root_id))
+    }
+
+    pub(in crate::nm::handover) fn handback_source(
+        &self, root: &Path, retirement: &Value, transfer: &native::Transfer,
+        coordinator: &Coordinator, matrix: uuid::Uuid,
+    ) -> Result<Value> {
+        let (original, current, epoch, root_id) = self.handback_inverse(root, retirement)?;
         let dir = root.join("nm/history");
         let read = |suffix: &str| BoundFile::open(&dir.join(format!("{matrix}.{suffix}.json")), LIMIT);
         let (journal, intent, terminal, profile) =

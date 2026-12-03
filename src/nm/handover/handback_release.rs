@@ -2,6 +2,8 @@
 //! Preparation retains evidence only. A separate release must consume this plan.
 use super::*;
 
+mod execution;
+
 const PUBLICATIONS: &str = "/var/lib/kura-key-service/nm-handbacks";
 const SNAPSHOTS: &str = "/opt/eclipse/kura/user/snapshots";
 const MAX_RECEIPT: u64 = 65_536;
@@ -168,7 +170,7 @@ impl Store {
         Ok(record)
     }
 
-    pub(super) fn release_original(&self, parent: uuid::Uuid, matrix: uuid::Uuid, restore: &str, retirement: &Value) -> Result<Value> {
+    fn read_release_plan(&self, parent: uuid::Uuid) -> Result<Value> {
         let path = self.release_path(parent);
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound =>
@@ -181,14 +183,30 @@ impl Store {
         ensure!(record["schemaVersion"] == 1 && record["state"] == "NM_HANDBACK_RELEASE_PREPARED"
             && record["reviewSha256"] == digest(review)? && review["state"] == "NM_HANDBACK_RELEASE_REVIEWED"
             && review["operationId"] == json!(parent)
-            && review["matrixOperationId"] == json!(matrix) && review["restoreId"] == restore
-            && review["retirementSha256"] == retirement["retirementSha256"]
             && review["systemRoot"] == identity(&fs::symlink_metadata("/")?)
             && review["ownerGrant"] == false && review["kernelEffect"] == false,
             "CONFLICT: prepared handback release belongs to another original");
         file.verify_binding()?;
         Ok(record)
     }
+
+    pub(super) fn release_original(&self, parent: uuid::Uuid, matrix: uuid::Uuid, restore: &str, retirement: &Value) -> Result<Value> {
+        let plan = self.read_release_plan(parent)?;
+        let review = &plan["review"];
+        ensure!(review["matrixOperationId"] == json!(matrix) && review["restoreId"] == restore
+            && review["retirementSha256"] == retirement["retirementSha256"],
+            "CONFLICT: prepared release does not match the original matrix, recovery and retirement");
+        Ok(plan)
+    }
+
+    pub(super) fn historical_release_fence(&self, journal: &Journal, path: &Path) -> Result<Option<MarkerIdentity>> {
+        if !execution::absent(path)? {
+            return Ok(None);
+        }
+        self.release_execution(journal.operation_id)?
+            .map(|execution| execution.files()?.archived_marker(path)).transpose()
+    }
+
 }
 
 #[cfg(test)]

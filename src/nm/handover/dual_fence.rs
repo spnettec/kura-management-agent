@@ -103,10 +103,22 @@ impl Store {
             return Ok(None);
         };
         if let Some(pair) = self.read_root_pair()? {
-            return Self::checked_firewall_identity(journal, plan, pair.firewall);
+            #[cfg(target_os = "linux")]
+            let observed = match pair.firewall {
+                None => self.historical_release_fence(journal, &self.firewall_marker_path()?)?,
+                present => present,
+            };
+            #[cfg(not(target_os = "linux"))]
+            let observed = pair.firewall;
+            return Self::checked_firewall_identity(journal, plan, observed);
         }
         origin.validate()?;
-        let file = BoundFile::open(&self.firewall_marker_path()?, 16384)?;
+        let path = self.firewall_marker_path()?;
+        #[cfg(target_os = "linux")]
+        if let Some(archived) = self.historical_release_fence(journal, &path)? {
+            return Self::checked_firewall_identity(journal, plan, Some(archived));
+        }
+        let file = BoundFile::open(&path, 16384)?;
         let identity = file.marker()?;
         match &origin.kind {
             Kind::Retained => ensure!(

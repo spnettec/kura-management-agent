@@ -545,3 +545,37 @@ mod kernel_tests;
 
 #[cfg(any(target_os = "linux", test))]
 mod retired;
+
+
+#[cfg(target_os = "linux")]
+pub(in crate::nm::handover) fn release_kernel(
+    observed: &Value, inverse: &Value, commands: &[Value],
+) -> Result<Value> {
+    let table = crate::nm::coordinator::NAT_TABLE;
+    let before = Snapshot::read(&canonical_source(observed)?)?;
+    let generation = before.generation.context("CONFLICT: release generation missing")?;
+    let before_hash = before.digest()?;
+    ensure!(inverse["generation"] == generation && inverse["kernelSha256"] == before_hash,
+        "CONFLICT: release kernel differs from the original inverse receipt");
+    let mut after = before.clone();
+    let batch = if commands.is_empty() {
+        ensure!(before.table_absent(table), "CONFLICT: unapproved automatic NAT table");
+        Value::Null
+    } else {
+        boot::remove_automatic_nat(&mut after);
+        observation::require_automatic_nat(&before, &after, commands)?;
+        after.generation = Some(next_generation(generation));
+        let batch = json!({"expectedGeneration":generation,"nftables":[
+            {"delete":{"table":{"family":"inet","name":table}}}
+        ]});
+        raw::writer::encode(&batch)?;
+        batch
+    };
+    Ok(json!({"beforeSha256":before_hash,"afterSha256":after.digest()?,
+        "beforeGeneration":generation,"afterGeneration":after.generation,"batch":batch}))
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::nm::handover) fn release_kernel_digest(observed: &Value) -> Result<String> {
+    Snapshot::read(&canonical_source(observed)?)?.digest()
+}

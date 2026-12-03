@@ -253,9 +253,18 @@ pub(crate) fn rebind_imported_boot(root: &Path, observe: impl FnOnce() -> Result
 /// still uses the physical epoch in which the original transfer was applied.
 #[cfg(target_os = "linux")]
 pub(crate) fn require_native_core_boot(root: &Path, observe: impl FnOnce() -> Result<Value>) -> Result<Value> {
-    super::require_unretired_native(root)?;
     let epoch = native::epoch::Epoch::capture()?;
-    let result = require_native_core_boot_at(root, &Store::new(root), &epoch, observe)?;
+    let store = Store::new(root);
+    if let Some((journal, plan)) = store.load()? {
+        if let Some(execution) = store.release_execution(journal.operation_id)? {
+            store.retirement_original(&journal, &plan)?;
+            execution.completed(&store)?.context("OUTCOME_UNKNOWN: original ownership release is incomplete")?;
+            epoch.require(&native::epoch::Epoch::capture()?)?;
+            return Ok(json!({"state":"HANDBACK_RELEASED","bootId":epoch.boot_id()}));
+        }
+    }
+    super::require_unretired_native(root)?;
+    let result = require_native_core_boot_at(root, &store, &epoch, observe)?;
     epoch.require(&native::epoch::Epoch::capture()?)?;
     Ok(result)
 }

@@ -216,6 +216,10 @@ impl AutomaticNatBoot {
         &self.0.receipt_sha256
     }
 
+    pub(in crate::nm) fn operation_id(&self) -> uuid::Uuid {
+        self.0.operation_id
+    }
+
     pub(crate) fn needs_forwarding(&self) -> bool {
         self.0.nat.is_some()
     }

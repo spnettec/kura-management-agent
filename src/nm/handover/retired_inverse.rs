@@ -310,6 +310,8 @@ pub(crate) fn boot(
     let (journal, plan) = store
         .load()?
         .context("CONFLICT: original inverse owner missing")?;
+    ensure!(store.release_execution(journal.operation_id)?.is_none(),
+        "FORBIDDEN: original handback release prevents Agent firewall boot replay");
     let retired = store.retirement_original(&journal, &plan)?;
     let approval = store
         .approval(&retired)?

@@ -179,7 +179,7 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
         "retired-handback-source-fd" | "retired-handback-source" | "original" | "seal" | "stopped-source"
         | "stopped-nat-review" | "stopped-nat-apply" | "stopped-nat-original" | "retire" | "retirement-original" | "retired-inverse-review"
         | "retired-inverse-prepare" | "retired-inverse-apply" | "retired-inverse-original"
-        | "handback-release-review" | "handback-release-prepare" | "handback-release-original" => None,
+        | "handback-release-review" | "handback-release-prepare" | "handback-release-original" | "handback-release-apply" => None,
         "prepare" => Some("network.nm.ownership.startup.prepare"),
         "verify" => Some("network.nm.ownership.startup.verify"),
         "stop" => Some("network.nm.ownership.startup.stop"),
@@ -192,15 +192,15 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
     let inverse_digest = matches!(phase.as_str(), "retired-inverse-prepare" | "retired-inverse-apply");
     let borrowed = phase == "retired-handback-source-fd";
     let handback = phase == "retired-handback-source" || borrowed;
-    let release = matches!(phase.as_str(), "handback-release-review" | "handback-release-prepare" | "handback-release-original");
-    let release_prepare = phase == "handback-release-prepare";
+    let release = matches!(phase.as_str(), "handback-release-review" | "handback-release-prepare" | "handback-release-original" | "handback-release-apply");
+    let release_digest = matches!(phase.as_str(), "handback-release-prepare" | "handback-release-apply");
     let stopped_nat = matches!(phase.as_str(), "stopped-nat-review" | "stopped-nat-apply" | "stopped-nat-original");
     let review_required = matches!(phase.as_str(), "stopped-nat-apply" | "stopped-nat-original");
     let release_arguments = if release {
         let [matrix, restore, expected @ ..] = rest else {
             anyhow::bail!("INVALID_ARGUMENT: original NM and Core recovery IDs required");
         };
-        ensure!(expected.len() == usize::from(release_prepare)
+        ensure!(expected.len() == usize::from(release_digest)
             && expected.first().is_none_or(|sha| hex(sha, 64)), "INVALID_ARGUMENT: approved release review SHA-256 required");
         Some((template::operation(matrix)?, handback_release::restore_id(restore)?.to_owned(), expected.first().cloned()))
     } else { None };
@@ -243,13 +243,34 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
                 let retired = store.retirement_original(&journal, &plan)?;
                 guard.require_original_exclusive(root)?;
                 if phase == "handback-release-original" {
-                    return store.release_original(id, matrix, &restore, &retired);
+                    let plan = store.release_original(id, matrix, &restore, &retired)?;
+                    if let Some(execution) = store.release_execution(id)? {
+                        return Ok(execution.completed(&store)?.unwrap_or_else(|| json!({
+                            "state":"NM_HANDBACK_RELEASE_IN_PROGRESS","operationId":id,
+                            "reviewSha256":plan["reviewSha256"],"agentOwnerGrant":false
+                        })));
+                    }
+                    return Ok(plan);
                 }
-                let transfer = plan.baseline.native_transfer.as_ref().context("CONFLICT: original native transfer missing")?;
-                let mut coordinator = Coordinator::observer(broker::open_reviewed_scope()?, root);
-                coordinator.use_native_startup_profile();
-                let source = store.handback_source(root, &retired, transfer, &coordinator, matrix)?;
-                let review = store.review_release(&journal, &plan, matrix, &restore, &retired, &source)?;
+                let review_source = || {
+                    let transfer = plan.baseline.native_transfer.as_ref().context("CONFLICT: original native transfer missing")?;
+                    let mut coordinator = Coordinator::observer(broker::open_reviewed_scope()?, root);
+                    coordinator.use_native_startup_profile();
+                    let source = store.handback_source(root, &retired, transfer, &coordinator, matrix)?;
+                    let review = store.review_release(&journal, &plan, matrix, &restore, &retired, &source)?;
+                    Ok::<_, anyhow::Error>((review, source))
+                };
+                if phase == "handback-release-apply" {
+                    let prepared = store.release_original(id, matrix, &restore, &retired)?;
+                    return store.apply_release(&guard, &journal, prepared, expected.as_deref().unwrap(), || {
+                        let (review, source) = review_source()?;
+                        let (_, inverse, _, _) = store.handback_inverse(root, &retired)?;
+                        ensure!(source["currentInverseSha256"] == digest(&inverse)?,
+                            "CONFLICT: original inverse changed after release review");
+                        Ok((review, inverse["readback"].clone()))
+                    });
+                }
+                let (review, _) = review_source()?;
                 guard.require_original_exclusive(root)?;
                 if let Some(expected) = expected {
                     return store.prepare_release(id, review, &expected);

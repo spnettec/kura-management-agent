@@ -700,6 +700,9 @@ pub(super) fn require_lease(root:&Path,id:uuid::Uuid,parent:&str,template:&str,r
 }
 
 #[cfg(target_os = "linux")]
+pub(super) use publication::ReleaseFiles;
+
+#[cfg(target_os = "linux")]
 pub(super) fn retired_release_files(root: &Path, id: uuid::Uuid, parent: &str) -> Result<Value> {
     let (plan, journal) = load(root, id, parent)?.context("NOT_FOUND: original completed startup")?;
     let association = proof(root, &plan, &journal)?;

@@ -352,6 +352,11 @@ pub(super) fn retired_release_files(root: &Path, plan: &Plan, journal: &Journal)
         "path":intent.arguments_path,"image":images[0].image,"parent":args.parent},
         "sourceProfileSha256":plan.source_profile_digest,"unit":plan.before_unit.unit}))
 }
+#[cfg(target_os = "linux")]
+mod release;
+#[cfg(target_os = "linux")]
+pub(in crate::nm::handover) use release::ReleaseFiles;
+
 pub(in crate::nm) enum StepResult {Observed(Value),Dispatch(Box<Command>)}
 pub(in crate::nm) struct Command {root:PathBuf,systemctl:PathBuf,plan:Plan,journal:Journal,intent:Intent,intent_hash:String,execution:execution::Execution}
 pub(super) fn begin(root:&Path,original:&Requirements,actor:&str,token:&str,systemctl:&Path)->Result<StepResult> {

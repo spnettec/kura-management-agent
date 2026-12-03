@@ -29,6 +29,36 @@ fn object_table(kind: &str, value: &Value) -> Result<(String, String)> {
     Ok((family.into(), table.into()))
 }
 
+pub(super) fn require_automatic_nat(
+    observed: &Snapshot, remainder: &Snapshot, commands: &[Value],
+) -> Result<()> {
+    let [table_command, chain_command, rule_commands @ ..] = commands else {
+        anyhow::bail!("CONFLICT: automatic NAT policy has no table and chain");
+    };
+    let declarations = observed.objects.iter().filter(|entry| crate::nm::ownership::is_automatic_nat_object(entry));
+    let actual: BTreeMap<_, _> = declarations.map(|entry| {
+        let (kind, body) = entry.as_object().unwrap().iter().next().unwrap();
+        (kind.as_str(), without_handle(body))
+    }).collect();
+    ensure!(actual.len() == 2 && observed.objects.len() == remainder.objects.len() + 2
+        && actual.get("table") == Some(&table_command["create"]["table"])
+        && actual.get("chain") == Some(&chain_command["add"]["chain"]),
+        "CONFLICT: automatic NAT declarations differ from the confirmed policy");
+    let key = Chain { family: "inet".into(), table: crate::nm::coordinator::NAT_TABLE.into(), name: "postrouting".into() };
+    let rows = observed.rules.get(&key).context("CONFLICT: automatic NAT rules missing")?;
+    ensure!(!rule_commands.is_empty() && rows.len() == rule_commands.len()
+        && observed.rules.len() == remainder.rules.len() + 1,
+        "CONFLICT: automatic NAT rule count or chain differs from the confirmed policy");
+    for (row, command) in rows.iter().zip(rule_commands) {
+        let wanted = &command["add"]["rule"];
+        let raw = observed.payloads.get(&(key.clone(), handle(row)?))
+            .context("CONFLICT: automatic NAT raw rule missing")?;
+        ensure!(without_handle(row) == *wanted && raw::matcher::replacement_matches(raw, wanted)?,
+            "CONFLICT: automatic NAT rule or raw expression differs from the confirmed policy");
+    }
+    Ok(())
+}
+
 impl CurrentSource {
     /// Recognize a single, independently authorized creation of automatic NAT.
     /// Full outside-table identity and the immediate kernel generation are required.
@@ -44,31 +74,7 @@ impl CurrentSource {
         ensure!(remainder.digest()? == self.snapshot.digest()?,
             "CONFLICT: native source changed outside the confirmed automatic NAT table");
 
-        let [table_command, chain_command, rule_commands @ ..] = commands else {
-            anyhow::bail!("CONFLICT: automatic NAT policy has no table and chain");
-        };
-        let declarations = observed.objects.iter().filter(|entry| crate::nm::ownership::is_automatic_nat_object(entry));
-        let actual: BTreeMap<_, _> = declarations.map(|entry| {
-            let (kind, body) = entry.as_object().unwrap().iter().next().unwrap();
-            (kind.as_str(), without_handle(body))
-        }).collect();
-        ensure!(actual.len() == 2 && observed.objects.len() == remainder.objects.len() + 2
-            && actual.get("table") == Some(&table_command["create"]["table"])
-            && actual.get("chain") == Some(&chain_command["add"]["chain"]),
-            "CONFLICT: automatic NAT declarations differ from the confirmed policy");
-        let key = Chain { family: "inet".into(), table: table.into(), name: "postrouting".into() };
-        let rows = observed.rules.get(&key).context("CONFLICT: automatic NAT rules missing")?;
-        ensure!(!rule_commands.is_empty() && rows.len() == rule_commands.len()
-            && observed.rules.len() == remainder.rules.len() + 1,
-            "CONFLICT: automatic NAT rule count or chain differs from the confirmed policy");
-        for (row, command) in rows.iter().zip(rule_commands) {
-            let wanted = &command["add"]["rule"];
-            let raw = observed.payloads.get(&(key.clone(), handle(row)?))
-                .context("CONFLICT: automatic NAT raw rule missing")?;
-            ensure!(without_handle(row) == *wanted && raw::matcher::replacement_matches(raw, wanted)?,
-                "CONFLICT: automatic NAT rule or raw expression differs from the confirmed policy");
-        }
-        Ok(())
+        require_automatic_nat(observed, &remainder, commands)
     }
 
     pub(in crate::nm) fn observe_initial_automatic_nat(
