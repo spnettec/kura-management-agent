@@ -802,6 +802,12 @@ then add `--preserve-enrollment "$current_enrollment_request"` to preparation.
 Use the current enrollment request UUID from that gateway. Preparation checks
 the original certificate and binding lineage and inspects a protected copy of
 the existing execution database and WAL under the native Agent UID.
+For a renewed identity, preparation and package admission authenticate past
+renewals against the original published peer. The approved intent records that
+lineage. After unpacking the new Agent, publication checks the recorded lineage
+against the original operation and candidate files before changing the public
+peer. This keeps the old public peer available until the new source proof is
+ready.
 
 Stage the reviewed Agent and Core Debian archives in a private Root-owned
 directory and verify both against the reviewed release checksums. Extract the

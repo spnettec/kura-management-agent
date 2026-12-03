@@ -1024,7 +1024,7 @@ class SourceUpdate:
                 if (not isinstance(intent,dict) or value.get('retainedEnrollment')!=intent.get('retainedEnrollment')
                         or value['stateFingerprintSha256']!=self.digest(self.profile.encode(intent['state']).encode())):
                     raise RuntimeError('Original retained enrollment source proof changed')
-                RetainedEnrollment.summary(value['retainedEnrollment'], allow_renewed='installedCoreLoader' in value)
+                RetainedEnrollment.summary(value['retainedEnrollment'], retain_renewals='installedCoreLoader' in value)
             if 'retainedBusiness' in value or (isinstance(intent,dict) and 'retainedBusiness' in intent):
                 if (not isinstance(intent,dict) or value.get('retainedBusiness')!=intent.get('retainedBusiness')
                         or value['stateFingerprintSha256']!=self.digest(self.profile.encode(intent['state']).encode())):
@@ -1224,22 +1224,32 @@ class SourceUpdate:
         return result
 
     def enrolled_snapshot(self, local, expected=None, include_switch=True, include_transport=True, business=None,
-                          *, extra_assets=(), enrollment_id=None, allow_renewed=False):
+                          *, extra_assets=(), enrollment_id=None, allow_renewed=False, retain_renewals=False,
+                          publishing=False):
         self.profile.stopped('kura-management-agent.service');self.profile.stopped(V2_UNIT)
         KuraMaterial(self.profile).maintenance_stopped(local,retained=True)
         descriptor=self.profile.descriptor()
         with self.runtime_locks(descriptor):
             enrollment=RetainedEnrollment(self.profile,local)
-            summary=enrollment.inspect(allow_renewed=allow_renewed)
+            if expected is not None:
+                RetainedEnrollment.summary(expected, allow_renewed=allow_renewed, retain_renewals=retain_renewals)
+            # The old public peer and the new on-disk adapter coexist until
+            # publication. Use the already authenticated lineage across that
+            # interval and re-read every original receipt and candidate byte.
+            reviewed = expected.get('renewalLineage') if expected is not None and retain_renewals and publishing else None
+            summary=enrollment.inspect(allow_renewed=allow_renewed or retain_renewals, reviewed_lineage=reviewed)
+            if retain_renewals and enrollment.renewal_lineage is not None:
+                summary['renewalLineage'] = enrollment.renewal_lineage
             if enrollment_id is not None and summary['requestId']!=enrollment_id:
                 raise RuntimeError('Preserve the original enrollment UUID')
-            if expected is not None and summary!=RetainedEnrollment.summary(expected,allow_renewed=allow_renewed):
+            if expected is not None and summary!=expected:
                 raise RuntimeError('Original retained enrollment binding changed')
             assets=self.runtime_assets(descriptor,enrollment.directories,enrollment.files,actor=enrollment.actor,business=business is not None)
             report=None
             if business is not None:
+                scope = {'loader_transition': business['loaderTransition']} if 'loaderTransition' in business else {}
                 report=RetainedBusiness(self).inspect(business.get('packagePath'),business.get('packageSha256'),
-                    business['identity'],business['initializationId'],loader_transition=business.get('loaderTransition'))
+                    business['identity'],business['initializationId'],**scope)
                 if business.get('report') is not None and report!=business['report']:
                     raise RuntimeError('Original authenticated retained business inventory changed')
                 business['report']=report
@@ -1446,7 +1456,7 @@ class SourceUpdate:
                 raise RuntimeError('Original material authority changed during source maintenance')
             if 'retainedEnrollment' in ticket:
                 state, _ = self.enrolled_snapshot(context, ticket['retainedEnrollment'], business=business,
-                                                   allow_renewed='installedCoreLoader' in ticket)
+                    retain_renewals='installedCoreLoader' in ticket, publishing=publishing)
                 if installed_loader_ready:
                     InstalledCoreLoaderUpdate(self).verify_enrolled_data(ticket, state)
                 return state
@@ -1817,7 +1827,7 @@ class SourceUpdate:
                 material.maintenance_stopped(local_peer,retained=self.enrolled_material_kura_peer)
                 if self.enrolled_material_kura_peer:
                     snapshot,retained=self.enrolled_snapshot(local_peer, business=business,
-                        enrollment_id=self.preserve_enrollment, allow_renewed=joint is not None)
+                        enrollment_id=self.preserve_enrollment, retain_renewals=joint is not None)
                 else:snapshot=self.initial_snapshot(extra_config=['enrollment-relay-grant.json'])
             else:snapshot=self.initial_snapshot()
         else: snapshot=self.snapshot()
@@ -4034,18 +4044,24 @@ class RetainedEnrollment:
         self.core_uid,self.core_gid=local['kuraUid'],local['kuraGid']
         self.directories=set();self.files=set();self.core_assets=[];self.core_owners={};self.read_fingerprints={}
         self.actor='kura-uid:'+str(self.core_uid)
+        self.renewal_lineage=None
 
     @classmethod
-    def summary(cls,value,*,allow_renewed=False):
-        if (not isinstance(value,dict) or set(value)!=cls.SUMMARY_KEYS
+    def summary(cls,value,*,allow_renewed=False,retain_renewals=False):
+        generation=value.get('bindingGeneration') if isinstance(value,dict) else None
+        renewed=type(generation) is int and generation>1
+        required=cls.SUMMARY_KEYS | ({'renewalLineage'} if retain_renewals and renewed else set())
+        if (not isinstance(value,dict) or set(value)!=required
                 or type(value['schemaVersion']) is not int or value['schemaVersion']!=1
-                or type(value['bindingGeneration']) is not int or not 1<=value['bindingGeneration']<9223372036854775808
-                or not allow_renewed and value['bindingGeneration']!=1):
+                or type(generation) is not int or not 1<=generation<9223372036854775808
+                or renewed and not (allow_renewed or retain_renewals)):
             raise RuntimeError('Invalid original retained enrollment summary')
         for key in ['requestId','candidateId']:SourceUpdate.uuid(value[key])
         for key in ['identityReceiptSha256','stageSha256','coreContextSha256']:
             if not isinstance(value[key],str) or not re.fullmatch('[0-9a-f]{64}',value[key]):
                 raise RuntimeError('Invalid original retained enrollment digest')
+        if retain_renewals and renewed:
+            cls.validate_lineage(value['renewalLineage'])
         return value
 
     def name(self,path):
@@ -4099,7 +4115,7 @@ class RetainedEnrollment:
             except ValueError:raise RuntimeError('Invalid retained public certificate encoding') from None
         return blocks
 
-    def inspect(self,*,allow_renewed=False):
+    def inspect(self,*,allow_renewed=False,reviewed_lineage=None):
         if os.path.lexists(self.root/'identity-enrollment-pending.json'):
             raise RuntimeError('Pending original identity requires recovery, not source maintenance')
         base=self.root/'enrollment';self.directory(base)
@@ -4109,7 +4125,7 @@ class RetainedEnrollment:
         candidates=[(receipt,raw)]
         if allow_renewed and has_history:
             self.directory(base,children={'identity.json','candidates','renewals'})
-            candidates=self.inspect_renewals(base,raw)
+            candidates=self.inspect_renewals(base,raw,reviewed_lineage)
         else:
             self.directory(base,children={'identity.json','candidates'})
         for original,_ in candidates:
@@ -4134,16 +4150,22 @@ class RetainedEnrollment:
                  'coreContextSha256':self.source.digest(context_raw),'bindingGeneration':receipt['bindingGeneration']}
         return self.summary(summary,allow_renewed=allow_renewed)
 
-    def inspect_renewals(self,base,active):
-        inspector=RetainedBusiness(self.source)
-        identity=self.profile.descriptor()
-        image=inspector.image(None,None,identity)
-        report=inspector.execute_reader(image,identity,'inspect-retained-enrollment')
+    @staticmethod
+    def validate_lineage(report):
         if (not isinstance(report,dict) or set(report)!={'schemaVersion','candidates','renewals'}
                 or type(report['schemaVersion']) is not int or report['schemaVersion']!=1
                 or not isinstance(report['candidates'],list) or not report['candidates']
                 or not isinstance(report['renewals'],dict)):
             raise RuntimeError('Unreviewed retained enrollment inspection report')
+
+    def inspect_renewals(self,base,active,reviewed_lineage=None):
+        report=reviewed_lineage
+        if report is None:
+            inspector=RetainedBusiness(self.source)
+            identity=self.profile.descriptor()
+            image=inspector.image(None,None,identity)
+            report=inspector.execute_reader(image,identity,'inspect-retained-enrollment')
+        self.validate_lineage(report)
         operations=base/'renewals'
         self.directory(operations,children=report['renewals'])
         limits={'request.json':32768,'request-complete':65,'result.json':16384}
@@ -4167,6 +4189,7 @@ class RetainedEnrollment:
             candidates.append((receipt,raw))
         if candidates[0][1]!=active:
             raise RuntimeError('Current inspected enrollment receipt changed')
+        self.renewal_lineage=report
         return candidates
 
     def validate_receipt(self,receipt,*,allow_renewed):

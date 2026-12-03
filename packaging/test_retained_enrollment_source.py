@@ -119,6 +119,45 @@ class RetainedEnrollmentSourceTests(unittest.TestCase):
         self.assertEqual(self.source.status(self.case.operation)['state'],'UNKNOWN')
         self.assertEqual(self.case.sealed_files(),self.sealed)
 
+    def test_loader_publication_rechecks_the_original_inspected_renewal_lineage(self):
+        def reference(raw):
+            receipt=json.loads(raw)
+            fields=('candidateId','requestId','bindingGeneration')
+            return {**{key:receipt[key] for key in fields},'receiptSha256':self.source.digest(raw)}
+
+        original=(self.base/'identity.json').read_bytes()
+        self.stage_enrollment()
+        current=json.loads((self.base/'identity.json').read_bytes())
+        current.update(schema='yofc.agent.enrollment.v2',bindingGeneration=2,renewal={})
+        raw=json.dumps(current,separators=(',',':')).encode()
+        for path in [self.base/'identity.json',self.owned/'receipt.json',self.owned/'completed-intent.json']:
+            self.write(path,raw)
+        self.write(self.owned/'identity-complete',(self.source.digest(raw)+'\n').encode())
+        operation=str(uuid.uuid4())
+        record=self.base/'renewals'/operation
+        self.directory(record.parent)
+        self.directory(record)
+        files=('request.json','request-complete','result.json')
+        for name in files:
+            self.write(record/name,name.encode())
+        digests=''.join(self.source.digest((record/name).read_bytes()) for name in files)
+        report=dict(schemaVersion=1,candidates=[reference(raw),reference(original)],
+                    renewals={operation:self.source.digest(digests.encode())})
+        # The Rust inspector authenticates the lineage before the pending
+        # maintenance is created. This fixture exercises the Python readback.
+        with patch.object(native.RetainedBusiness,'image',return_value=b'reviewed inspector'), \
+                patch.object(native.RetainedBusiness,'execute_reader',return_value=report) as inspect:
+            state,binding=self.source.enrolled_snapshot(self.local,retain_renewals=True)
+            inspect.assert_called_once()
+        self.assertEqual(binding['renewalLineage'],report)
+        with patch.object(native.RetainedBusiness,'execute_reader',
+                          side_effect=AssertionError('inspector cannot verify the unpublished adapter')):
+            self.assertEqual(self.source.enrolled_snapshot(self.local,binding,retain_renewals=True,publishing=True),
+                             (state,binding))
+            self.write(record/'result.json',b'changed terminal receipt')
+            with self.assertRaisesRegex(RuntimeError,'Original inspected renewal operation changed'):
+                self.source.enrolled_snapshot(self.local,binding,retain_renewals=True,publishing=True)
+
     def test_changed_core_key_and_copied_key_cannot_bypass_public_key_verification(self):
         for path,core in [(self.slot/'private.pk8',True),(self.owned/'private.pk8',False)]:self.write(path,b'not a private key',core)
         with self.assertRaisesRegex(RuntimeError,'crypto verification'):self.prepare()
