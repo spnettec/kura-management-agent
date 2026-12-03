@@ -255,7 +255,14 @@ pub(crate) fn rebind_imported_boot(root: &Path, observe: impl FnOnce() -> Result
 pub(crate) fn require_native_core_boot(root: &Path, observe: impl FnOnce() -> Result<Value>) -> Result<Value> {
     let epoch = native::epoch::Epoch::capture()?;
     let store = Store::new(root);
-    if let Some((journal, plan)) = store.load()? {
+    super::history::require_settled(root)?;
+    let parent = store.load()?;
+    if parent.as_ref().is_none_or(|(journal, _)| matches!(journal.state, State::Prepared | State::Cancelled))
+        && super::history::ordinary_profile(root, true)?.is_some() {
+        epoch.require(&native::epoch::Epoch::capture()?)?;
+        return Ok(json!({"state":"HANDBACK_RELEASED","bootId":epoch.boot_id()}));
+    }
+    if let Some((journal, plan)) = parent {
         if let Some(execution) = store.release_execution(journal.operation_id)? {
             store.retirement_original(&journal, &plan)?;
             execution.completed(&store)?.context("OUTCOME_UNKNOWN: original ownership release is incomplete")?;

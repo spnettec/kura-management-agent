@@ -486,7 +486,7 @@ pub(super) fn seal(
     output: PathBuf,
     systemctl: &std::path::Path,
 ) -> Result<Value> {
-    seal_for(request, output, systemctl, None, || Ok(()))
+    seal_for(request, output, systemctl, None, None, || Ok(()))
 }
 
 #[cfg(target_os = "linux")]
@@ -494,14 +494,16 @@ pub(crate) fn seal_live_nm_source(
     request: PathBuf,
     output: PathBuf,
     unit: &crate::system_control::Unit,
+    retained_sha256: Option<&str>,
     recheck: impl FnOnce() -> Result<()>,
 ) -> Result<Value> {
-    seal_for(request, output, Path::new("/usr/bin/systemctl"), Some(unit), recheck)
+    seal_for(request, output, Path::new("/usr/bin/systemctl"), Some(unit), retained_sha256, recheck)
 }
 
 fn seal_for(
     request: PathBuf, output: PathBuf, systemctl: &Path,
     running: Option<&crate::system_control::Unit>,
+    retained_sha256: Option<&str>,
     recheck: impl FnOnce() -> Result<()>,
 ) -> Result<Value> {
     let raw = crate::controlled_startup::trusted_file(&request, 256 << 10)?;
@@ -590,7 +592,13 @@ fn seal_for(
         ensure!(stop_policy.as_ref() == Some(&crate::system_control::inspect_stop_policy(systemctl, &config)?),
             "CONFLICT: live packaged Core stop policy changed during startup seal");
     }
-    durable::publish_new(&output, &body, FileMetadata::private())?;
+    if let Some(expected) = retained_sha256 {
+        let retained = crate::controlled_startup::trusted_file(&output, 256 << 10)?;
+        ensure!(durable::hash(&retained) == expected && retained == body,
+            "CONFLICT: retained ordinary profile differs from the freshly verified declaration");
+    } else {
+        durable::publish_new(&output, &body, FileMetadata::private())?;
+    }
     Ok(
         json!({"schema":1,"profileId":config.profile_id,"unit":config.unit,"grantSha256":durable::hash(&body),"unitDefinitionSha256":config.unit_definition_sha256,"unitStarted":false,"unitEnabled":false,"launcherKind":config.launcher_kind}),
     )

@@ -247,7 +247,15 @@ impl Guard {
         Self::validate_file(&file.metadata()?)?;
         Ok(file)
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn require_archive_source(&self, root: &Path) -> Result<()> {
+        self.require_original_exclusive(root)?;
+        Self::admit(root, Subsystem::RetiredInverse)
+    }
+
     fn admit(root: &Path, caller: Subsystem) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        crate::nm::handover::history::require_settled(root)?;
         if caller != Subsystem::FirewallBoot {
             #[cfg(target_os = "linux")]
             if caller == Subsystem::RetiredInverse {

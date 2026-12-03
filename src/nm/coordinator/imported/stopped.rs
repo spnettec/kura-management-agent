@@ -51,7 +51,7 @@ impl Coordinator {
     }
 
     #[cfg(target_os = "linux")]
-    fn require_retirement_children_settled(&self, deadline: Instant) -> Result<()> {
+    pub(in crate::nm) fn require_retirement_children_settled(&self, deadline: Instant) -> Result<()> {
         ensure!(self.journal()?.is_none(), "CONFLICT: archive the original NM transaction before retirement");
         ensure!(self.checkpoints(deadline)?.is_empty(), "CONFLICT: settle NetworkManager checkpoints before retirement");
         Ok(())

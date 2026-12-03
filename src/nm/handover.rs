@@ -24,6 +24,8 @@ mod retirement;
 #[cfg(target_os = "linux")]
 mod handback_release;
 #[cfg(target_os = "linux")]
+pub(crate) mod history;
+#[cfg(target_os = "linux")]
 pub(crate) mod retired_inverse;
 #[cfg(target_os = "linux")]
 pub(crate) use retired_inverse::require_retired_native;
@@ -374,6 +376,8 @@ impl Store {
         self.root.join(format!("{id}.{suffix}.json"))
     }
     fn load(&self) -> Result<Option<(Journal, Plan)>> {
+        #[cfg(target_os = "linux")]
+        history::require_settled(self.root.parent().context("ownership writer Root")?)?;
         if !private_directory(&self.root)? { return Ok(None); }
         let bytes = match fs::symlink_metadata(self.journal_path()) {
             Ok(_) => read(&self.journal_path())?,

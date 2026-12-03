@@ -595,6 +595,8 @@ impl Coordinator {
     pub(in crate::nm) fn finish_delegation_plan(&self,id:uuid::Uuid,actor:&str,deadline:Instant)->Result<Value> {
         let guard=Guard::observe(&self.root)?;
         self.require_writer_guard(&guard)?;
+        #[cfg(target_os = "linux")]
+        if let Some(archived) = handover::history::original(&self.root, id)? { return Ok(archived); }
         let transfer=Transfer::new(&self.root);transfer.recover(id,actor)?;
         if let Some(status)=self.handover.original(id,actor)? {return Ok(status);}
         let (binding,baseline)=transfer.ready(id,actor)?;
@@ -608,6 +610,8 @@ impl Coordinator {
         let guard = Guard::acquire(&self.root, Subsystem::NmOwnership)?;
         self.require_writer_guard(&guard)?;
         self.handover.ensure_unmanaged()?;
+        #[cfg(target_os = "linux")]
+        handover::history::require_fresh_id(&self.root, id)?;
         let transfer = Transfer::new(&self.root);
         ensure!(matches!(transfer.admission()?, handover::template::Admission::Empty),
             "OUTCOME_UNKNOWN: query the original template export before another preparation");

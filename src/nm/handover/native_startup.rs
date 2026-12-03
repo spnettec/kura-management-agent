@@ -179,7 +179,7 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
         "retired-handback-source-fd" | "retired-handback-source" | "original" | "seal" | "stopped-source"
         | "stopped-nat-review" | "stopped-nat-apply" | "stopped-nat-original" | "retire" | "retirement-original" | "retired-inverse-review"
         | "retired-inverse-prepare" | "retired-inverse-apply" | "retired-inverse-original"
-        | "handback-release-review" | "handback-release-prepare" | "handback-release-original" | "handback-release-apply" => None,
+        | "handback-release-review" | "handback-release-prepare" | "handback-release-original" | "handback-release-apply" | "handback-archive" => None,
         "prepare" => Some("network.nm.ownership.startup.prepare"),
         "verify" => Some("network.nm.ownership.startup.verify"),
         "stop" => Some("network.nm.ownership.startup.stop"),
@@ -189,6 +189,7 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
         "activate" => Some("network.nm.ownership.activate"),
         _ => anyhow::bail!("INVALID_ARGUMENT: fixed native startup phase required"),
     };
+    let archive = phase == "handback-archive";
     let inverse_digest = matches!(phase.as_str(), "retired-inverse-prepare" | "retired-inverse-apply");
     let borrowed = phase == "retired-handback-source-fd";
     let handback = phase == "retired-handback-source" || borrowed;
@@ -204,9 +205,9 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
             && expected.first().is_none_or(|sha| hex(sha, 64)), "INVALID_ARGUMENT: approved release review SHA-256 required");
         Some((template::operation(matrix)?, handback_release::restore_id(restore)?.to_owned(), expected.first().cloned()))
     } else { None };
-    ensure!(release || rest.len() == usize::from(phase == "seal" || handback || inverse_digest || stopped_nat) + usize::from(borrowed),
+    ensure!(release || rest.len() == usize::from(phase == "seal" || handback || inverse_digest || stopped_nat || archive) + usize::from(borrowed),
         "INVALID_ARGUMENT: unexpected native startup arguments");
-    let expected = if inverse_digest {
+    let expected = if inverse_digest || archive {
         ensure!(hex(&rest[0], 64), "INVALID_ARGUMENT: expected a reviewed SHA-256");
         Some(rest[0].clone())
     } else { None };
@@ -218,6 +219,21 @@ pub(crate) async fn run(args: &[String]) -> Result<Value> {
         let approval = Approval::read(matches!(phase.as_str(), "verify" | "stop" | "publish" | "start" | "complete"), review_required)?;
         let root = writer_broker::writer_root()?.context("UNSUPPORTED: original native NM writer Root is absent")?;
         let store = Store::new(root);
+        if archive {
+            let guard = Guard::acknowledge_original_firewall_boot(root)?;
+            return history::archive(root, id, &approval.confirmation_token, expected.as_deref().unwrap(), &guard, || {
+                guard.require_archive_source(root)?;
+                let coordinator = Coordinator::observer(broker::open_reviewed_scope()?, root);
+                coordinator.require_retirement_children_settled(Instant::now() + Duration::from_secs(20))
+            });
+        }
+        if phase == "handback-release-original" {
+            let _guard = Guard::observe_existing_shared_for(root, Duration::from_secs(3))?;
+            let (matrix, restore, _) = release_arguments.as_ref().unwrap();
+            if let Some(receipt) = history::original_release(root, id, &approval.confirmation_token, *matrix, restore)? {
+                return Ok(receipt);
+            }
+        }
         {
             let guard = if let Some(fd) = descriptor {
                 Guard::borrowed_retired_inverse(root, fd)?
@@ -365,5 +381,6 @@ fn seal(store: &Store, root: &Path, coordinator: &Coordinator, source: &Register
         coordinator.verify_delegated_backend(&original.baseline, deadline)
     };
     recheck()?;
-    crate::recovery::ordinary_profile::seal_live_nm_source(request, PathBuf::from(PROFILE), &unit, recheck)
+    let retained = history::ordinary_profile(root, false)?;
+    crate::recovery::ordinary_profile::seal_live_nm_source(request, PathBuf::from(PROFILE), &unit, retained.as_deref(), recheck)
 }

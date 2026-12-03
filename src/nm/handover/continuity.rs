@@ -1045,6 +1045,7 @@ pub(crate) fn seal_startup(operation: &str, request: PathBuf) -> Result<Value> {
         request,
         PathBuf::from("/etc/kura-management-agent/nm-ownership-profile.json"),
         &core.unit,
+        None,
         verify,
     )?;
     receipt["operationId"] = json!(id);

@@ -170,7 +170,7 @@ impl Store {
         Ok(record)
     }
 
-    fn read_release_plan(&self, parent: uuid::Uuid) -> Result<Value> {
+    pub(super) fn read_release_plan(&self, parent: uuid::Uuid) -> Result<Value> {
         let path = self.release_path(parent);
         match fs::symlink_metadata(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound =>
