@@ -190,6 +190,11 @@ pub(super) fn worker(
     match command {
         Command::Review {} => {
             coordinator.ownership_status(json!({"includePreparationSource": true}))
+                .inspect_err(|error| {
+                    if let Some(detail) = crate::network::diagnostic(error) {
+                        eprintln!("Native NM handover review refused: {detail}");
+                    }
+                })
         }
         Command::Prepare {
             operation_id,
