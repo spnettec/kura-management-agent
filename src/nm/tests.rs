@@ -286,6 +286,77 @@ fn preview_input(source: &Value) -> Value {
         "gateway":"192.0.2.1","dns":["192.0.2.53"],"ignoreAutoDns":true,"ignoreAutoRoutes":false,"wanPriority":30},
         "ethernet":{"mtu":1500,"acceptAllMacAddresses":-1}}]})
 }
+
+fn vlan_replies() -> Vec<Value> {
+    let mut rows = replies(true);
+    for index in [4, 10] {
+        rows[index]["data"][0]["DeviceType"] = value("u", json!(11));
+    }
+    for index in [5, 7, 11, 13] {
+        let settings = &mut rows[index]["data"][0];
+        settings["connection"]["type"] = value("s", json!("vlan"));
+        settings["vlan"] = json!({
+            "id": value("u", json!(220)),
+            "parent": value("s", json!("eth1")),
+            "flags": value("u", json!(1))
+        });
+    }
+    rows
+}
+
+#[test]
+fn vlan_candidate_updates_both_ip_families_and_preserves_topology() {
+    let (nm, _) = fixture(vlan_replies());
+    let (source, devices) = nm.capture(Instant::now() + Duration::from_secs(5)).unwrap();
+    let original = devices[0].active_profile.as_ref().unwrap();
+    let mut request = preview_input(&source);
+    let change = request["changes"][0].as_object_mut().unwrap();
+    change.remove("ethernet");
+    change.insert("ipv6".into(), json!({
+        "method": "manual", "addresses": [{"address": "2001:db8::10", "prefix": 64}],
+        "dns": [], "ignoreAutoDns": true, "ignoreAutoRoutes": true
+    }));
+    let (_, candidates) = preview::Preview::parse(request)
+        .unwrap()
+        .compile_detached(&source, &devices)
+        .unwrap();
+    for projected in [&candidates[0].stored, &candidates[0].applied] {
+        assert_eq!(projected["vlan"], original.settings["vlan"]);
+        assert_eq!(projected["connection"], original.settings["connection"]);
+        assert_eq!(projected["ipv4"]["address-data"]["data"][0]["address"]["data"], "192.0.2.10");
+        assert_eq!(projected["ipv6"]["address-data"]["data"][0]["address"]["data"], "2001:db8::10");
+        assert!(projected.get("802-3-ethernet").is_none());
+    }
+}
+
+#[test]
+fn vlan_candidate_requires_matching_topology_and_keeps_ethernet_edits_out() {
+    for case in ["ethernet edit", "different parent", "extra group", "non-VLAN device"] {
+        let mut rows = vlan_replies();
+        for index in [5, 11] {
+            let applied = &mut rows[index]["data"][0];
+            if case == "different parent" {
+                applied["vlan"]["parent"] = value("s", json!("eth2"));
+            } else if case == "extra group" {
+                applied["802-1x"] = json!({});
+            }
+        }
+        if case == "non-VLAN device" {
+            for index in [4, 10] {
+                rows[index]["data"][0]["DeviceType"] = value("u", json!(1));
+            }
+        }
+        let (nm, _) = fixture(rows);
+        let (source, devices) = nm.capture(Instant::now() + Duration::from_secs(5)).unwrap();
+        let mut request = preview_input(&source);
+        if case != "ethernet edit" {
+            request["changes"][0].as_object_mut().unwrap().remove("ethernet");
+        }
+        let result = preview::Preview::parse(request).unwrap().compile(&source, &devices);
+        assert!(result.is_err(), "{case}");
+    }
+}
+
 #[test]
 fn candidate_is_source_bound_read_only_and_never_publishes_raw_settings() {
     let (nm, wire) = fixture(replies(true));

@@ -478,6 +478,30 @@ struct Device {
     active_profile: Option<Profile>,
 }
 
+fn editable_profile_groups(source: &Value, vlan: bool) -> bool {
+    source.as_object().is_some_and(|groups| {
+        groups.keys().all(|group| {
+            matches!(
+                group.as_str(),
+                "connection" | "802-3-ethernet" | "ipv4" | "ipv6" | "proxy" | "user" | "match" | "link"
+            ) || (vlan && group == "vlan")
+        })
+    })
+}
+
+impl Device {
+    fn supports_vlan_ip_change(&self, profile: &Profile) -> bool {
+        const NM_DEVICE_TYPE_VLAN: u32 = 11;
+        let vlan = &profile.settings["vlan"];
+        self.device_type == NM_DEVICE_TYPE_VLAN
+            && profile.connection_type == "vlan"
+            && vlan.is_object()
+            && vlan == &profile.applied["vlan"]
+            && editable_profile_groups(&profile.settings, true)
+            && editable_profile_groups(&profile.applied, true)
+    }
+}
+
 fn shape<T>() -> Result<T> {
     anyhow::bail!("CONFLICT: NM source reply shape")
 }
@@ -1013,23 +1037,8 @@ impl Nm {
                 .context("CONFLICT: NM profile version token")?;
             let supported = device_type == 1
                 && connection_type == "802-3-ethernet"
-                && [applied, &settings].iter().all(|source| {
-                    source.as_object().is_some_and(|map| {
-                        map.keys().all(|k| {
-                            [
-                                "connection",
-                                "802-3-ethernet",
-                                "ipv4",
-                                "ipv6",
-                                "proxy",
-                                "user",
-                                "match",
-                                "link",
-                            ]
-                            .contains(&k.as_str())
-                        })
-                    })
-                });
+                && editable_profile_groups(applied, false)
+                && editable_profile_groups(&settings, false);
             Some(Profile {
                 uuid: uuid.hyphenated().to_string(),
                 connection_type,

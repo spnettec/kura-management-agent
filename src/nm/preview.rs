@@ -252,10 +252,11 @@ impl Preview {
             ensure!(
                 device.managed
                     && device.state == 100
-                    && profile.wired_shape
                     && !profile.unsaved
-                    && profile.flags == 0,
-                "UNSUPPORTED: NM profile requires a supported persistent wired source"
+                      && profile.flags == 0
+                      && (profile.wired_shape
+                          || c.ethernet.is_none() && device.supports_vlan_ip_change(profile)),
+                  "UNSUPPORTED: NM profile requires a supported persistent link and edit"
             );
             let mut stored = profile.settings.clone();
             let mut applied = profile.applied.clone();

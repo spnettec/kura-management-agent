@@ -68,7 +68,7 @@ python3 packaging/build.py nm-observer-deb --version <native-agent-version> \
 {"schemaVersion":1,"interfaces":["eth0"]}
 ```
 
-Agent 的本机管理 socket 使用 `network.nm.inspect` 查询实际来源。`network.nm.preview` 使用这一来源的 `sourceDigest` 和类型化提案做只读预览。预览要求受支持的持久有线连接。此配套包提供固定系统 D-Bus 的查读和预览。系统 NetworkManager 继续管理接口和配置。独立移除会停用 socket，保留管理员录入的接口范围。
+Agent 的本机管理 socket 使用 `network.nm.inspect` 查询实际来源。`network.nm.preview` 使用这一来源的 `sourceDigest` 和类型化提案做只读预览。预览支持持久有线连接，以及已激活、持久配置与运行态 VLAN 属性相符的 VLAN 连接。VLAN 提案可修改 IPv4/IPv6；父口、标签和原 VLAN 属性随配置保留。此配套包提供固定系统 D-Bus 的查读和预览。系统 NetworkManager 继续管理接口和配置。独立移除会停用 socket，保留管理员录入的接口范围。
 
 ### Native Agent 接管围栏
 
