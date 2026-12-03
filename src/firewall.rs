@@ -2,6 +2,8 @@
 //! system-change admission are shared with network and recovery.
 mod boot;
 #[cfg(target_os = "linux")]
+pub(crate) use boot::core_gate::serve as serve_native_core_boot;
+#[cfg(target_os = "linux")]
 pub(crate) use boot::native_boot as native_nm_firewall_boot;
 pub(crate) use boot::{
     acknowledge_original as acknowledge_original_boot_restore, admit as admit_boot_restore,

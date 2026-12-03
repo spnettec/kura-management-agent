@@ -1,0 +1,11 @@
+[Unit]
+Description=Observe the commissioned firewall for Kura startup
+
+[Socket]
+ListenStream=/run/kura-management-nm-core-boot.sock
+Accept=yes
+SocketMode=0600
+SocketUser=root
+SocketGroup=root
+MaxConnections=4
+RemoveOnStop=yes

@@ -1,6 +1,9 @@
 //! Restore the last settled policy through its original backend on early boot.
 //! An attempted write is never repeated without an exact terminal receipt.
 
+#[cfg(target_os = "linux")]
+pub(super) mod core_gate;
+
 use super::{Confirmed, Firewall, LIMIT, State, TABLE, VersionedCandidate, durable, model};
 use crate::nm::handover::initialization::SharedRestore;
 use crate::nm::ownership::AutomaticNatBoot;
@@ -518,7 +521,7 @@ fn canonical_root() -> Result<&'static Path> {
 #[cfg(target_os = "linux")]
 pub(crate) fn native_boot(action: &str) -> Result<Value> {
     use crate::nm::handover::initialization::{
-        BootImage, rebind_imported_boot, require_native_core_boot, review_imported_boot,
+        BootImage, rebind_imported_boot, review_imported_boot,
     };
     use std::time::{Duration, Instant};
 
@@ -526,9 +529,7 @@ pub(crate) fn native_boot(action: &str) -> Result<Value> {
         "FORBIDDEN: installed native firewall boot actor required");
     let root = canonical_root_at(Path::new(crate::nm::writer_broker::STATE))?;
     if action == "check-core" {
-        let _guard = Guard::observe_existing_shared_for(root, Duration::from_secs(3))?;
-        admit(root)?;
-        return require_native_core_boot(root);
+        return core_gate::check();
     }
     if action == "original" {
         let _guard = Guard::observe_existing_shared(root)?;

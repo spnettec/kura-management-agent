@@ -13,6 +13,7 @@ import sys
 
 UNITS = ('kura-management-nm-observer.socket', 'kura-management-nm-writer.socket',
          'kura-management-nm-firewall-boot.service')
+CORE_BOOT_SOCKET = 'kura-management-nm-core-boot.socket'
 STATE = Path('/var/lib')
 ROOTS = {'runtime': 'kura-management-agent-runtime', 'writer': 'kura-management-nm-writer',
          'legacy': 'kura-management-agent'}
@@ -117,8 +118,8 @@ def deactivate():
                 held.enter_context(shared_writer(scope, path))
         require_no_fences()
         if Path('/run/systemd/system').is_dir():
-            for action in ('stop', 'disable'):
-                subprocess.run(['/usr/bin/systemctl', action, *UNITS], check=True)
+            subprocess.run(['/usr/bin/systemctl', 'stop', *UNITS, CORE_BOOT_SOCKET], check=True)
+            subprocess.run(['/usr/bin/systemctl', 'disable', *UNITS], check=True)
 
 
 if __name__ == '__main__':

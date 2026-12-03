@@ -61,6 +61,11 @@ async fn run() -> Result<()> {
         return nm::writer_broker::serve().await;
     }
     #[cfg(target_os = "linux")]
+    if args.get(1).map(String::as_str) == Some("serve-native-nm-core-boot") {
+        ensure!(args.len() == 2, "INVALID_ARGUMENT: fixed Core boot observation service");
+        return firewall::serve_native_core_boot();
+    }
+    #[cfg(target_os = "linux")]
     if args.get(1).map(String::as_str) == Some("inspect-native-nm-writer-maintenance") {
         ensure!(args.len() == 2, "INVALID_ARGUMENT: fixed NM writer maintenance inspection");
         println!("{}", nm::writer_broker::maintenance()?);

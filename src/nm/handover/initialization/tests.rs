@@ -63,14 +63,25 @@ fn imported_initialization_commits_in_the_original_journal_and_keeps_digest_zero
 fn native_core_boot_preserves_first_start_and_refuses_unsettled_or_changed_epoch() {
     let fixture = Fixture::new();
     let original_epoch = native::epoch::Epoch::storage_fixture();
-    let scope = || require_native_core_boot_at(&fixture.root, &fixture.store, &original_epoch);
-    assert!(scope().is_err(), "native apply without initialization cannot admit Core");
+    let unavailable = || require_native_core_boot_at(&fixture.root, &fixture.store, &original_epoch,
+        || anyhow::bail!("test kernel observation unavailable"));
+    assert!(require_native_core_boot_at(&fixture.root, &fixture.store, &original_epoch,
+        || panic!("uninitialized policy must refuse before observation")).is_err());
     fixture.initialize().unwrap();
     let journal = fs::read(fixture.store.journal_path()).unwrap();
-    assert_eq!(scope().unwrap()["state"], "ORIGINAL_EPOCH");
+    let proof = |kernel: Value| {
+        require_native_core_boot_at(&fixture.root, &fixture.store, &original_epoch, || Ok(kernel))
+    };
+    assert_eq!(proof(fixture.current.clone()).unwrap()["state"], "ORIGINAL_EPOCH");
+    assert!(unavailable().is_err(), "unavailable observation cannot admit Core");
+    assert!(proof(json!({"nftables": [], "ruleFingerprints": [], "kernelGeneration": 1})).is_err());
+    let mut drifted = fixture.current.clone();
+    drifted["nftables"].as_array_mut().unwrap().retain(|entry| entry.get("rule").is_none());
+    assert!(proof(drifted).is_err(), "incomplete rules cannot admit Core");
 
     let cold = native::epoch::Epoch::from_boot_receipt(uuid::Uuid::new_v4(), 5, 1024).unwrap();
-    assert!(require_native_core_boot_at(&fixture.root, &fixture.store, &cold).is_err());
+    assert!(require_native_core_boot_at(&fixture.root, &fixture.store, &cold,
+        || panic!("cold epoch without its rebind receipt must refuse before observation")).is_err());
     assert_eq!(fs::read(fixture.store.journal_path()).unwrap(), journal);
     assert!(!fixture.root.join("firewall/boot-restore").exists());
 }

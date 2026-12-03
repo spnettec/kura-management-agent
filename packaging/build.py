@@ -60,6 +60,8 @@ def nm_observer_deb(version, destination, source_manifest):
         'usr/lib/systemd/system/kura-management-nm-writer.socket': 'kura-management-nm-writer.socket',
         'usr/lib/systemd/system/kura-management-nm-writer@.service': 'kura-management-nm-writer@.service',
         'usr/lib/systemd/system/kura-management-nm-firewall-boot.service': 'kura-management-nm-firewall-boot.service',
+        'usr/lib/systemd/system/kura-management-nm-core-boot.socket': 'kura-management-nm-core-boot.socket',
+        'usr/lib/systemd/system/kura-management-nm-core-boot@.service': 'kura-management-nm-core-boot@.service',
         'usr/lib/kura-management-nm-observer/maintenance.py': 'nm_companion_maintenance.py',
         'usr/share/doc/kura-management-nm-observer/config.json.example': 'nm-observer.json.example',
     }

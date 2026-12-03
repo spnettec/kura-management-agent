@@ -1,0 +1,33 @@
+[Unit]
+Description=Verify the original commissioned firewall for Kura startup
+PartOf=kura-management-nm-core-boot.socket
+RequiresMountsFor=/var/lib/kura-management-nm-writer /etc/kura
+
+[Service]
+Type=exec
+User=root
+Group=kura-management
+ExecStart=/usr/bin/yofc-management-agent serve-native-nm-core-boot
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/etc/kura/credentials -/etc/kura/recovery-tls -/etc/kura-management-agent-runtime -/var/lib/kura-management-agent-runtime -/run/kura-management-agent-runtime
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+UMask=0077
+LimitCORE=0
+TasksMax=16
+MemoryMax=128M
+RuntimeMaxSec=17s
