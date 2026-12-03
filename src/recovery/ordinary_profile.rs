@@ -494,16 +494,16 @@ pub(crate) fn seal_live_nm_source(
     request: PathBuf,
     output: PathBuf,
     unit: &crate::system_control::Unit,
-    retained_sha256: Option<&str>,
+    retained_fingerprint: Option<&str>,
     recheck: impl FnOnce() -> Result<()>,
 ) -> Result<Value> {
-    seal_for(request, output, Path::new("/usr/bin/systemctl"), Some(unit), retained_sha256, recheck)
+    seal_for(request, output, Path::new("/usr/bin/systemctl"), Some(unit), retained_fingerprint, recheck)
 }
 
 fn seal_for(
     request: PathBuf, output: PathBuf, systemctl: &Path,
     running: Option<&crate::system_control::Unit>,
-    retained_sha256: Option<&str>,
+    retained_fingerprint: Option<&str>,
     recheck: impl FnOnce() -> Result<()>,
 ) -> Result<Value> {
     let raw = crate::controlled_startup::trusted_file(&request, 256 << 10)?;
@@ -592,9 +592,9 @@ fn seal_for(
         ensure!(stop_policy.as_ref() == Some(&crate::system_control::inspect_stop_policy(systemctl, &config)?),
             "CONFLICT: live packaged Core stop policy changed during startup seal");
     }
-    if let Some(expected) = retained_sha256 {
-        let retained = crate::controlled_startup::trusted_file(&output, 256 << 10)?;
-        ensure!(durable::hash(&retained) == expected && retained == body,
+    if let Some(expected) = retained_fingerprint {
+        let (_, fingerprint, retained) = Profile::new(output)?.inputs()?;
+        ensure!(fingerprint == expected && retained == body,
             "CONFLICT: retained ordinary profile differs from the freshly verified declaration");
     } else {
         durable::publish_new(&output, &body, FileMetadata::private())?;
