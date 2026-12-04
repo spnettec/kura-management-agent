@@ -2049,8 +2049,12 @@ class KuraPeer:
     CORE_CONFIGURE='/var/lib/kura-package-configure'
     CORE_POSTINST='/var/lib/dpkg/info/kura-core.postinst'
     LEGACY_NETWORKING_DROP_IN_SHA256='eb1079ba9bc662b196ef873cfc860cc1b53ab3b50813c2ee4437352c4cd65b18'
-    NETWORKING_DROP_IN_SHA256='06589b8dede5926f63d760ec0a94a51aa6ef6ce6ddffee1c78dfcf978ec30473'
-    REVIEWED_NETWORKING_DROP_INS=(LEGACY_NETWORKING_DROP_IN_SHA256,NETWORKING_DROP_IN_SHA256)
+    # R275: the template now also orders the legacy firewall launcher before Kura so a
+    # real boot restores the recorded managed baseline before the first publication.
+    NETWORKING_DROP_IN_SHA256='dd9d53c293cc833747dd454188c47e9b0f10a4eca0eb8ebc23c0025a6532a2bf'
+    PREVIOUS_NETWORKING_DROP_IN_SHA256='06589b8dede5926f63d760ec0a94a51aa6ef6ce6ddffee1c78dfcf978ec30473'
+    REVIEWED_NETWORKING_DROP_INS=(LEGACY_NETWORKING_DROP_IN_SHA256,PREVIOUS_NETWORKING_DROP_IN_SHA256,
+                                  NETWORKING_DROP_IN_SHA256)
 
     def __init__(self, profile):
         self.profile,self.legacy=profile,profile.legacy
