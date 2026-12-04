@@ -96,11 +96,19 @@ class KuraPeerTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'original migration'):self.peer.authorize(str(uuid.uuid4()))
         with self.assertRaisesRegex(RuntimeError,'joint native maintenance'):self.peer.source.snapshot()
 
-    def prepare_reviewed_networking(self, legacy=True):
+    def prepare_reviewed_networking(self, legacy=True, previous=False):
+        # R275: the current template also orders the legacy firewall launcher before Kura;
+        # the previously shipped template stays reviewed so an upgrade keeps the existing peer.
         template=(b'[Unit]\nWants=NetworkManager.service ModemManager.service\n'
                   b'After=NetworkManager.service ModemManager.service\n')
         scope='cap_net_admin cap_net_bind_service'
-        expected=native.KuraPeer.NETWORKING_DROP_IN_SHA256
+        expected=native.KuraPeer.PREVIOUS_NETWORKING_DROP_IN_SHA256
+        if previous:
+            pass
+        elif not legacy:
+            template=(b'[Unit]\nWants=NetworkManager.service ModemManager.service firewall.service\n'
+                      b'After=NetworkManager.service ModemManager.service firewall.service\n')
+            expected=native.KuraPeer.NETWORKING_DROP_IN_SHA256
         if legacy:
             template+=b'\n[Service]\nAmbientCapabilities=cap_net_admin cap_net_raw\n'
             scope+=' cap_net_raw'
