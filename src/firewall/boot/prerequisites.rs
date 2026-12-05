@@ -252,6 +252,7 @@ pub(crate) fn persist(families: (bool, bool), paths: &Paths) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     struct Fixture(PathBuf);
 
@@ -400,8 +401,8 @@ mod tests {
         fs::set_permissions(&paths.sysctl, fs::Permissions::from_mode(0o755)).unwrap();
         let units = fixture.0.join("units");
         fs::create_dir(&units).unwrap();
-        fs::write(&paths.systemctl, format!("#!/bin/sh\nset -eu\nif [ \"$1\" = is-enabled ]; then if [ -e \"{units}/$2\" ]; then echo enabled; else echo disabled; fi;\nelif [ \"$1\" = enable ]; then touch \"{units}/$2\"; else exit 2; fi\n"))
-            .unwrap();
+        fs::write(&paths.systemctl, format!("#!/bin/sh\nset -eu\nif [ \"$1\" = is-enabled ]; then if [ -e \"{}/$2\" ]; then echo enabled; else echo disabled; fi;\nelif [ \"$1\" = enable ]; then touch \"{}/$2\"; else exit 2; fi\n", units.display()))
+        .unwrap();
         fs::set_permissions(&paths.systemctl, fs::Permissions::from_mode(0o755)).unwrap();
 
         let first = persist((true, true), &paths).unwrap();
