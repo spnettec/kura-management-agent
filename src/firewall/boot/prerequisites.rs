@@ -90,6 +90,15 @@ pub(crate) fn covers(text: &str) -> (bool, bool) {
     covered
 }
 
+/// The child's own words, bounded: a refusal is only actionable with them.
+fn diagnostic(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .trim()
+        .chars()
+        .take(400)
+        .collect()
+}
+
 fn unit_enabled(systemctl: &Path, unit: &str) -> Result<Option<bool>> {
     // A host without systemd (or without the unit) reports nothing; the
     // observation stays a report instead of failing the whole review.
@@ -113,10 +122,10 @@ fn unit_enabled(systemctl: &Path, unit: &str) -> Result<Option<bool>> {
     ];
     ensure!(
         KNOWN.contains(&state),
-        "INTERNAL: systemctl is-enabled {} answered {:?} ({} diagnostic bytes)",
+        "INTERNAL: systemctl is-enabled {} answered {:?} ({})",
         unit,
         state,
-        output.stderr.len()
+        diagnostic(&output.stderr)
     );
     Ok(Some(false))
 }
@@ -206,9 +215,9 @@ pub(crate) fn persist(families: (bool, bool), paths: &Paths) -> Result<Value> {
     .context("FORBIDDEN: forwarding prerequisites cannot be applied (sysctl)")?;
     ensure!(
         output.status.success(),
-        "FORBIDDEN: sysctl -p {} failed ({} diagnostic bytes)",
+        "FORBIDDEN: sysctl -p {} failed ({})",
         SYSCTL_FILE,
-        output.stderr.len()
+        diagnostic(&output.stderr)
     );
     for (family, required) in [families.0, families.1].into_iter().enumerate() {
         if required {
@@ -229,9 +238,9 @@ pub(crate) fn persist(families: (bool, bool), paths: &Paths) -> Result<Value> {
                     .with_context(|| format!("FORBIDDEN: companion unit {unit} cannot be enabled"))?;
                 ensure!(
                     output.status.success(),
-                    "FORBIDDEN: companion unit {} cannot be enabled ({} diagnostic bytes)",
+                    "FORBIDDEN: companion unit {} cannot be enabled ({})",
                     unit,
-                    output.stderr.len()
+                    diagnostic(&output.stderr)
                 );
                 ensure!(unit_enabled(&paths.systemctl, unit)? == Some(true),
                     "OUTCOME_UNKNOWN: companion unit {unit} is still not enabled after systemctl enable");
@@ -396,8 +405,14 @@ mod tests {
         let fixture = Fixture::new();
         let paths = fixture.paths();
         let proc_sys = paths.proc_sys.display().to_string();
-        fs::write(&paths.sysctl, format!("#!/bin/sh\nset -eu\nfor f in \"$(sed -n 's/^\\([^ ]*\\) = 1$/\\1/p' \"$2\")\"; do k=${{f//.//}}; printf '1\\n' > \"$proc_sys/$k\"; done\n"))
-            .unwrap();
+        fs::write(
+            &paths.sysctl,
+            format!(
+                "#!/bin/sh\nset -eu\nfor f in $(sed -n 's/^\\([^ ]*\\) = 1$/\\1/p' \"$2\"); do k=$(printf '%s' \"$f\" | tr . /); printf '1\\n' > \"$1/$k\"; done\n",
+                proc_sys
+            ),
+        )
+        .unwrap();
         fs::set_permissions(&paths.sysctl, fs::Permissions::from_mode(0o755)).unwrap();
         let units = fixture.0.join("units");
         fs::create_dir(&units).unwrap();
