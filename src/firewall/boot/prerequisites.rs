@@ -401,7 +401,7 @@ mod tests {
         fs::set_permissions(&paths.sysctl, fs::Permissions::from_mode(0o755)).unwrap();
         let units = fixture.0.join("units");
         fs::create_dir(&units).unwrap();
-        fs::write(&paths.systemctl, format!("#!/bin/sh\nset -eu\nif [ \"$1\" = is-enabled ]; then if [ -e \"{}/$2\" ]; then echo enabled; else echo disabled; fi;\nelif [ \"$1\" = enable ]; then touch \"{}/$2\"; else exit 2; fi\n", units.display()))
+        fs::write(&paths.systemctl, format!("#!/bin/sh\nset -eu\nif [ \"$1\" = is-enabled ]; then if [ -e \"{}/$2\" ]; then echo enabled; else echo disabled; fi;\nelif [ \"$1\" = enable ]; then touch \"{}/$2\"; else exit 2; fi\n", units.display(), units.display()))
         .unwrap();
         fs::set_permissions(&paths.systemctl, fs::Permissions::from_mode(0o755)).unwrap();
 
