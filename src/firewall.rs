@@ -275,14 +275,15 @@ fn managed_count(text: &str) -> usize {
 }
 
 fn require_forwarding((ipv4, ipv6): (bool, bool)) -> Result<()> {
-    for (required, path) in [
-        (ipv4, "/proc/sys/net/ipv4/ip_forward"),
-        (ipv6, "/proc/sys/net/ipv6/conf/all/forwarding"),
+    for (family, (required, key, path)) in [
+        ("IPv4", (ipv4, "net.ipv4.ip_forward", "/proc/sys/net/ipv4/ip_forward")),
+        ("IPv6", (ipv6, "net.ipv6.conf.all.forwarding", "/proc/sys/net/ipv6/conf/all/forwarding")),
     ] {
         if required {
             ensure!(
-                std::fs::read_to_string(path).is_ok_and(|v| v.trim() == "1"),
-                "FORBIDDEN: requested address family forwarding is not enabled by the system owner"
+                std::fs::read_to_string(path).is_ok_and(|value| value.trim() == "1"),
+                "FORBIDDEN: {} forwarding is not enabled by the system owner ({} is not 1); the imported policy requires it on every boot (root: native-nm-firewall-boot persist-boot-prerequisites, or have the system owner persist {})",
+                family, path, key
             );
         }
     }

@@ -10,7 +10,7 @@ use crate::nm::ownership::AutomaticNatBoot;
 use crate::system_change::Guard;
 #[cfg(test)]
 use crate::system_change::Subsystem;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -548,7 +548,20 @@ pub(crate) fn native_boot(action: &str) -> Result<Value> {
     if action == "review" {
         let _guard = Guard::observe_existing_shared(root)?;
         admit(root)?;
-        return review_imported_boot(root);
+        let mut review = review_imported_boot(root)?;
+        if let Ok((_, image)) = crate::nm::handover::initialization::imported_boot_source(&root) {
+            if let Ok(report) = prerequisites::report(image.forwarding_families()?, &prerequisites::Paths::default()) {
+                review["bootPrerequisites"] = report;
+            }
+        }
+        return Ok(review);
+    }
+    if action == "persist-boot-prerequisites" {
+        ensure!(unsafe { libc::geteuid() } == 0, "FORBIDDEN: owned boot prerequisites require root");
+        let _guard = Guard::observe_existing_shared(root)?;
+        admit(root)?;
+        let (_, image) = crate::nm::handover::initialization::imported_boot_source(&root)?;
+        return prerequisites::persist(image.forwarding_families()?, &prerequisites::Paths::default());
     }
     if action == "original-networking-baseline" {
         let _guard = Guard::observe_existing_shared(root)?;
@@ -646,6 +659,7 @@ pub(crate) fn restore() -> Result<Value> {
 }
 
 mod imported;
+mod prerequisites;
 #[cfg(target_os = "linux")]
 mod networking;
 
