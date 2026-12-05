@@ -267,6 +267,18 @@ pub(crate) async fn deposit_template(chunk: Value, instance: Uuid, epoch: u64) -
 }
 
 pub(crate) async fn commission(local: &crate::local::Local, params: Value) -> Result<Value> {
+    // Every refusal below is reported to the caller as a bare code. Record the
+    // authored domain detail on stderr so the operator journal explains it.
+    let result = commission_inner(local, params).await;
+    if let Err(error) = &result
+        && let Some(detail) = crate::network::diagnostic(error)
+    {
+        eprintln!("Native NM handover request refused: {detail}");
+    }
+    result
+}
+
+async fn commission_inner(local: &crate::local::Local, params: Value) -> Result<Value> {
     let command: Command = serde_json::from_value(params)
         .context("INVALID_ARGUMENT: typed native NM handover request")?;
     command.validate()?;
