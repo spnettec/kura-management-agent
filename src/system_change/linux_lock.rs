@@ -46,17 +46,20 @@ pub(super) fn require_exclusive(file: &File, metadata: &Metadata) -> Result<()> 
         text.len() as u64 <= FDINFO_LIMIT,
         "FORBIDDEN: oversized system-change descriptor information"
     );
-    let device = metadata.dev();
-    let (major, minor) = (libc::major(device), libc::minor(device));
+    // The lock line is scoped to this descriptor, so its inode ties it to the
+    // validated file. Its device field is not compared: btrfs reports the
+    // subvolume's anonymous device through stat(2) while the kernel prints the
+    // superblock device, and overlay roots differ the same way.
+    let inode = metadata.ino();
     ensure!(
         text.lines()
-            .any(|line| exclusive_line(line, major, minor, metadata.ino())),
+            .any(|line| exclusive_line(line, inode)),
         "CONFLICT: this descriptor does not hold the original exclusive system-change lock"
     );
     Ok(())
 }
 
-fn exclusive_line(line: &str, major: u32, minor: u32, inode: u64) -> bool {
+fn exclusive_line(line: &str, inode: u64) -> bool {
     let mut fields = line.split_ascii_whitespace();
     if fields.next() != Some("lock:") || fields.next().is_none() {
         return false;
@@ -73,11 +76,38 @@ fn exclusive_line(line: &str, major: u32, minor: u32, inode: u64) -> bool {
     };
     let mut identity = identity.split(':');
     let hex = |s| u32::from_str_radix(s, 16).ok();
-    identity.next().and_then(hex) == Some(major)
-        && identity.next().and_then(hex) == Some(minor)
+    identity.next().and_then(hex).is_some()
+        && identity.next().and_then(hex).is_some()
         && identity.next().and_then(|s| s.parse().ok()) == Some(inode)
         && identity.next().is_none()
         && fields.next() == Some("0")
         && fields.next() == Some("EOF")
         && fields.next().is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exclusive_line;
+
+    #[test]
+    fn accepts_the_exclusive_write_line_of_the_same_inode_on_any_device_encoding() {
+        assert!(exclusive_line("lock:\t1: FLOCK  ADVISORY  WRITE 18673 00:26:30126 0 EOF", 30126));
+        assert!(exclusive_line("lock:\t1: FLOCK ADVISORY WRITE 42 08:01:30126 0 EOF\n", 30126));
+    }
+
+    #[test]
+    fn rejects_other_inodes_lock_modes_and_owners() {
+        for line in [
+            "lock:\t1: FLOCK  ADVISORY  WRITE 18673 00:26:30127 0 EOF",
+            "lock:\t1: FLOCK  ADVISORY  READ 18673 00:26:30126 0 EOF",
+            "lock:\t1: POSIX  ADVISORY  WRITE 18673 00:26:30126 0 EOF",
+            "lock:\t1: OFDLCK  ADVISORY  WRITE -1 00:26:30126 0 EOF",
+            "lock:\t1: FLOCK  ADVISORY  WRITE 18673 00:26:30126 1 EOF",
+            "lock:\t1: FLOCK  ADVISORY  WRITE 18673 00:26:30126 0",
+            "lock:\t1: FLOCK  ADVISORY  WRITE 18673 00:26:30126:7 0 EOF",
+            "",
+        ] {
+            assert!(!exclusive_line(line, 30126), "{line:?}");
+        }
+    }
 }
