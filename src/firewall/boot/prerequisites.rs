@@ -408,7 +408,7 @@ mod tests {
         fs::write(
             &paths.sysctl,
             format!(
-                "#!/bin/sh\nset -eu\nfor f in $(sed -n 's/^\\([^ ]*\\) = 1$/\\1/p' \"$2\"); do k=$(printf '%s' \"$f\" | tr . /); printf '1\\n' > \"$1/$k\"; done\n",
+                "#!/bin/sh\nset -eu\nfor f in $(sed -n 's/^\\([^ ]*\\) = 1$/\\1/p' \"$2\"); do k=$(printf '%s' \"$f\" | tr . /); printf '1\\n' > \"{}/$k\"; done\n",
                 proc_sys
             ),
         )
