@@ -194,15 +194,22 @@ pub(crate) fn persist(families: (bool, bool), paths: &Paths) -> Result<Value> {
         }
         Err(error) => return Err(error),
     };
+    let euid = unsafe { libc::geteuid() };
     let wrote = current.as_deref() != Some(wanted.as_str());
     if wrote {
         durable::write(
             &file,
             wanted.as_bytes(),
+            // The file belongs to the system owner, not to the group the
+            // actor borrowed to read the writer guard.
             durable::FileMetadata {
                 mode: 0o644,
-                uid: unsafe { libc::geteuid() },
-                gid: unsafe { libc::getegid() },
+                uid: euid,
+                gid: if euid == 0 {
+                    0
+                } else {
+                    unsafe { libc::getegid() }
+                },
             },
         )?;
     }
