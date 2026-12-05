@@ -23,8 +23,17 @@ pub(crate) const READER_SOCKET: &str = "/run/kura-management-agent-enrollment.so
 const PACKAGE_MARKER: &str = "/usr/share/kura-management-agent/package-v2";
 const KURA_PEER: &str = "/etc/kura-management-runtime/kura-peer.json";
 const CORE_NETWORKING_DROP_IN: &str = "/usr/lib/systemd/system/kura.service.d/kura-networking.conf";
-const CORE_NETWORKING_DEPENDENCIES_SHA256: &str =
-    "06589b8dede5926f63d760ec0a94a51aa6ef6ce6ddffee1c78dfcf978ec30473";
+// Reviewed vendor copies of the Core Networking drop-in: the original dependency
+// declaration and the successor that also orders the legacy firewall launcher
+// before every Kura start (kura-networking 9ef768b). runtime_setup.py records
+// the effective copy; the removal allowance must recognise both.
+const CORE_NETWORKING_DEPENDENCIES_SHA256: [&str; 2] = [
+    "06589b8dede5926f63d760ec0a94a51aa6ef6ce6ddffee1c78dfcf978ec30473",
+    "dd9d53c293cc833747dd454188c47e9b0f10a4eca0eb8ebc23c0025a6532a2bf",
+];
+fn reviewed_networking_drop_in(expected: &str) -> bool {
+    CORE_NETWORKING_DEPENDENCIES_SHA256.contains(&expected)
+}
 const NETWORKING_REMOVAL_PEER: &str = "/run/kura-native-peer/networking-removal.json";
 const MATERIAL: &str = "/etc/kura-management-runtime/enrollment-reader.json";
 const KURA_REMOTE_SWITCH: &str = "/etc/kura-management-runtime/kura-remote-switch.json";
@@ -412,7 +421,7 @@ fn kura_peer(
         // private home. The native daemon checks the effective vendor copy.
         if allow_removed_networking
             && drop_in_absent
-            && expected == CORE_NETWORKING_DEPENDENCIES_SHA256
+            && reviewed_networking_drop_in(expected)
         {
             let proof: NetworkingRemovalPeer =
                 serde_json::from_slice(&protected(Path::new(NETWORKING_REMOVAL_PEER), 2048)?)?;
@@ -993,6 +1002,19 @@ mod tests {
         value["schemaVersion"] = json!(1);
         value["profile"] = json!("local-kura-v1");
         assert!(check(value).is_err());
+    }
+
+    #[test]
+    fn networking_removal_allowance_recognises_every_reviewed_vendor_drop_in() {
+        // The paired peer records the effective drop-in; with kura-networking 9ef768b
+        // it is the firewall-ordered successor, which must keep the removal allowance.
+        assert!(reviewed_networking_drop_in(
+            "06589b8dede5926f63d760ec0a94a51aa6ef6ce6ddffee1c78dfcf978ec30473"
+        ));
+        assert!(reviewed_networking_drop_in(
+            "dd9d53c293cc833747dd454188c47e9b0f10a4eca0eb8ebc23c0025a6532a2bf"
+        ));
+        assert!(!reviewed_networking_drop_in(&"e".repeat(64)));
     }
 
     #[test]
