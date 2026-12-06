@@ -280,6 +280,28 @@ fn applied_only_unknown_groups_cannot_report_a_supported_wired_shape() {
     assert!(!view.to_string().contains("applied-private-value"));
 }
 
+#[test]
+fn a_virtual_ethernet_link_reports_the_same_supported_wired_shape() {
+    let mut rows = replies(true);
+    for index in [4, 10] {
+        rows[index]["data"][0]["DeviceType"] = value("u", json!(20));
+    }
+    let view = read(&fixture(rows.clone()).0).unwrap();
+    assert_eq!(
+        view["source"]["devices"][0]["activeProfile"]["wiredShape"],
+        true
+    );
+    for other in [11, 32] {
+        for index in [4, 10] {
+            rows[index]["data"][0]["DeviceType"] = value("u", json!(other));
+        }
+        assert_eq!(
+            read(&fixture(rows.clone()).0).unwrap()["source"]["devices"][0]["activeProfile"]["wiredShape"],
+            false
+        );
+    }
+}
+
 fn preview_input(source: &Value) -> Value {
     json!({"sourceDigest":source["sourceDigest"],"changes":[{"interface":"eth0",
         "ipv4":{"method":"manual","addresses":[{"address":"192.0.2.10","prefix":24}],

@@ -1035,7 +1035,9 @@ impl Nm {
                 .as_u64()
                 .filter(|v| *v > 0)
                 .context("CONFLICT: NM profile version token")?;
-            let supported = device_type == 1
+            // A virtual Ethernet (veth) link carries the same Wired device and
+            // 802-3-ethernet profile shape as a physical one.
+            let supported = matches!(device_type, 1 | 20)
                 && connection_type == "802-3-ethernet"
                 && editable_profile_groups(applied, false)
                 && editable_profile_groups(&settings, false);

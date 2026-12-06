@@ -175,12 +175,16 @@ impl ConfigurationRoles {
                 .context("UNSUPPORTED: managed CM role endpoint has no adopted backend mapping")?;
             // Values match NetworkManager's DeviceType and the retained
             // Java NMDeviceType.fromUInt32 conversion, not enum ordinals.
-            let expected=match row.kind.as_str() {
-                "ETHERNET"=>1,"WIFI"=>2,"BT"=>5,"OLPC_MESH"=>6,"WIMAX"=>7,
-                "MODEM"=>8,"INFINIBAND"=>9,"BOND"=>10,"VLAN"=>11,"ADSL"=>12,"LOOPBACK"=>32,
+            // NetworkManager reports a virtual Ethernet (veth) link as its own
+            // DeviceType (20); the retained Java provider configures it as an
+            // ordinary ETHERNET interface (NMDbusConnector, NMStatusConverter),
+            // so an ETHERNET role adopts either backend and no other.
+            let expected:&[u32]=match row.kind.as_str() {
+                "ETHERNET"=>&[1,20],"WIFI"=>&[2],"BT"=>&[5],"OLPC_MESH"=>&[6],"WIMAX"=>&[7],
+                "MODEM"=>&[8],"INFINIBAND"=>&[9],"BOND"=>&[10],"VLAN"=>&[11],"ADSL"=>&[12],"LOOPBACK"=>&[32],
                 _=>anyhow::bail!("UNSUPPORTED: managed CM role device type requires explicit adoption"),
             };
-            ensure!(device.managed && device.device_type==expected,
+            ensure!(device.managed && expected.contains(&device.device_type),
                 "CONFLICT: managed CM role differs from the actual adopted backend device");
             resolved.insert(row.id.clone(),device.interface.clone());
         }
@@ -522,6 +526,17 @@ mod tests {
         assert!(roles.adopted_nat(&devices[..3]).is_err());
         let mut aliases=serde_json::to_value(&roles).unwrap();aliases["interfaces"][1]["id"]=json!("logical-modem-id");
         assert!(ConfigurationRoles::parse(aliases).unwrap().adopted_nat(&devices).is_err(),"logical modem names require a real explicit mapping, not route inference");
+    }
+    #[test]
+    fn an_ethernet_role_adopts_a_physical_or_virtual_ethernet_backend_and_no_other() {
+        let roles=ConfigurationRoles::parse(view(vec![row("eth0","netIPv4StatusEnabledWAN",None),row("eth1","netIPv4StatusEnabledLAN",Some(true))])).unwrap();
+        for (wan,lan,accepted) in [(1,1,true),(1,20,true),(20,1,true),(20,20,true),(20,32,false),(11,1,false),(1,2,false)] {
+            let devices=vec![observed_device("eth0",wan),observed_device("eth1",lan)];
+            assert_eq!(roles.adopted_nat(&devices).is_ok(),accepted,"wan device type {wan}, lan device type {lan}");
+        }
+        let devices=vec![observed_device("eth0",1),observed_device("eth1",20)];
+        let pairs=roles.adopted_nat(&devices).unwrap().unwrap().pairs().unwrap();
+        assert!(pairs.contains(&NatPair{lan:"eth1".into(),wan:"eth0".into()}));
     }
     #[test]
     fn original_delegation_requires_the_complete_observed_nat_and_never_installs_missing_pairs() {
