@@ -279,29 +279,70 @@ pub struct Local {
     /// A refusal that is either one of the fixed codes or an authored domain
     /// message (a validation that names what differs). Callers that must answer
     /// with a bare code reduce it; diagnostics keep the message.
+    /// `call_bridge_limited` reports KURA_UNAVAILABLE both for a closed bridge
+    /// and for a Kura reply the Agent does not map. For the Kura-source reads
+    /// of a takeover review that reply is how the settle window after late NM
+    /// devices shows up (R315/R322/R334), so the operator gets the retry rule.
+    pub(crate) const SETTLE_HINT: &str = "KURA_UNAVAILABLE (Kura answered this read with an error the Agent does not map, or its management bridge closed; when NM devices appeared after Kura started this is the settle window: retry for up to two minutes, the cause is in Kura's log)";
+    const BRIDGE_ABSENT: &str = "KURA_UNAVAILABLE (Kura management bridge is not connected)";
+
     pub(crate) enum Refusal {
         Code(&'static str),
         Message(String),
     }
 
-    impl From<&'static str> for crate::local::Refusal {
+    impl From<&'static str> for Refusal {
         fn from(code: &'static str) -> Self {
-            crate::local::Refusal::Code(code)
+            Refusal::Code(code)
         }
     }
 
-    impl crate::local::Refusal {
+    #[cfg(test)]
+    mod refusal_tests {
+        use super::{Refusal, SETTLE_HINT};
+
+        #[test]
+        fn a_message_reports_the_conflict_code_and_keeps_its_text() {
+            let message = Refusal::Message("CONFLICT: CM role interface identity".into());
+            assert_eq!(message.code(), "CONFLICT");
+            assert_eq!(message.detail(), "CONFLICT: CM role interface identity");
+            let code: Refusal = "KURA_UNAVAILABLE".into();
+            assert_eq!(code.code(), "KURA_UNAVAILABLE");
+            assert_eq!(code.detail(), "KURA_UNAVAILABLE");
+        }
+
+        #[test]
+        fn the_settle_window_answer_names_the_rule_and_keeps_its_code() {
+            // The old code-only callers keep reducing a message to CONFLICT; the
+            // takeover review prefixes its own UNSUPPORTED and keeps the text.
+            let settle = Refusal::settle("KURA_UNAVAILABLE");
+            assert_eq!(settle.code(), "CONFLICT");
+            assert_eq!(settle.detail(), SETTLE_HINT);
+            assert!(SETTLE_HINT.starts_with("KURA_UNAVAILABLE (") && SETTLE_HINT.contains("retry for up to two minutes"));
+            assert_eq!(Refusal::settle("TIMEOUT").detail(), "TIMEOUT");
+            assert_eq!(Refusal::settle("CONFLICT").code(), "CONFLICT");
+        }
+    }
+
+    impl Refusal {
+        fn settle(code: &'static str) -> Self {
+            match code {
+                "KURA_UNAVAILABLE" => Refusal::Message(SETTLE_HINT.into()),
+                code => Refusal::Code(code),
+            }
+        }
+
         pub(crate) fn code(&self) -> &'static str {
             match self {
-                crate::local::Refusal::Code(code) => code,
-                crate::local::Refusal::Message(_) => "CONFLICT",
+                Refusal::Code(code) => code,
+                Refusal::Message(_) => "CONFLICT",
             }
         }
 
         pub(crate) fn detail(&self) -> String {
             match self {
-                crate::local::Refusal::Code(code) => (*code).into(),
-                crate::local::Refusal::Message(message) => message.clone(),
+                Refusal::Code(code) => (*code).into(),
+                Refusal::Message(message) => message.clone(),
             }
         }
     }
@@ -413,7 +454,7 @@ impl Local {
             .read()
             .await
             .as_ref()
-            .ok_or("KURA_UNAVAILABLE")?
+            .ok_or_else(|| Refusal::Message(BRIDGE_ABSENT.into()))?
             .epoch;
         let value = self
             .call_bridge_limited("kura.network.roles", Some(json!({})), false, Some(epoch), CONFIRMED_CORE_READ_BUDGET)
@@ -422,7 +463,7 @@ impl Local {
             return Err("KURA_UNAVAILABLE".into());
         }
         crate::nm::roles::Observation::new(self.instance_id, epoch, value)
-            .map_err(|error| crate::local::Refusal::Message(error.to_string()))
+            .map_err(|error| Refusal::Message(error.to_string()))
     }
 
     pub(crate) async fn network_role_fence(&self) -> Result<crate::nm::roles::Observation, &'static str> {
@@ -440,13 +481,14 @@ impl Local {
     }
     pub(crate) async fn network_firewall_origin_detailed(&self,expected:&crate::nm::roles::Observation)
             ->Result<Option<crate::nm::roles::Origin>,Refusal> {
-        let epoch={let current=self.bridge.read().await;let bridge=current.as_ref().ok_or("KURA_UNAVAILABLE")?;
+        let epoch={let current=self.bridge.read().await;let bridge=current.as_ref().ok_or_else(|| Refusal::Message(BRIDGE_ABSENT.into()))?;
             if !expected.matches_registration(self.instance_id,bridge.epoch){return Err("CONFLICT".into());}
             if !bridge.methods.contains("kura.firewall.origin"){return Ok(None);}bridge.epoch};
-        let value=self.call_bridge_limited("kura.firewall.origin",Some(json!({"networkRevision":expected.source_revision()})),false,Some(epoch),Duration::from_secs(8)).await?;
+        let value=self.call_bridge_limited("kura.firewall.origin",Some(json!({"networkRevision":expected.source_revision()})),false,Some(epoch),Duration::from_secs(8)).await
+            .map_err(Refusal::settle)?;
         if self.bridge.read().await.as_ref().map(|bridge|bridge.epoch)!=Some(epoch){return Err("KURA_UNAVAILABLE".into());}
         crate::nm::roles::Origin::new(self.instance_id,epoch,expected,value)
-            .map(Some).map_err(|error| crate::local::Refusal::Message(error.to_string()))
+            .map(Some).map_err(|error| Refusal::Message(error.to_string()))
     }
     pub(crate) async fn network_firewall_source(&self,expected:&crate::nm::roles::Observation)
             ->Result<crate::nm::roles::FirewallSource,&'static str> {
@@ -454,13 +496,14 @@ impl Local {
     }
     pub(crate) async fn network_firewall_source_detailed(&self,expected:&crate::nm::roles::Observation)
             ->Result<crate::nm::roles::FirewallSource,Refusal> {
-        let epoch=self.bridge.read().await.as_ref().ok_or("KURA_UNAVAILABLE")?.epoch;
+        let epoch=self.bridge.read().await.as_ref().ok_or_else(|| Refusal::Message(BRIDGE_ABSENT.into()))?.epoch;
         if !expected.matches_registration(self.instance_id,epoch){return Err("CONFLICT".into());}
         let revision=expected.source_revision();
-        let value=self.call_bridge_limited("kura.firewall.source",Some(json!({"networkRevision":revision})),false,Some(epoch),Duration::from_secs(2)).await?;
+        let value=self.call_bridge_limited("kura.firewall.source",Some(json!({"networkRevision":revision})),false,Some(epoch),Duration::from_secs(2)).await
+            .map_err(Refusal::settle)?;
         if self.bridge.read().await.as_ref().map(|bridge|bridge.epoch)!=Some(epoch){return Err("KURA_UNAVAILABLE".into());}
         crate::nm::roles::FirewallSource::new(self.instance_id,epoch,expected,value)
-            .map_err(|error| crate::local::Refusal::Message(error.to_string()))
+            .map_err(|error| Refusal::Message(error.to_string()))
     }
     #[cfg(target_os = "linux")]
     pub(crate) async fn require_continuity_registration(
