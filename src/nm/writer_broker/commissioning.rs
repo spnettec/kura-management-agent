@@ -87,28 +87,44 @@ pub(super) struct RegisteredSource {
 
 impl RegisteredSource {
     async fn read(local: &crate::local::Local) -> Result<Self> {
-        let domain = |code| anyhow::anyhow!("{code}: registered Kura handover source unavailable");
-        let roles = local.network_roles().await.map_err(domain)?;
+        // The code stays UNSUPPORTED; the message names the step and keeps the
+        // authored validation text (a bare "source unavailable" hid the cause
+        // of the late-device refusals for many rounds).
+        let domain = |step: &str, refusal: &crate::local::Refusal| {
+            anyhow::anyhow!(
+                "UNSUPPORTED: registered Kura handover source unavailable ({step}: {})",
+                refusal.detail()
+            )
+        };
+        let roles = local
+            .network_roles_detailed()
+            .await
+            .map_err(|refusal| domain("Kura network roles", &refusal))?;
         let firewall = local
-            .network_firewall_source(&roles)
+            .network_firewall_source_detailed(&roles)
             .await
-            .map_err(domain)?;
+            .map_err(|refusal| domain("Kura firewall source", &refusal))?;
         let origin = local
-            .network_firewall_origin(&roles)
+            .network_firewall_origin_detailed(&roles)
             .await
-            .map_err(domain)?;
+            .map_err(|refusal| domain("Kura firewall origin", &refusal))?;
+        let stable = local
+            .network_roles_detailed()
+            .await
+            .map_err(|refusal| domain("Kura network roles (second read)", &refusal))?
+            == roles
+            && local
+                .network_firewall_source_detailed(&roles)
+                .await
+                .map_err(|refusal| domain("Kura firewall source (second read)", &refusal))?
+                == firewall
+            && local
+                .network_firewall_origin_detailed(&roles)
+                .await
+                .map_err(|refusal| domain("Kura firewall origin (second read)", &refusal))?
+                == origin;
         ensure!(
-            local.network_roles().await.map_err(domain)? == roles
-                && local
-                    .network_firewall_source(&roles)
-                    .await
-                    .map_err(domain)?
-                    == firewall
-                && local
-                    .network_firewall_origin(&roles)
-                    .await
-                    .map_err(domain)?
-                    == origin,
+            stable,
             "CONFLICT: registered Kura handover source changed"
         );
         let snapshot = Self {
@@ -270,10 +286,15 @@ pub(crate) async fn commission(local: &crate::local::Local, params: Value) -> Re
     // Every refusal below is reported to the caller as a bare code. Record the
     // authored domain detail on stderr so the operator journal explains it.
     let result = commission_inner(local, params).await;
-    if let Err(error) = &result
-        && let Some(detail) = crate::network::diagnostic(error)
-    {
-        eprintln!("Native NM handover request refused: {detail}");
+    if let Err(error) = &result {
+        // The operator journal always gets the complete cause; a withheld
+        // INTERNAL cause names the journal that holds it.
+        eprintln!("Native NM handover request refused: {error:#}");
+        if crate::network::diagnostic(error).is_none() {
+            eprintln!(
+                "Native NM handover request refusal detail is withheld from the caller; the native NM writer journal has the originating cause"
+            );
+        }
     }
     result
 }

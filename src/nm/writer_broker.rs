@@ -386,6 +386,30 @@ fn projection(ownership: &str) -> Value {
     json!({"schemaVersion":1,"lockVerified":true,"ownership":ownership,"writeEnabled":false})
 }
 
+/// The native side's answer: the code for the Agent's routing, plus the
+/// authored domain message when there is one. A withheld INTERNAL cause is
+/// not sent (the Root journal keeps it).
+fn refusal_reply(error: &anyhow::Error) -> Value {
+    let mut response = json!({"error":crate::network::error_code(&error)});
+    if let Some(detail) = crate::network::diagnostic(error) {
+        response["detail"] = json!(detail);
+    }
+    response
+}
+
+/// What the Agent raises for a native refusal: the code first (routing and
+/// the caller's reply depend on the prefix), then the authored detail. An
+/// INTERNAL detail, if one ever arrived, is not repeated into a caller-visible
+/// message.
+fn refusal_message(code: &str, detail: Option<&str>) -> String {
+    match detail {
+        Some(detail) if code != "INTERNAL" && !detail.is_empty() => {
+            format!("{code}: native writer broker review ({detail})")
+        }
+        _ => format!("{code}: native writer broker review"),
+    }
+}
+
 fn worker(mut stream: UnixStream, uid: u32) -> Result<()> {
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
     let reply = (|| -> Result<Value> {
@@ -397,7 +421,13 @@ fn worker(mut stream: UnixStream, uid: u32) -> Result<()> {
     })();
     let response = match reply {
         Ok(value) => json!({"result":value}),
-        Err(error) => json!({"error":crate::network::error_code(&error)}),
+        Err(error) => {
+            // The complete cause stays in this Root journal. Only an authored
+            // domain message travels back: OS, serializer and subprocess errors
+            // can carry private detail (see network::diagnostic).
+            eprintln!("Native NM writer request refused: {error:#}");
+            refusal_reply(&error)
+        }
     };
     stream.write_all(&frame(&response)?)?;
     Ok(())
@@ -576,7 +606,10 @@ async fn exchange(request: Request) -> Result<Value> {
             stream.read_exact(&mut bytes)?;
             let reply: Value = serde_json::from_slice(&bytes)?;
             if let Some(code) = reply["error"].as_str() {
-                anyhow::bail!("{code}: native writer broker review");
+                // An authored domain message from the native side is part of
+                // the refusal; a withheld INTERNAL cause stays in the native
+                // writer journal.
+                anyhow::bail!("{}", refusal_message(code, reply["detail"].as_str()));
             }
             reply
                 .get("result")
@@ -678,5 +711,32 @@ mod tests {
         core_validation::send_input(&mut sender, b"X", &file).unwrap();
         sender.shutdown(Shutdown::Write).unwrap();
         assert!(read_request(&receiver).is_err());
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    #[test]
+    fn an_authored_refusal_keeps_its_message_and_code() {
+        let error = anyhow::anyhow!("CONFLICT: managed CM role differs from the actual adopted backend device");
+        let reply = refusal_reply(&error);
+        assert_eq!(reply, json!({"error":"CONFLICT","detail":"CONFLICT: managed CM role differs from the actual adopted backend device"}));
+        assert_eq!(
+            refusal_message("CONFLICT", reply["detail"].as_str()),
+            "CONFLICT: native writer broker review (CONFLICT: managed CM role differs from the actual adopted backend device)"
+        );
+        assert_eq!(crate::network::error_code(&anyhow::anyhow!(refusal_message("CONFLICT", reply["detail"].as_str()))), "CONFLICT");
+    }
+
+    #[test]
+    fn a_withheld_internal_cause_is_neither_returned_nor_repeated() {
+        let error = anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::NotFound, "/var/lib/private/path"));
+        let reply = refusal_reply(&error);
+        assert_eq!(reply, json!({"error":"INTERNAL"}));
+        assert_eq!(refusal_message("INTERNAL", Some("/var/lib/private/path")), "INTERNAL: native writer broker review");
+        assert_eq!(refusal_message("TIMEOUT", None), "TIMEOUT: native writer broker review");
+        assert_eq!(refusal_message("FORBIDDEN", Some("")), "FORBIDDEN: native writer broker review");
     }
 }
