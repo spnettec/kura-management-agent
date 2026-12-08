@@ -19,7 +19,6 @@ use std::{
 const SOCKET: &str = "/run/kura-key-service/control.sock";
 const RECOVERY_INPUT_SOCKET: &str = "/run/kura-recovery-input.sock";
 const RECOVERY_MAIN_SOCKET: &str = "/run/kura-recovery-main.sock";
-const RECOVERY_LAUNCH_DIRECTORY: &str = "/var/lib/kura-recovery-launch";
 const PURPOSE: &str = "yofc-kura-core-credential-validation-v1";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -477,21 +476,6 @@ fn main_result(id: &str, raw: &[u8]) -> std::result::Result<serde_json::Value, &
     Ok(result)
 }
 
-/// The launch directory is the flag of a controlled recovery selection: kura.service's pre-start reads it and refuses
-/// a normal start once it exists without a valid selection, so nothing creates it before an administrator's
-/// delegate-main command does, and the recovery-main service is conditioned on it. A request on a fresh gateway is
-/// re-triggered by systemd until the socket unit fails with trigger-limit-hit (R396). Kura's handler asks for an
-/// administrator's grant under that directory before anything else, and no grant can exist before the directory does,
-/// so the Agent answers the same FORBIDDEN as for any un-granted id without touching the socket - what the recovery
-/// input handler does before its spool exists (kura 13e0897d76). Only a missing directory counts: anything else goes
-/// to Kura as before.
-fn before_launch_directory(path: &Path) -> Option<&'static str> {
-    match std::fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some("FORBIDDEN"),
-        _ => None,
-    }
-}
-
 pub(crate) fn native_main(
     id: &str,
     action: &str,
@@ -500,9 +484,6 @@ pub(crate) fn native_main(
 ) -> std::result::Result<serde_json::Value, &'static str> {
     if !cfg!(target_os = "linux") || unsafe { libc::geteuid() } == 0 {
         return Err("UNSUPPORTED");
-    }
-    if let Some(code) = before_launch_directory(Path::new(RECOVERY_LAUNCH_DIRECTORY)) {
-        return Err(code);
     }
     let mut request = serde_json::json!({"schema":1,"action":action,"restoreId":id});
     if let Some(sha) = expected {
@@ -597,9 +578,6 @@ pub(crate) fn fixed_release(id: &str, issue: Option<serde_json::Value>) -> std::
         return Err("UNSUPPORTED");
     }
     let writing = issue.is_some();
-    if let Some(code) = before_launch_directory(Path::new(RECOVERY_LAUNCH_DIRECTORY)) {
-        return Err(code);
-    }
     let request = issue.unwrap_or_else(|| serde_json::json!({
         "schema":1, "action":"main-release-original", "restoreId":id
     }));
@@ -629,9 +607,6 @@ pub(crate) fn fixed_release(id: &str, issue: Option<serde_json::Value>) -> std::
 pub(crate) fn native_application(id: &str, guarded: bool) -> std::result::Result<serde_json::Value, &'static str> {
     if !cfg!(target_os = "linux") || unsafe { libc::geteuid() } == 0 {
         return Err("UNSUPPORTED");
-    }
-    if let Some(code) = before_launch_directory(Path::new(RECOVERY_LAUNCH_DIRECTORY)) {
-        return Err(code);
     }
     let action = if guarded { "main-guarded-application-original" } else { "main-application-original" };
     let raw = request_at(

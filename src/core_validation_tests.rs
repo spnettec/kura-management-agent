@@ -295,18 +295,3 @@ fn guarded_receipt_preserves_original_stop_and_distinct_invocation() {
     observation["originalStop"]["root"]["device"] = json!("34");
     assert_eq!(guarded_result(id, &to_vec(&observation).unwrap(), false), Err("UNKNOWN"));
 }
-
-#[test]
-fn before_the_launch_directory_exists_every_recovery_main_request_is_the_un_granted_forbidden() {
-    // A fresh installation has no launch directory; Kura's handler would refuse any id there for want of a grant, and
-    // the Agent must say so without waking the conditioned service.
-    let missing = std::env::temp_dir().join(format!("kura-launch-absent-{}", std::process::id()));
-    assert_eq!(before_launch_directory(&missing), Some("FORBIDDEN"));
-    // an existing directory, and any other condition of the path, go to Kura
-    fs::create_dir(&missing).unwrap();
-    assert_eq!(before_launch_directory(&missing), None);
-    fs::remove_dir(&missing).unwrap();
-    fs::write(&missing, b"").unwrap();
-    assert_eq!(before_launch_directory(&missing.join("launch")), None);
-    fs::remove_file(&missing).unwrap();
-}
