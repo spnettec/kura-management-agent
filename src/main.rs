@@ -351,6 +351,11 @@ async fn run() -> Result<()> {
         Ok("1") => true,
         _ => anyhow::bail!("invalid AGENT_KURA_SNAPSHOT; expected 0 or 1"),
     });
+    local.enable_deployment_writes(match env::var("AGENT_KURA_DEPLOYMENT").as_deref() {
+        Err(env::VarError::NotPresent) | Ok("1") => true,
+        Ok("0") => false,
+        _ => anyhow::bail!("invalid AGENT_KURA_DEPLOYMENT; expected 0 or 1"),
+    });
     local.kura_firewall_write = match env::var("AGENT_KURA_FIREWALL_WRITE").as_deref() {
         Err(env::VarError::NotPresent) | Ok("0") => false,
         Ok("1") => true,

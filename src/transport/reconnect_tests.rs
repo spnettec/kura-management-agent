@@ -24,6 +24,14 @@ struct Center {
 #[tonic::async_trait]
 impl Control for Center {
     type ConnectStream = ReceiverStream<std::result::Result<ConsoleFrame, Status>>;
+    type DownloadArtifactStream = ReceiverStream<std::result::Result<ArtifactChunk, Status>>;
+
+    async fn download_artifact(
+        &self,
+        _request: Request<ArtifactDownloadRequest>,
+    ) -> std::result::Result<Response<Self::DownloadArtifactStream>, Status> {
+        Err(Status::unimplemented("fixture does not serve artifacts"))
+    }
 
     async fn connect(
         &self,

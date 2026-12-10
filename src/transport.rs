@@ -267,6 +267,7 @@ async fn connect(
                         let admission = remote.admit(revision)?;
                         let Ok(permit)=slots.clone().try_acquire_owned() else{anyhow::bail!("RESOURCE_EXHAUSTED")};
                         let db=db.clone();let local=local.clone();let tx=tx.clone();let session=match command.operation {30..=33|38..=48=>firewall_connection.clone(),34..=37=>nm_connection.clone(),_=>welcome.connection_epoch.clone()};
+                        let rpc_client = client.clone();
                         let control=control_tx.clone();
                         // This worker belongs to the process, not this connection.
                         // Losing gRPC must not cancel a system change after admission.
@@ -276,7 +277,7 @@ async fn connect(
                             let action=async {
                                 let prepare=matches!(Operation::try_from(command.operation), Ok(Operation::NetworkPrepare | Operation::NetworkTakeoverPrepare | Operation::FirewallPrepare | Operation::NmPrepare));
                                 let imported_reconnect=matches!(command.operation,41|45);
-                                let result=execute_in_session(&db,&local,command,&session).await?;
+                                let result=execute_in_session(&db,&local,command,&session,Some(rpc_client)).await?;
                                 let reconnect=needs_reconnect(&result,prepare,imported_reconnect);
                                 // A disconnected recipient does not invalidate the durable receipt.
                                 if tx.send(AgentFrame{payload:Some(agent_frame::Payload::Result(result))}).await.is_err() {return Ok(());}
@@ -297,7 +298,7 @@ async fn connect(
 }
 #[cfg(test)]
 pub async fn execute(db: &SqlitePool, local: &Local, command: ReadCommand) -> Result<TaskResult> {
-    execute_in_session(db, local, command, "").await
+    execute_in_session(db, local, command, "", None).await
 }
 
 fn needs_reconnect(result:&TaskResult,legacy_prepare:bool,imported_action:bool)->bool {
@@ -414,6 +415,7 @@ async fn execute_in_session(
     local: &Local,
     command: ReadCommand,
     session: &str,
+    rpc_client: Option<ControlClient<tonic::transport::Channel>>,
 ) -> Result<TaskResult> {
     use prost::Message;
     let request_hash = format!("{:x}", Sha256::digest(command.encode_to_vec()));
@@ -530,7 +532,7 @@ async fn execute_in_session(
         if matches!(command.operation, 38..=48) {
             imported::perform(db, local, &command, &request_hash, session).await
         } else {
-            perform(local, &command, session).await
+            perform(local, &command, session, rpc_client).await
         }
     } {
         Ok(result) => result,
@@ -627,7 +629,12 @@ fn accepted_snapshot_receipt(method: &str, value: &serde_json::Value) -> bool {
                 && value.get("rolledBack") == Some(&serde_json::json!(true))))
 }
 
-async fn perform(local: &Local, command: &ReadCommand, session: &str) -> Result<TaskResult> {
+async fn perform(
+    local: &Local,
+    command: &ReadCommand,
+    session: &str,
+    rpc_client: Option<ControlClient<tonic::transport::Channel>>,
+) -> Result<TaskResult> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis() as i64;
@@ -990,6 +997,105 @@ async fn perform(local: &Local, command: &ReadCommand, session: &str) -> Result<
                     }
                 }
             }
+            Ok(Operation::KuraCatalogRead) => {
+                let response = match command
+                    .kura_catalog_read
+                    .as_ref()
+                    .and_then(|req| req.parameters())
+                {
+                    Some((method, params)) => local.call_with_params(method, params).await,
+                    None => Err("INVALID_ARGUMENT"),
+                };
+                match response {
+                    Ok(v) => v,
+                    Err(e) => {
+                        state = TaskState::Failed;
+                        error = match e {
+                            "TIMEOUT" => ErrorCode::Timeout,
+                            "RESOURCE_EXHAUSTED" => ErrorCode::ResourceExhausted,
+                            "INVALID_ARGUMENT" => ErrorCode::InvalidArgument,
+                            "NOT_FOUND" => ErrorCode::NotFound,
+                            "UNSUPPORTED" => ErrorCode::Unsupported,
+                            "FORBIDDEN" => ErrorCode::Forbidden,
+                            _ => ErrorCode::KuraUnavailable,
+                        };
+                        json!({})
+                    }
+                }
+            }
+            Ok(Operation::KuraDeploymentInstallUpload) => {
+                match execute_deployment_upload(local, &command, rpc_client).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        state = TaskState::Failed;
+                        error = match e {
+                            "TIMEOUT" => ErrorCode::Timeout,
+                            "RESOURCE_EXHAUSTED" => ErrorCode::ResourceExhausted,
+                            "INVALID_ARGUMENT" => ErrorCode::InvalidArgument,
+                            "NOT_FOUND" => ErrorCode::NotFound,
+                            "CONFLICT" => ErrorCode::Conflict,
+                            "UNSUPPORTED" => ErrorCode::Unsupported,
+                            "FORBIDDEN" => ErrorCode::Forbidden,
+                            _ => ErrorCode::KuraUnavailable,
+                        };
+                        json!({})
+                    }
+                }
+            }
+            Ok(Operation::KuraDeploymentInstallUrl) => {
+                let response = match command.kura_deployment_install_url.as_ref() {
+                    Some(req) if req.valid() => {
+                        local
+                            .call_deployment("kura.deployment.installUrl", json!({ "url": req.url }))
+                            .await
+                    }
+                    _ => Err("INVALID_ARGUMENT"),
+                };
+                match response {
+                    Ok(v) => v,
+                    Err(e) => {
+                        state = TaskState::Failed;
+                        error = match e {
+                            "TIMEOUT" => ErrorCode::Timeout,
+                            "RESOURCE_EXHAUSTED" => ErrorCode::ResourceExhausted,
+                            "INVALID_ARGUMENT" => ErrorCode::InvalidArgument,
+                            "NOT_FOUND" => ErrorCode::NotFound,
+                            "CONFLICT" => ErrorCode::Conflict,
+                            "UNSUPPORTED" => ErrorCode::Unsupported,
+                            "FORBIDDEN" => ErrorCode::Forbidden,
+                            _ => ErrorCode::KuraUnavailable,
+                        };
+                        json!({})
+                    }
+                }
+            }
+            Ok(Operation::KuraDeploymentUninstall) => {
+                let response = match command.kura_deployment_uninstall.as_ref() {
+                    Some(req) if req.valid() => {
+                        local
+                            .call_deployment("kura.deployment.uninstall", json!({ "name": req.name }))
+                            .await
+                    }
+                    _ => Err("INVALID_ARGUMENT"),
+                };
+                match response {
+                    Ok(v) => v,
+                    Err(e) => {
+                        state = TaskState::Failed;
+                        error = match e {
+                            "TIMEOUT" => ErrorCode::Timeout,
+                            "RESOURCE_EXHAUSTED" => ErrorCode::ResourceExhausted,
+                            "INVALID_ARGUMENT" => ErrorCode::InvalidArgument,
+                            "NOT_FOUND" => ErrorCode::NotFound,
+                            "CONFLICT" => ErrorCode::Conflict,
+                            "UNSUPPORTED" => ErrorCode::Unsupported,
+                            "FORBIDDEN" => ErrorCode::Forbidden,
+                            _ => ErrorCode::KuraUnavailable,
+                        };
+                        json!({})
+                    }
+                }
+            }
             Ok(
                 op @ (Operation::NetworkInspect
                 | Operation::NetworkPrepare
@@ -1075,11 +1181,131 @@ async fn perform(local: &Local, command: &ReadCommand, session: &str) -> Result<
         error: error as i32,
         result_json: serde_json::to_vec(&result)?,
     };
+    let max_result_bytes = if command.operation == Operation::KuraCatalogRead as i32 {
+        MAX_FRAME - 4096
+    } else {
+        MAX_FRAME / 4
+    };
     ensure!(
-        result.result_json.len() <= MAX_FRAME / 4,
+        result.result_json.len() <= max_result_bytes,
         "RESOURCE_EXHAUSTED"
     );
     Ok(result)
+}
+
+async fn execute_deployment_upload(
+    local: &Local,
+    command: &ReadCommand,
+    rpc_client: Option<ControlClient<tonic::transport::Channel>>,
+) -> Result<serde_json::Value, &'static str> {
+    use base64::Engine as _;
+    if !local.deployment_writes_enabled() {
+        return Err("FORBIDDEN");
+    }
+    let Some(upload) = command.kura_deployment_install_upload.as_ref() else {
+        return Err("INVALID_ARGUMENT");
+    };
+    if !upload.valid() {
+        return Err("INVALID_ARGUMENT");
+    }
+    let Some(mut client) = rpc_client else {
+        return Err("UNSUPPORTED");
+    };
+
+    let transfer_id = uuid::Uuid::new_v4().to_string();
+    let mut stream = client
+        .download_artifact(ArtifactDownloadRequest {
+            command_id: command.command_id.clone(),
+            artifact_id: upload.artifact_id.clone(),
+        })
+        .await
+        .map_err(|status| match status.code() {
+            tonic::Code::NotFound => "NOT_FOUND",
+            tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => "FORBIDDEN",
+            tonic::Code::InvalidArgument => "INVALID_ARGUMENT",
+            tonic::Code::DeadlineExceeded => "TIMEOUT",
+            tonic::Code::ResourceExhausted => "RESOURCE_EXHAUSTED",
+            _ => "KURA_UNAVAILABLE",
+        })?
+        .into_inner();
+
+    local
+        .call_deployment(
+            "kura.deployment.upload.begin",
+            json!({
+                "transferId": transfer_id,
+                "filename": upload.filename,
+                "sizeBytes": upload.size_bytes,
+                "sha256": upload.sha256,
+            }),
+        )
+        .await?;
+
+    let outcome: Result<serde_json::Value, &'static str> = async {
+        let mut hasher = Sha256::new();
+        let mut received: u64 = 0;
+        let mut saw_eof = false;
+        while let Some(chunk) = stream
+            .message()
+            .await
+            .map_err(|_| "KURA_UNAVAILABLE")?
+        {
+            if chunk.offset != received {
+                return Err("INVALID_ARGUMENT");
+            }
+            if !chunk.data.is_empty() {
+                if chunk.data.len() > 512 * 1024
+                    || received.saturating_add(chunk.data.len() as u64) > upload.size_bytes
+                {
+                    return Err("RESOURCE_EXHAUSTED");
+                }
+                hasher.update(&chunk.data);
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&chunk.data);
+                local
+                    .call_deployment(
+                        "kura.deployment.upload.chunk",
+                        json!({
+                            "transferId": transfer_id,
+                            "offset": received,
+                            "dataBase64": encoded,
+                        }),
+                    )
+                    .await?;
+                received += chunk.data.len() as u64;
+            }
+            if chunk.eof {
+                saw_eof = true;
+                break;
+            }
+        }
+        if !saw_eof || received != upload.size_bytes {
+            return Err("INVALID_ARGUMENT");
+        }
+        let actual_sha256 = format!("{:x}", hasher.finalize());
+        if actual_sha256 != upload.sha256 {
+            return Err("INVALID_ARGUMENT");
+        }
+        local
+            .call_deployment(
+                "kura.deployment.upload.commit",
+                json!({
+                    "transferId": transfer_id,
+                    "sha256": actual_sha256,
+                }),
+            )
+            .await
+    }
+    .await;
+
+    if outcome.is_err() {
+        let _ = local
+            .call_deployment(
+                "kura.deployment.upload.abort",
+                json!({ "transferId": transfer_id }),
+            )
+            .await;
+    }
+    outcome
 }
 
 fn nm_authority(local: &Local) -> Result<String> {
@@ -1514,6 +1740,109 @@ mod tests {
             .unwrap();
         let (_sender, receiver) = tokio::sync::watch::channel(Some(config));
         tokio::select! {r=local.clone().serve(listener)=>r.unwrap(),r=run(receiver,local,remote,db)=>r.unwrap()};
+    }
+
+    #[tokio::test]
+    async fn catalog_read_and_deployment_commands_forward_to_bridge() {
+        let dir = std::env::temp_dir().join(format!("yofc-catalog-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = database(dir.join("results.sqlite").to_str().unwrap())
+            .await
+            .unwrap();
+        let local = Local::new(unsafe { libc::geteuid() }, unsafe { libc::geteuid() });
+        let mut rx = local
+            .install_test_bridge(&[
+                "kura.inventory.bundles",
+                "kura.deployment.installUrl",
+                "kura.deployment.uninstall",
+            ])
+            .await;
+
+        let responder = local.clone();
+        let bridge_task = tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                match frame.method.as_str() {
+                    "kura.inventory.bundles" => responder.complete_pending(
+                        &frame.request_id,
+                        Some(json!({ "bundles": [{ "name": "org.eclipse.kura.core", "version": "6.0.0", "state": "ACTIVE" }] })),
+                        None,
+                    ),
+                    "kura.deployment.installUrl" => responder.complete_pending(
+                        &frame.request_id,
+                        Some(json!({ "status": "REQUEST_RECEIVED", "url": frame.params.unwrap()["url"] })),
+                        None,
+                    ),
+                    "kura.deployment.uninstall" => responder.complete_pending(
+                        &frame.request_id,
+                        Some(json!({ "status": "REQUEST_RECEIVED", "name": frame.params.unwrap()["name"] })),
+                        None,
+                    ),
+                    _ => responder.complete_pending(&frame.request_id, None, Some("UNSUPPORTED")),
+                }
+            }
+        });
+
+        let read_res = execute(
+            &db,
+            &local,
+            ReadCommand {
+                command_id: uuid::Uuid::new_v4().to_string(),
+                operation: Operation::KuraCatalogRead as i32,
+                expires_at_unix_ms: i64::MAX,
+                idempotency_key: "k1".into(),
+                kura_catalog_read: Some(KuraCatalogRead {
+                    method: "kura.inventory.bundles".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(read_res.state, TaskState::Succeeded as i32);
+        let read_json: serde_json::Value = serde_json::from_slice(&read_res.result_json).unwrap();
+        assert_eq!(read_json["bundles"][0]["name"], "org.eclipse.kura.core");
+
+        let url_res = execute(
+            &db,
+            &local,
+            ReadCommand {
+                command_id: uuid::Uuid::new_v4().to_string(),
+                operation: Operation::KuraDeploymentInstallUrl as i32,
+                expires_at_unix_ms: i64::MAX,
+                idempotency_key: "k2".into(),
+                kura_deployment_install_url: Some(KuraDeploymentInstallUrl {
+                    url: "https://repo.example.com/yofc.dp".into(),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(url_res.state, TaskState::Succeeded as i32);
+        let url_json: serde_json::Value = serde_json::from_slice(&url_res.result_json).unwrap();
+        assert_eq!(url_json["status"], "REQUEST_RECEIVED");
+
+        let uninstall_res = execute(
+            &db,
+            &local,
+            ReadCommand {
+                command_id: uuid::Uuid::new_v4().to_string(),
+                operation: Operation::KuraDeploymentUninstall as i32,
+                expires_at_unix_ms: i64::MAX,
+                idempotency_key: "k3".into(),
+                kura_deployment_uninstall: Some(KuraDeploymentUninstall {
+                    name: "com.yofc.iot.app".into(),
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(uninstall_res.state, TaskState::Succeeded as i32);
+
+        bridge_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

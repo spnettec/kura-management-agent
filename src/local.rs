@@ -95,6 +95,24 @@ const KURA_METHODS: &[&str] = &[
     "kura.configuration.list",
     "kura.snapshot.list",
     "kura.configuration.get",
+    "kura.configuration.factoryPids",
+    "kura.factory.list",
+    "kura.factory.definition",
+    "kura.configuration.default",
+    "kura.snapshot.get",
+    "kura.inventory.summary",
+    "kura.inventory.bundles",
+    "kura.inventory.deploymentPackages",
+    "kura.inventory.systemPackages",
+    "kura.system.kuraProperties",
+    "kura.system.frameworkProperties",
+    "kura.system.extendedProperties",
+    "kura.deployment.upload.begin",
+    "kura.deployment.upload.chunk",
+    "kura.deployment.upload.commit",
+    "kura.deployment.upload.abort",
+    "kura.deployment.installUrl",
+    "kura.deployment.uninstall",
     "kura.network.roles",
     "kura.firewall.source",
     "kura.firewall.origin",
@@ -274,6 +292,7 @@ pub struct Local {
     requests: Arc<Semaphore>,
     configuration_updates: bool,
     snapshots: bool,
+    deployment_writes: bool,
     pub(crate) configuration_write_lock: Arc<tokio::sync::Mutex<()>>,
 }
     /// A refusal that is either one of the fixed codes or an authored domain
@@ -383,6 +402,7 @@ impl Local {
             requests: Arc::new(Semaphore::new(4)),
             configuration_updates: false,
             snapshots: false,
+            deployment_writes: true,
             configuration_write_lock: Default::default(),
         }
     }
@@ -667,6 +687,33 @@ impl Local {
     }
     pub fn snapshots_enabled(&self) -> bool {
         self.snapshots
+    }
+    pub fn enable_deployment_writes(&mut self, enabled: bool) {
+        self.deployment_writes = enabled;
+    }
+    pub fn deployment_writes_enabled(&self) -> bool {
+        self.deployment_writes
+    }
+    pub async fn call_deployment(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, &'static str> {
+        if !self.deployment_writes {
+            return Err("FORBIDDEN");
+        }
+        if !matches!(
+            method,
+            "kura.deployment.upload.begin"
+                | "kura.deployment.upload.chunk"
+                | "kura.deployment.upload.commit"
+                | "kura.deployment.upload.abort"
+                | "kura.deployment.installUrl"
+                | "kura.deployment.uninstall"
+        ) {
+            return Err("UNSUPPORTED");
+        }
+        self.call_bridge(method, Some(params), false).await
     }
     #[cfg(test)]
     pub(crate) async fn install_test_bridge(&self, methods: &[&str]) -> mpsc::Receiver<LocalFrame> {
