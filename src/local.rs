@@ -722,7 +722,7 @@ impl Local {
         if !yofc_management_protocol::ADMIN_ACTION_METHODS.contains(&method) {
             return Err("UNSUPPORTED");
         }
-        self.call_bridge(method, Some(params), false).await
+        self.call_bridge(method, Some(params), true).await
     }
     pub async fn call_deployment(
         &self,
@@ -743,7 +743,7 @@ impl Local {
         ) {
             return Err("UNSUPPORTED");
         }
-        self.call_bridge(method, Some(params), false).await
+        self.call_bridge(method, Some(params), true).await
     }
     #[cfg(test)]
     pub(crate) async fn install_test_bridge(&self, methods: &[&str]) -> mpsc::Receiver<LocalFrame> {
