@@ -1123,6 +1123,25 @@ async fn perform(
                     }
                 }
             }
+            Ok(Operation::KuraPackageUpgrade) => {
+                match execute_package_upgrade(&command, rpc_client).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        state = TaskState::Failed;
+                        error = match e {
+                            "TIMEOUT" => ErrorCode::Timeout,
+                            "RESOURCE_EXHAUSTED" => ErrorCode::ResourceExhausted,
+                            "INVALID_ARGUMENT" => ErrorCode::InvalidArgument,
+                            "NOT_FOUND" => ErrorCode::NotFound,
+                            "CONFLICT" => ErrorCode::Conflict,
+                            "UNSUPPORTED" => ErrorCode::Unsupported,
+                            "FORBIDDEN" => ErrorCode::Forbidden,
+                            _ => ErrorCode::Internal,
+                        };
+                        json!({})
+                    }
+                }
+            }
             Ok(
                 op @ (Operation::NetworkInspect
                 | Operation::NetworkPrepare
@@ -1333,6 +1352,138 @@ async fn execute_deployment_upload(
             .await;
     }
     outcome
+}
+
+async fn execute_package_upgrade(
+    command: &ReadCommand,
+    rpc_client: Option<ControlClient<tonic::transport::Channel>>,
+) -> Result<serde_json::Value, &'static str> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let Some(upgrade) = command.kura_package_upgrade.as_ref() else {
+        return Err("INVALID_ARGUMENT");
+    };
+    if !upgrade.valid() {
+        return Err("INVALID_ARGUMENT");
+    }
+    let Some(mut client) = rpc_client else {
+        return Err("UNSUPPORTED");
+    };
+    let sock_path = std::path::Path::new("/run/kura-management-package-updater.sock");
+    if !sock_path.exists() {
+        return Err("UNSUPPORTED");
+    }
+    let staging_dir = std::path::Path::new("/var/lib/kura-management-agent-runtime");
+    let staged_path = staging_dir.join(format!("staged-{}.deb", uuid::Uuid::new_v4()));
+
+    let mut stream = client
+        .download_artifact(ArtifactDownloadRequest {
+            command_id: command.command_id.clone(),
+            artifact_id: upgrade.artifact_id.clone(),
+        })
+        .await
+        .map_err(|status| match status.code() {
+            tonic::Code::NotFound => "NOT_FOUND",
+            tonic::Code::PermissionDenied | tonic::Code::Unauthenticated => "FORBIDDEN",
+            tonic::Code::InvalidArgument => "INVALID_ARGUMENT",
+            tonic::Code::DeadlineExceeded => "TIMEOUT",
+            tonic::Code::ResourceExhausted => "RESOURCE_EXHAUSTED",
+            _ => "INTERNAL",
+        })?
+        .into_inner();
+
+    let download_result: Result<(), &'static str> = async {
+        let mut file = tokio::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&staged_path)
+            .await
+            .map_err(|_| "INTERNAL")?;
+        let mut hasher = Sha256::new();
+        let mut received: u64 = 0;
+        let mut saw_eof = false;
+        while let Some(chunk) = stream.message().await.map_err(|_| "INTERNAL")? {
+            if chunk.offset != received {
+                return Err("INVALID_ARGUMENT");
+            }
+            if !chunk.data.is_empty() {
+                if chunk.data.len() > 512 * 1024
+                    || received.saturating_add(chunk.data.len() as u64) > upgrade.size_bytes
+                {
+                    return Err("RESOURCE_EXHAUSTED");
+                }
+                if received == 0 && (chunk.data.len() < 8 || &chunk.data[..8] != b"!<arch>\n") {
+                    return Err("INVALID_ARGUMENT");
+                }
+                file.write_all(&chunk.data).await.map_err(|_| "INTERNAL")?;
+                hasher.update(&chunk.data);
+                received += chunk.data.len() as u64;
+            }
+            if chunk.eof {
+                saw_eof = true;
+                break;
+            }
+        }
+        file.flush().await.map_err(|_| "INTERNAL")?;
+        if !saw_eof || received != upgrade.size_bytes {
+            return Err("INVALID_ARGUMENT");
+        }
+        let actual_sha256 = format!("{:x}", hasher.finalize());
+        if actual_sha256 != upgrade.sha256 {
+            return Err("INVALID_ARGUMENT");
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(code) = download_result {
+        let _ = tokio::fs::remove_file(&staged_path).await;
+        return Err(code);
+    }
+
+    let req_line = format!(
+        "{}\n",
+        json!({
+            "action": "install-deb",
+            "path": staged_path.to_string_lossy(),
+            "sha256": upgrade.sha256,
+            "sizeBytes": upgrade.size_bytes,
+        })
+    );
+    let helper_result: Result<serde_json::Value, &'static str> =
+        tokio::time::timeout(Duration::from_secs(280), async {
+            let mut stream = tokio::net::UnixStream::connect(sock_path)
+                .await
+                .map_err(|_| "UNSUPPORTED")?;
+            stream
+                .write_all(req_line.as_bytes())
+                .await
+                .map_err(|_| "INTERNAL")?;
+            let _ = stream.shutdown().await;
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.map_err(|_| "INTERNAL")?;
+            let reply: serde_json::Value =
+                serde_json::from_str(line.trim()).map_err(|_| "INTERNAL")?;
+            if let Some(err_code) = reply.get("error").and_then(|v| v.as_str()) {
+                return Err(match err_code {
+                    "INVALID_ARGUMENT" => "INVALID_ARGUMENT",
+                    "FORBIDDEN" => "FORBIDDEN",
+                    "NOT_FOUND" => "NOT_FOUND",
+                    "RESOURCE_EXHAUSTED" => "RESOURCE_EXHAUSTED",
+                    "CONFLICT" => "CONFLICT",
+                    "UNSUPPORTED" => "UNSUPPORTED",
+                    "TIMEOUT" => "TIMEOUT",
+                    _ => "INTERNAL",
+                });
+            }
+            Ok(reply)
+        })
+        .await
+        .map_err(|_| "TIMEOUT")?;
+
+    let _ = tokio::fs::remove_file(&staged_path).await;
+    helper_result
 }
 
 fn nm_authority(local: &Local) -> Result<String> {

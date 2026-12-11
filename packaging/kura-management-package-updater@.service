@@ -1,0 +1,15 @@
+[Unit]
+Description=Verified YOFC Kura .deb package installer helper
+
+[Service]
+Type=exec
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -I /usr/lib/kura-management-agent/package_updater.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+UMask=0022
+PrivateNetwork=yes
+RuntimeMaxSec=300
+TimeoutStartSec=300

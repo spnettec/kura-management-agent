@@ -1,7 +1,7 @@
 [Unit]
 Description=Independent Kura management agent with a dedicated non-Root identity
 After=network.target
-Wants=kura-snapshot-validation.socket
+Wants=kura-snapshot-validation.socket kura-management-package-updater.socket
 ConditionPathExists=/etc/kura-management-agent-runtime/agent.env
 # No Kura dependency, implicit stop of another profile, or Root-profile fallback.
 

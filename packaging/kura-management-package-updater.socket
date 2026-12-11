@@ -1,0 +1,13 @@
+[Unit]
+Description=Verified YOFC Kura package updater socket for the non-Root management agent
+
+[Socket]
+ListenStream=/run/kura-management-package-updater.sock
+SocketUser=root
+SocketGroup=kura-management-agent
+SocketMode=0660
+Accept=yes
+MaxConnections=1
+
+[Install]
+WantedBy=sockets.target

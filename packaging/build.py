@@ -324,6 +324,9 @@ def deb(binary, expected, architecture, version, destination, source_manifest, b
     entries = [
         (binary, 'usr/bin/yofc-management-agent', 0o755),
         (PACKAGING / 'setup.py', 'usr/lib/kura-management-agent/setup.py', 0o644),
+        (PACKAGING / 'package_updater.py', 'usr/lib/kura-management-agent/package_updater.py', 0o644),
+        (PACKAGING / 'kura-management-package-updater.socket', 'usr/lib/systemd/system/kura-management-package-updater.socket', 0o644),
+        (PACKAGING / 'kura-management-package-updater@.service', 'usr/lib/systemd/system/kura-management-package-updater@.service', 0o644),
         (PACKAGING / 'kura-management-agent.service', 'usr/lib/systemd/system/kura-management-agent.service', 0o644),
         (PACKAGING / 'agent.env.example', 'usr/share/doc/kura-management-agent/agent.env.example', 0o644),
         (PACKAGING / 'system-control.json.example', 'usr/share/doc/kura-management-agent/system-control.json.example', 0o644),
