@@ -1,7 +1,7 @@
 use crate::local::Local;
 use yofc_management_protocol::{
-    CONFIGURATION_UPDATE_CAPABILITY, CONFIGURATION_UPDATE_READINESS, KURA_CATALOG_READ_CAPABILITY,
-    KURA_DEPLOYMENT_WRITE_CAPABILITY,
+    CONFIGURATION_UPDATE_CAPABILITY, CONFIGURATION_UPDATE_READINESS, KURA_ADMIN_WRITE_CAPABILITY,
+    KURA_CATALOG_READ_CAPABILITY, KURA_DEPLOYMENT_WRITE_CAPABILITY,
 };
 
 pub(super) async fn advertised(local: &Local) -> Vec<String> {
@@ -17,6 +17,9 @@ pub(super) async fn advertised(local: &Local) -> Vec<String> {
     ];
     if local.deployment_writes_enabled() {
         capabilities.push(KURA_DEPLOYMENT_WRITE_CAPABILITY.into());
+    }
+    if local.admin_writes_enabled() {
+        capabilities.push(KURA_ADMIN_WRITE_CAPABILITY.into());
     }
     if let Some(network) = &local.network {
         capabilities.extend(

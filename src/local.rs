@@ -117,6 +117,15 @@ const KURA_METHODS: &[&str] = &[
     "kura.deployment.upload.abort",
     "kura.deployment.installUrl",
     "kura.deployment.uninstall",
+    "kura.factory.create",
+    "kura.factory.delete",
+    "kura.bundle.start",
+    "kura.bundle.stop",
+    "kura.tamper.reset",
+    "kura.keystore.certificate.put",
+    "kura.keystore.keypair.create",
+    "kura.keystore.csr",
+    "kura.keystore.entry.delete",
     "kura.network.roles",
     "kura.firewall.source",
     "kura.firewall.origin",
@@ -297,6 +306,7 @@ pub struct Local {
     configuration_updates: bool,
     snapshots: bool,
     deployment_writes: bool,
+    admin_writes: bool,
     pub(crate) configuration_write_lock: Arc<tokio::sync::Mutex<()>>,
 }
     /// A refusal that is either one of the fixed codes or an authored domain
@@ -407,6 +417,7 @@ impl Local {
             configuration_updates: false,
             snapshots: false,
             deployment_writes: true,
+            admin_writes: true,
             configuration_write_lock: Default::default(),
         }
     }
@@ -697,6 +708,21 @@ impl Local {
     }
     pub fn deployment_writes_enabled(&self) -> bool {
         self.deployment_writes
+    }
+    pub fn enable_admin_writes(&mut self, enabled: bool) {
+        self.admin_writes = enabled;
+    }
+    pub fn admin_writes_enabled(&self) -> bool {
+        self.admin_writes
+    }
+    pub async fn call_admin(&self, method: &str, params: Value) -> Result<Value, &'static str> {
+        if !self.admin_writes {
+            return Err("FORBIDDEN");
+        }
+        if !yofc_management_protocol::ADMIN_ACTION_METHODS.contains(&method) {
+            return Err("UNSUPPORTED");
+        }
+        self.call_bridge(method, Some(params), false).await
     }
     pub async fn call_deployment(
         &self,

@@ -1096,6 +1096,33 @@ async fn perform(
                     }
                 }
             }
+            Ok(Operation::KuraAdminAction) => {
+                let response = match command
+                    .kura_admin_action
+                    .as_ref()
+                    .and_then(|req| req.parameters())
+                {
+                    Some((method, params)) => local.call_admin(method, params).await,
+                    None => Err("INVALID_ARGUMENT"),
+                };
+                match response {
+                    Ok(v) => v,
+                    Err(e) => {
+                        state = TaskState::Failed;
+                        error = match e {
+                            "TIMEOUT" => ErrorCode::Timeout,
+                            "RESOURCE_EXHAUSTED" => ErrorCode::ResourceExhausted,
+                            "INVALID_ARGUMENT" => ErrorCode::InvalidArgument,
+                            "NOT_FOUND" => ErrorCode::NotFound,
+                            "CONFLICT" => ErrorCode::Conflict,
+                            "UNSUPPORTED" => ErrorCode::Unsupported,
+                            "FORBIDDEN" => ErrorCode::Forbidden,
+                            _ => ErrorCode::KuraUnavailable,
+                        };
+                        json!({})
+                    }
+                }
+            }
             Ok(
                 op @ (Operation::NetworkInspect
                 | Operation::NetworkPrepare
