@@ -10,6 +10,8 @@ StandardInput=socket
 StandardOutput=socket
 StandardError=journal
 UMask=0022
-PrivateNetwork=yes
-RuntimeMaxSec=300
+# apt may fetch missing OS dependencies for a first install from configured repositories.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+PrivateTmp=yes
+RuntimeMaxSec=480
 TimeoutStartSec=300
