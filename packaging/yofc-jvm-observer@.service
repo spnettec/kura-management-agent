@@ -1,0 +1,28 @@
+[Unit]
+Description=YOFC Agent JVM counters for numeric user %i
+
+[Service]
+User=%i
+ExecStart=/usr/bin/yofc-management-agent observe-jvm
+RuntimeDirectory=yofc-jvm-%i
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=15
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadOnlyPaths=/tmp
+ProtectHome=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+# Use normal /proc permissions to verify start ticks of same-UID services.
+# hidepid=invisible can hide these on Ubuntu with ptrace restrictions.
+ProtectProc=default
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+MemoryMax=48M
+TasksMax=4
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,12 @@
+[Unit]
+Description=Reconcile the local Kura bridge for a paired YOFC Agent
+After=local-fs.target
+ConditionPathExists=|/etc/yofc-agent-pair/pair.json
+ConditionPathExists=|/etc/yofc-gateway/outbox
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 -I -B /usr/lib/yofc-agent-bridge/auto_bridge.py
+ExecStartPost=-/usr/bin/yofcgw notify
+TimeoutStartSec=420

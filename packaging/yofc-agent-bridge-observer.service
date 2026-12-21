@@ -1,0 +1,28 @@
+[Unit]
+Description=YOFC Agent local Kura bridge observation
+BindsTo=kura-management-agent-v2.service
+PartOf=kura-management-agent-v2.service
+After=kura-management-agent-v2.service
+ConditionPathExists=/etc/yofc-agent-pair/pair.json
+
+[Service]
+User=kura-management-agent
+Group=kura-management-agent
+ExecStart=/usr/lib/yofc-agent-bridge/yofc-agent-bridge
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+InaccessiblePaths=/var/log -/run/log/journal
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+MemoryMax=64M
+TasksMax=8
+LimitCORE=0
+
+[Install]
+WantedBy=kura-management-agent-v2.service

@@ -1,0 +1,10 @@
+[Unit]
+Description=Observe completion of local package changes
+
+[Path]
+PathChanged=/var/lib/dpkg/status
+PathChanged=/etc/yofc-agent-pair/pair.json
+Unit=yofc-agent-bridge.service
+
+[Install]
+WantedBy=multi-user.target
