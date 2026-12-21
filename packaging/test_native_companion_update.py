@@ -46,8 +46,9 @@ class CompanionUpdateTests(unittest.TestCase):
         self.versions={name:'6.0.0~g1' for name in self.flow.PACKAGES}
         self.incoming_version='6.0.0~g2'
         self.preserves_data=True
-        self.networking=(b'[Unit]\nWants=NetworkManager.service ModemManager.service\n'
-                         b'After=NetworkManager.service ModemManager.service\n')
+        self.networking=(b'[Unit]\nWants=NetworkManager.service ModemManager.service firewall.service\n'
+                         b'After=NetworkManager.service ModemManager.service firewall.service\n')
+        self.assertEqual(self.source.digest(self.networking), self.peer.NETWORKING_DROP_IN_SHA256)
         self.inputs=(('/core.deb','a'*64),('/networking.deb','b'*64))
 
     @staticmethod

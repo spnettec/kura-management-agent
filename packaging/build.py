@@ -288,10 +288,7 @@ def java_bridge(bundle, expected):
             'path': '/usr/share/kura-management-agent/java/org.eclipse.kura.management.bridge.jar'}
 
 
-def deb(binary, expected, architecture, version, destination, source_manifest, bridge_bundle, bridge_expected,
-        core_loader_sha256=None, runtime_profile='legacy-root-v1'):
-    if runtime_profile not in ['legacy-root-v1', 'native-nonroot-v1']:
-        raise RuntimeError('Explicit supported runtime profile required')
+def verify_binary(binary, expected, architecture, version):
     if not re.fullmatch(r'[0-9][A-Za-z0-9.+:~\-]*', version):
         raise RuntimeError('Invalid package version')
     if sha(binary) != expected:
@@ -304,6 +301,102 @@ def deb(binary, expected, architecture, version, destination, source_manifest, b
     required = {(int(a), int(b)) for a, b in re.findall(r'GLIBC_(\d+)\.(\d+)', versions)}
     if not required or max(required) > (2, 39):
         raise RuntimeError('Binary does not satisfy the Ubuntu 24.04 glibc floor')
+    return max(required)
+
+
+def bridge_files(reporter=None):
+    files = {'usr/lib/yofc-agent-bridge/auto_bridge.py': PACKAGING / 'auto_bridge.py'}
+    for ext in ['service', 'timer', 'path']:
+        unit = 'yofc-agent-bridge.' + ext
+        files['usr/lib/systemd/system/' + unit] = PACKAGING / unit
+    if reporter:
+        files['usr/lib/yofc-agent-bridge/yofc-agent-bridge'] = reporter
+        files['usr/lib/systemd/system/yofc-agent-bridge-observer.service'] = PACKAGING / 'yofc-agent-bridge-observer.service'
+    return files
+
+
+def bridge_deb(binary, expected, architecture, version, destination, source_manifest):
+    files = bridge_files(binary)
+    files['usr/share/yofc-agent-bridge/source-manifest.json'] = source_manifest
+    watch = 'yofc-agent-bridge.path yofc-agent-bridge.timer'
+    observer = 'yofc-agent-bridge-observer.service'
+    # Enabling the observer must not activate an intentionally stopped Agent,
+    # or depend on an Agent waiting for its old grant to be retired.
+    actions = {
+        'postinst': f'''systemctl daemon-reload
+  systemctl enable --now {watch}
+  systemctl enable {observer}
+  if systemctl is-active --quiet kura-management-agent-v2.service; then
+    systemctl restart {observer}
+  fi
+  systemctl --no-block start yofc-agent-bridge.service''',
+        'prerm': f'case "$1" in remove|deconfigure) systemctl disable --now {watch} {observer} ;; esac',
+        'postrm': 'systemctl daemon-reload',
+    }
+    return companion_deb(binary, expected, architecture, version, destination, source_manifest,
+                         'bridge', files, actions, 'Automatic local Kura bridge for CSR-paired management Agents')
+
+
+def logs_deb(binary, expected, architecture, version, destination, source_manifest):
+    files = {'usr/lib/yofc-agent-logs/yofc-agent-logs': binary,
+             'usr/lib/yofc-agent-logs/service_log_tail.py': PACKAGING / 'service_log_tail.py',
+             'usr/share/yofc-agent-logs/source-manifest.json': source_manifest}
+    for unit in ['yofc-agent-logs.service', 'yofc-agent-journal.socket', 'yofc-agent-journal@.service',
+                 'yofc-agent-kura-log.socket', 'yofc-agent-kura-log@.service']:
+        files['usr/lib/systemd/system/' + unit] = PACKAGING / unit
+    actions = {
+        'postinst': 'systemctl daemon-reload',
+        'prerm': 'case "$1" in remove|deconfigure) systemctl disable --now yofc-agent-logs.service ;; esac',
+        'postrm': 'systemctl daemon-reload',
+    }
+    return companion_deb(binary, expected, architecture, version, destination, source_manifest,
+                         'logs', files, actions, 'Optional log reader for the paired native management Agent')
+
+
+def companion_deb(binary, expected, architecture, version, destination, source_manifest,
+                  component, files, actions, description):
+    verify_binary(binary, expected, architecture, version)
+    verify_source_manifest(json.loads(source_manifest.read_text()))
+    root = destination / 'root'
+    destination.mkdir(parents=True)
+    for name, source in files.items():
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+        target.chmod(0o755 if source == binary else 0o644)
+    control = root / 'DEBIAN'
+    control.mkdir()
+    (control / 'control').write_text(f'''Package: kura-management-agent-{component}
+Version: {version}
+Architecture: {architecture}
+Section: admin
+Priority: optional
+Maintainer: YOFC Kura maintainers
+Depends: kura-management-agent, systemd, python3, libc6 (>= 2.36)
+Description: {description}
+''')
+    for script, action in actions.items():
+        path = control / script
+        path.write_text('#!/bin/sh\nset -eu\nif test -d /run/systemd/system; then\n  ' + action + '\nfi\n')
+        path.chmod(0o755)
+    for path in root.rglob('*'):
+        if path.is_dir():
+            path.chmod(0o755)
+    root.chmod(0o755)
+    package = destination / f'kura-management-agent-{component}_{version}_{architecture}.deb'
+    subprocess.run(['dpkg-deb', '--root-owner-group', '--build', str(root), str(package)], check=True)
+    receipt = {'package': str(package), 'version': version, 'sha256': sha(package),
+               'binarySha256': expected, 'sourceManifestSha256': sha(source_manifest),
+               'files': {name: sha(root / name) for name in files}}
+    (destination / 'package.json').write_text(json.dumps(receipt, indent=2) + '\n')
+    return receipt
+
+
+def deb(binary, expected, architecture, version, destination, source_manifest, bridge_bundle, bridge_expected,
+        core_loader_sha256=None, runtime_profile='legacy-root-v1', bridge_reporter=None, reporter_sha256=None):
+    if runtime_profile not in ['legacy-root-v1', 'native-nonroot-v1']:
+        raise RuntimeError('Explicit supported runtime profile required')
+    maximum_glibc = verify_binary(binary, expected, architecture, version)
     provenance = json.loads(source_manifest.read_text())
     verify_source_manifest(provenance)
     if not re.fullmatch('[0-9a-f]{64}', provenance['protocol']['sha256']):
@@ -339,6 +432,13 @@ def deb(binary, expected, architecture, version, destination, source_manifest, b
         *((PACKAGING / name, path.lstrip('/'), 0o644) for path, name in NATIVE_FILES.items() if native),
     ]
     if native:
+        if bridge_reporter:
+            maximum_glibc = max(maximum_glibc, verify_binary(bridge_reporter, reporter_sha256, architecture, version))
+        entries.extend((source, path, 0o755 if source == bridge_reporter else 0o644)
+                       for path, source in bridge_files(bridge_reporter).items())
+        entries.append((PACKAGING / 'yofcgw.py', 'usr/bin/yofcgw', 0o755))
+        entries.append((PACKAGING / 'agent_pair.py', 'usr/sbin/kura-agent-pair', 0o755))
+        entries.append((PACKAGING / 'yofc-jvm-observer@.service', 'usr/lib/systemd/system/yofc-jvm-observer@.service', 0o644))
         entries.append((PACKAGING / 'kura-nm-startup.conf', 'usr/share/kura-management-agent/kura-nm-startup.conf', 0o644))
     if not native:
         unit_path = 'usr/lib/systemd/system/' + FIREWALL_BOOT_UNIT
@@ -375,7 +475,7 @@ def deb(binary, expected, architecture, version, destination, source_manifest, b
     reader = enrollment_reader()
     (root / 'usr/share/kura-management-agent/enrollment-reader.json').write_text(json.dumps(reader, indent=2) + '\n')
     wrapper = root / 'usr/sbin/kura-agent-setup'
-    wrapper.parent.mkdir(parents=True)
+    wrapper.parent.mkdir(parents=True, exist_ok=True)
     wrapper.write_text('#!/bin/sh\nexec /usr/bin/python3 -I /usr/lib/kura-management-agent/setup.py "$@"\n')
     wrapper.chmod(0o755)
     if native:
@@ -383,7 +483,7 @@ def deb(binary, expected, architecture, version, destination, source_manifest, b
         wrapper.write_text('#!/bin/sh\nexec /usr/bin/python3 -I /usr/lib/kura-management-agent/runtime_setup.py "$@"\n')
     control = root / 'DEBIAN'
     control.mkdir()
-    optional_dependencies = '' if native else 'Suggests: nftables\n'
+    optional_dependencies = 'Conflicts: kura-management-agent-bridge\nReplaces: kura-management-agent-bridge\n' if native else 'Suggests: nftables\n'
     (control / 'control').write_text(f'''Package: kura-management-agent
 Version: {version}
 Architecture: {architecture}
@@ -420,7 +520,7 @@ Depends: libc6 (>= 2.39), libgcc-s1, openssl, systemd, passwd, iproute2, util-li
     package = destination / f'kura-management-agent_{version}_{architecture}.deb'
     subprocess.run(['dpkg-deb', '--root-owner-group', '--build', str(root), str(package)], check=True)
     receipt = {'package': str(package), 'sha256': sha(package), 'binarySha256': expected,
-               'architecture': architecture, 'maximumGlibc': '.'.join(map(str, max(required))),
+               'architecture': architecture, 'maximumGlibc': '.'.join(map(str, maximum_glibc)),
                'sourceManifestSha256': sha(source_manifest), 'javaBridge': bridge, 'enrollmentReader': reader}
     receipt['runtimeProfile'] = runtime_profile
     if not native:
@@ -442,6 +542,14 @@ if __name__ == '__main__':
     protocol_review.add_argument('--sha256')
     protocol_review.add_argument('--protocol-release', type=Path)
     source.add_argument('--destination', type=Path, required=True)
+    for component in ['logs-deb', 'bridge-deb']:
+        companion = sub.add_parser(component)
+        companion.add_argument('--binary', type=Path, required=True)
+        companion.add_argument('--sha256', required=True)
+        companion.add_argument('--architecture', choices=['arm64', 'amd64'], required=True)
+        companion.add_argument('--version', required=True)
+        companion.add_argument('--destination', type=Path, required=True)
+        companion.add_argument('--source-manifest', type=Path, required=True)
     package = sub.add_parser('deb')
     package.add_argument('--binary', type=Path, required=True)
     package.add_argument('--sha256', required=True)
@@ -449,6 +557,8 @@ if __name__ == '__main__':
     package.add_argument('--version', required=True)
     package.add_argument('--destination', type=Path, required=True)
     package.add_argument('--source-manifest', type=Path, required=True)
+    package.add_argument('--bridge-reporter', type=Path)
+    package.add_argument('--reporter-sha256')
     package.add_argument('--bridge-bundle', type=Path, required=True)
     package.add_argument('--bridge-sha256', required=True)
     package.add_argument('--core-loader-sha256', required=True)
@@ -463,9 +573,13 @@ if __name__ == '__main__':
             result = stage(args.protocol, args.sha256, args.destination)
         else:
             result = stage_release(args.protocol, args.protocol_release, args.destination)
+    elif args.action == 'bridge-deb':
+        result = bridge_deb(args.binary, args.sha256, args.architecture, args.version, args.destination, args.source_manifest)
+    elif args.action == 'logs-deb':
+        result = logs_deb(args.binary, args.sha256, args.architecture, args.version, args.destination, args.source_manifest)
     elif args.action == 'nm-observer-deb':
         result = nm_observer_deb(args.version, args.destination, args.source_manifest)
     else:
         result = deb(args.binary, args.sha256, args.architecture, args.version, args.destination, args.source_manifest,
-                     args.bridge_bundle, args.bridge_sha256, args.core_loader_sha256, args.runtime_profile)
+                     args.bridge_bundle, args.bridge_sha256, args.core_loader_sha256, args.runtime_profile, args.bridge_reporter, args.reporter_sha256)
     print(json.dumps(result, indent=2))

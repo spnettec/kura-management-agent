@@ -808,6 +808,19 @@ class SourceUpdate:
         **{'/usr/share/doc/kura-management-agent/'+name:name for name in [
             'agent.env.example','system-control.json.example','recovery.conf.example',
             'core-snapshot-validator.json.example','network.conf.example']}}
+    UPDATER_FILES = {
+        '/usr/lib/kura-management-agent/package_updater.py': 'package_updater.py',
+        **{'/usr/lib/systemd/system/'+name:name for name in (
+            'kura-management-package-updater.socket', 'kura-management-package-updater@.service')}}
+    ONLINE_FILES = {
+        '/usr/bin/yofcgw': 'yofcgw.py',
+        '/usr/sbin/kura-agent-pair': 'agent_pair.py',
+        '/usr/lib/yofc-agent-bridge/auto_bridge.py': 'auto_bridge.py',
+        **{'/usr/lib/systemd/system/'+name:name for name in (
+            'yofc-jvm-observer@.service', 'yofc-agent-bridge.path',
+            'yofc-agent-bridge.timer', 'yofc-agent-bridge.service')}}
+    OBSERVER = '/usr/lib/yofc-agent-bridge/yofc-agent-bridge'
+    OBSERVER_UNIT = '/usr/lib/systemd/system/yofc-agent-bridge-observer.service'
     PAYLOAD = set(NATIVE_FILES) | set(SOURCE_PAYLOAD) | {
         '/usr/bin/yofc-management-agent','/usr/sbin/kura-agent-setup',
         '/usr/share/kura-management-agent/source-manifest.json',
@@ -823,6 +836,7 @@ class SourceUpdate:
         self.local_kura_peer = False
         self.material_kura_peer = False
         self.enrolled_material_kura_peer = False
+        self.online = False
         self.retained_business = False
         self.preserve_enrollment = None
 
@@ -1091,7 +1105,7 @@ class SourceUpdate:
         """
         return self.runtime_assets(descriptor)
 
-    def runtime_assets(self, descriptor, extra_directories=(), extra_files=(), actor='installation', business=False):
+    def runtime_assets(self, descriptor, extra_directories=(), extra_files=(), actor='installation', business=False, paired=False):
         root=self.legacy.path(V2_STATE)
         directories={'network','firewall','recovery','recovery/backups','recovery/receipts','recovery/staging'}
         directories.update(extra_directories)
@@ -1120,7 +1134,9 @@ class SourceUpdate:
                 if os.fstat(stream.fileno()).st_size>4096:raise RuntimeError('Oversized native remote decision')
                 value=self.legacy.reader_json(stream.read(4097))
             if (set(value)!={'version','revision','enabled','actor'} or type(value['version']) is not int
-                    or value['version']!=1 or value['enabled'] is not False or value['actor']!=actor
+                    or value['version']!=1 or type(value['enabled']) is not bool
+                    or (not paired and (value['enabled'] is not False or value['actor']!=actor))
+                    or (paired and value['actor'] not in ('installation','local-uid:0'))
                     or not isinstance(value['revision'],str) or str(uuid.UUID(value['revision']))!=value['revision']):
                 raise RuntimeError('Native remote decision needs its original authorized maintenance')
         for name in ['system-change.lock','network/coordinator.lock']+([] if business else ['results.sqlite-wal']):
@@ -1153,7 +1169,45 @@ class SourceUpdate:
             raise RuntimeError('Authorized Kura peer requires its joint native maintenance flow')
         return self.initial_snapshot()
 
+    def paired_snapshot(self):
+        # Explicit maintenance of the CSR-paired profile only. Never apply this
+        # exception to legacy enrollment, material grants, or pending tasks.
+        identity = self.profile.descriptor()
+        init = self.json(V2_ADMIN+'/initialization.json')['operationId']
+        self.profile.stopped('kura.service')
+        self.profile.stopped(V2_UNIT)
+        self.profile.stopped('kura-management-agent.service')
+        folder = '/etc/yofc-agent-pair'
+        self.profile.directory(folder,0,identity['readerGid'],0o750)
+        raw = self.raw(folder+'/pair.json',0o644)
+        pair = self.legacy.reader_json(raw)
+        if pair['initializationId'] != init or not pair['gateway'] or not pair['endpoint'].startswith('https://'):
+            raise RuntimeError('Different online registration')
+        for name,key in [('ca.pem','caSha256'),('client.pem','certSha256'),('client.key','keySha256')]:
+            path = self.legacy.path(folder+'/'+name)
+            with os.fdopen(os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_CLOEXEC),'rb') as stream:
+                m = os.fstat(stream.fileno())
+                owner = (identity['uid'],identity['readerGid'],0o400) if name=='client.key' else (0,0,0o644)
+                if (not stat.S_ISREG(m.st_mode) or m.st_nlink!=1 or not 0<m.st_size<=65536
+                        or (m.st_uid,m.st_gid,stat.S_IMODE(m.st_mode))!=owner
+                        or self.digest(stream.read(65537))!=pair[key]):
+                    raise RuntimeError('Retain original Agent credentials')
+        with self.runtime_locks(identity):
+            assets = self.runtime_assets(identity,business=True,paired=True)
+            assets += KuraRemoteSwitch(self.profile).proof_assets()+NativeTransport(self.profile).proof_assets()
+            report = RetainedBusiness(self).inspect(None,None,identity,init)
+            if report['inventory']['unresolvedExecutions']:
+                raise RuntimeError('Resolve original tasks before upgrading the Agent')
+            state = self.snapshot_assets(identity,assets,business=report)
+            state['onlinePairSha256'] = self.digest(raw)
+            state['onlineInventorySha256'] = report['inventory']['logicalSha256']
+            return state
+
     def initial_snapshot(self, extra_config=(), include_switch=True, include_transport=True, extra_assets=()):
+        if self.online:
+            if extra_config or extra_assets or not include_switch or not include_transport:
+                raise RuntimeError('Online pairing cannot authorize other transitions')
+            return self.paired_snapshot()
         descriptor = self.profile.descriptor()
         self.profile.stopped('kura-management-agent.service'); self.profile.stopped(V2_UNIT)
         assets=self.initial_runtime_assets(descriptor) + list(extra_assets)
@@ -1318,6 +1372,16 @@ class SourceUpdate:
             if self.digest(raw)!=pointer['sha256']: raise RuntimeError('Local Kura source history checksum differs')
             if 'peerTransition' in value:
                 transition=self.peer_transition(value)
+                if transition['authorizationId']!=original['requestId'] and expected==original:
+                    # Prior online grants stop at their archived withdrawal. Do not
+                    # transfer their authority to a later Core installation.
+                    prior=self.uuid(transition['authorizationId'])
+                    folder='/var/lib/yofc-agent-bridge/'+prior
+                    archived=self.optional(folder+'/owner.json')
+                    if (archived and archived.get('requestId')==prior
+                            and archived==self.optional(folder+'/withdraw.json')
+                            and self.digest(self.raw(folder+'/records/'+prior+'/result.json'))==transition['authorizationResultSha256']):
+                        break
                 if (transition['authorizationId']!=original['requestId']
                         or transition['authorizationResultSha256']!=authorization_sha
                         or transition['incoming']!=expected):
@@ -1405,6 +1469,9 @@ class SourceUpdate:
             self.material_transition(ticket)
 
     def ticket_snapshot(self, ticket, publishing=False, *, installed_loader_ready=False):
+        # Companion preparation takes its initial snapshot before 'state'
+        # exists. Only an already recorded online update may resume as one.
+        self.online = 'onlinePairSha256' in ticket.get('state', {})
         business=None
         if 'retainedBusiness' in ticket:
             retained=RetainedBusiness.bundle(ticket['retainedBusiness'],ticket)
@@ -1610,6 +1677,7 @@ class SourceUpdate:
             raise RuntimeError('Native maintainer lifecycle is not its paired source')
 
     def archive(self, package, control=False, inspection=False):
+        approved = self.PAYLOAD | self.UPDATER_FILES.keys() | self.ONLINE_FILES.keys() | {self.OBSERVER, self.OBSERVER_UNIT}
         process = subprocess.Popen(['dpkg-deb', '--ctrl-tarfile' if control else '--fsys-tarfile', str(package)],
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         timer = threading.Timer(30, process.kill); timer.daemon = True; timer.start()
@@ -1624,7 +1692,7 @@ class SourceUpdate:
                         raise RuntimeError('Unsafe native package ancestor or code ownership')
                     if member.isdir():
                         allowed_dirs={'.'} if control else {'.',*{
-                            str(parent).lstrip('/') for path in self.PAYLOAD for parent in Path(path).parents
+                            str(parent).lstrip('/') for path in approved for parent in Path(path).parents
                             if str(parent)!='/'}}
                         directory='/'.join(part for part in parts if part!='.') or '.'
                         if directory not in allowed_dirs:raise RuntimeError('Unexpected native package data directory')
@@ -1635,7 +1703,7 @@ class SourceUpdate:
                             or total > 512 * 1024 * 1024):
                         raise RuntimeError('Unsafe native package code ownership or size')
                     name = '/'.join(part for part in parts if part != '.')
-                    allowed={'control','preinst','postinst','prerm','postrm'} if control else {path.lstrip('/') for path in self.PAYLOAD}
+                    allowed={'control','preinst','postinst','prerm','postrm'} if control else {path.lstrip('/') for path in approved}
                     if name not in allowed:raise RuntimeError('Unexpected native package data or control payload')
                     if name in result: raise RuntimeError('Duplicate native package member')
                     keep = control or name in ['usr/share/kura-management-agent/source-manifest.json',
@@ -1670,10 +1738,21 @@ class SourceUpdate:
         package = self.legacy.path(name)
         payload = self.archive(package,inspection=True) if inspection else self.archive(package)
         control = self.archive(package, True)
-        if set(payload)!={path.lstrip('/') for path in self.PAYLOAD} or set(control)!={'control','preinst','postinst','prerm','postrm'}:
+        extra = {}
+        if 'usr/bin/yofcgw' in payload:
+            extra = dict(self.ONLINE_FILES)
+            if self.OBSERVER.lstrip('/') in payload:
+                extra[self.OBSERVER_UNIT] = 'yofc-agent-bridge-observer.service'
+        if extra or 'usr/lib/kura-management-agent/package_updater.py' in payload:
+            extra.update(self.UPDATER_FILES)
+        expected_paths = self.PAYLOAD | extra.keys()
+        if self.OBSERVER_UNIT in extra:
+            expected_paths.add(self.OBSERVER)
+        if set(payload)!={path.lstrip('/') for path in expected_paths} or set(control)!={'control','preinst','postinst','prerm','postrm'}:
             raise RuntimeError('Complete native code-only payload and controls required')
         for path,row in payload.items():
-            expected_mode=0o755 if path in ['usr/bin/yofc-management-agent','usr/sbin/kura-agent-setup'] else 0o644
+            expected_mode=0o755 if path in ['usr/bin/yofc-management-agent','usr/sbin/kura-agent-setup',
+                    'usr/bin/yofcgw','usr/sbin/kura-agent-pair',self.OBSERVER.lstrip('/')] else 0o644
             if row['mode']!=expected_mode:raise RuntimeError('Exact native payload mode required')
         if payload['usr/sbin/kura-agent-setup']['data']!=b'#!/bin/sh\nexec /usr/bin/python3 -I /usr/lib/kura-management-agent/runtime_setup.py "$@"\n':
             raise RuntimeError('Exact isolated native setup launcher required')
@@ -1704,6 +1783,9 @@ class SourceUpdate:
             raise RuntimeError('Exact incoming native source and profile required')
         records = {r['path']:r['sha256'] for r in source['sourceFiles']}
         if len(records) != len(source['sourceFiles']): raise RuntimeError('Duplicate incoming native source')
+        for path, filename in extra.items():
+            if payload[path.lstrip('/')]['sha256'] != records.get('packaging/'+filename):
+                raise RuntimeError('Online Agent helper does not match reviewed sources')
         for path, filename in {**NATIVE_FILES,**self.SOURCE_PAYLOAD}.items():
             row = payload[path.lstrip('/')]
             if (row['mode'] != 0o644 or (path in NATIVE_FILES and row['sha256'] != meta['files'][path])
@@ -5463,6 +5545,7 @@ def main():
             removal.add_argument('--package', required=True)
             removal.add_argument('--sha256', required=True)
     update = actions.add_parser('prepare-source-update')
+    update.add_argument('--paired-agent',action='store_true')
     update.add_argument('--request-id', required=True)
     update.add_argument('--package', required=True)
     update.add_argument('--sha256', required=True)
@@ -5479,6 +5562,7 @@ def main():
     bridge_update.add_argument('--package', required=True)
     bridge_update.add_argument('--sha256', required=True)
     local_update = actions.add_parser('prepare-local-kura-source-update')
+    local_update.add_argument('--paired-agent',action='store_true')
     local_update.add_argument('--request-id', required=True)
     local_update.add_argument('--package', required=True)
     local_update.add_argument('--sha256', required=True)
@@ -5624,6 +5708,7 @@ def main():
             source.namespace(args.initialization_id)
             source.uninstalled_core_loader=args.action=='prepare-uninstalled-core-loader-update'
             source.unbound_java_bridge=args.action=='prepare-unbound-java-bridge-update'
+            source.online=getattr(args,'paired_agent',False)
             source.local_kura_peer=args.action=='prepare-local-kura-source-update'
             source.material_kura_peer=args.action in ['prepare-material-kura-source-update',
                 'prepare-enrolled-material-kura-source-update','prepare-retained-business-material-kura-source-update']

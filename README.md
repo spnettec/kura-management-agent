@@ -9,6 +9,50 @@ Rust/Axum/Tonic）建立 mTLS gRPC 双向流。
 stage → enroll，网关 `online=true`、`kuraAvailable=true`）。一键脚本与操作手册在中心仓
 `docs/e2e-scripts-20261126/`、`docs/manual/e2e-deployment-manual-20261127.html`。
 
+## Agent 配对后的 Kura 本机桥接
+
+原生非 Root 版通过 `kura-agent-pair bind` 或 `enable` 确认与中心连通后，启用本机桥接检查。若已安装受支持的 `kura-core`，检查立即开始。后装 Core 时由 dpkg 状态变更触发，计时器会重试延后的操作。首次授权会短暂停止服务，结束时只恢复原先运行的服务。请预留维护时间。
+
+- 新装时使用带桥接的 `native-nonroot-v1` 包。生成独立源码目录后，编译 `yofc-management-agent` 和 `yofc-agent-bridge`。在原 `packaging/build.py deb` 参数上增加 `--bridge-reporter "$BIN" --reporter-sha256 "$SHA"`，其中 BIN 为后一个二进制的路径，SHA 为其 SHA-256。该观察进程负责上报诊断状态。
+- 对已经通过上述命令配对的旧版网关，单独安装 `kura-management-agent-bridge`，保留原 Agent、初始化记录和配对材料。这两种包互斥。同版本、已完成的授权无需重做。旧的人工授权保留给原操作维护。
+- 自动操作核对已配对身份、系统服务、原生控制组和任务库。任务状态不确定、记录冲突或 Core 身份不符时应先检查日志。不要重复登记、手动改 UID 或删除授权回执。自动授权仅允许本机 Kura 访问 Agent 管理套接字。配置写入、证书签发和网络接管各自仍需原有的授权。
+- 卸载 Core 时，只撤销本组件签发且未发生变化的本机授权，原始回执归档至 `/var/lib/yofc-agent-bridge/<请求 ID>/`。随后重装可重新授权。
+
+在带校验清单的 Linux ARM64 独立源码目录中构建旧版网关适用的兼容包。
+
+```bash
+cargo build --release --locked --bin yofc-agent-bridge
+BIN=target/release/yofc-agent-bridge
+python3 -B packaging/build.py bridge-deb --binary "$BIN" \
+  --sha256 "$(sha256sum "$BIN" | cut -d' ' -f1)" --architecture arm64 \
+  --version '0.1.0~r412.bridge4-1' --source-manifest source-manifest.json \
+  --destination ../agent-bridge-deb
+```
+
+核对实际包摘要后执行 `sudo dpkg -i ./kura-management-agent-bridge_0.1.0~r412.bridge4-1_arm64.deb`。检查 `systemctl is-active yofc-agent-bridge.path yofc-agent-bridge.timer yofc-agent-bridge-observer` 和 `sudo journalctl -u yofc-agent-bridge.service -n 40 --no-pager`。一次性服务完成后显示 inactive 属于正常情况。最终以中心心跳的 `kuraAvailable` 和实际读取配置成功为准。
+
+## 读取网关服务日志
+
+在使用 `kura-agent-pair` 绑定的 Linux 网关上，可另外安装 `kura-management-agent-logs`。该软件包使用原 Agent 用户、客户端证书、远程开关与中心的 18444 端口，建立只读 mTLS 日志流。中心只在相同网关的控制会话有效时允许管理员读取。关闭远程管理、断开 Agent、撤销证书或切换连接后，旧连接无法继续读取。此版本支持本机 CSR 配对方式，不会自动接管旧的 Kura 登记身份。
+
+在已核验协议包并通过 `packaging/build.py source` 生成的独立源码目录中，以 Linux ARM64 为例执行以下命令。目标输出目录应尚未创建。
+
+```bash
+cargo build --release --locked --bin yofc-agent-logs
+BIN=target/release/yofc-agent-logs
+python3 -B packaging/build.py logs-deb --binary "$BIN" \
+  --sha256 "$(sha256sum "$BIN" | cut -d' ' -f1)" --architecture arm64 \
+  --version '0.1.0~r411.logs2-1' --source-manifest source-manifest.json \
+  --destination ../agent-logs-deb
+```
+
+在网关上核验实际包摘要，执行 `sudo dpkg -i ./kura-management-agent-logs_0.1.0~r411.logs2-1_arm64.deb`。首次安装后执行 `sudo systemctl enable --now yofc-agent-logs.service`。升级已运行的组件后执行 `sudo systemctl restart yofc-agent-logs.service`。停用时执行 `sudo systemctl disable --now yofc-agent-logs.service`。
+
+- 只读文件进程按需以 `kurad` 用户读取 `/var/log/kura.log`，检查普通文件、所有者、链接数并拒绝符号链接。无须 Kura 正在运行。
+- 独立的 journal 读取进程只能接受 Agent 与 Kura 两个预定服务代号。日志接口不接收命令、文件路径、过滤表达式或 unit 名称。
+- 在日志框中向下滚动或点击“加载更多”读取更早的记录。每页最多 100 行、128 KiB，每行上限 8 KiB。翻页时按位置回读当前文件或按 systemd 游标回读日志。文件轮转、截断或历史记录被清理后，若原位置失效，请刷新日志。不会自动转到轮转的旧文件。
+- 中心只审计操作和结果，不保存服务日志正文。日志按原文显示，截图或转发前请检查敏感信息。
+
 ## 方向约束（2026-11-05 用户核定）
 
 - 保留 NetworkManager 作为系统网络后端；Kura 不装 agent 也完整可用，agent 只在其上增加远程与故障管理。
