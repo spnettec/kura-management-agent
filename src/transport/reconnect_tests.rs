@@ -195,7 +195,8 @@ async fn nm_prepare_wait_confirm_reconnects_after_receipt_over_real_mtls() {
     let local = Local::new(unsafe { libc::geteuid() }, unsafe { libc::geteuid() });
     let slots = Arc::new(Semaphore::new(2));
     for (index, receipt) in receipts.iter().enumerate() {
-        let connection = connect(&config, &local, &db, &slots, &remote, &revision);
+        let samples = crate::health::start();
+        let connection = connect(&config, &local, &db, &slots, &remote, &revision, &samples);
         tokio::pin!(connection);
         if index == 0 {
             tokio::select! {
@@ -384,7 +385,8 @@ async fn imported_original_wait_confirm_uses_new_real_mtls_witness_and_agent_man
     let slots = Arc::new(Semaphore::new(2));
     let mut witnesses = Vec::new();
     for (index, receipt) in receipts.iter().enumerate() {
-        let connection = connect(&config, &local, &db, &slots, &remote, &revision);
+        let samples = crate::health::start();
+        let connection = connect(&config, &local, &db, &slots, &remote, &revision, &samples);
         tokio::pin!(connection);
         tokio::select! {
             result=&mut connection=>panic!("stream ended before imported cached receipt: {result:?}"),

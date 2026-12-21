@@ -5,6 +5,7 @@ mod core_validation;
 mod durable;
 mod enrollment;
 mod firewall;
+mod health;
 mod journal;
 mod local;
 mod native_state;
@@ -33,6 +34,17 @@ fn required(n: &str) -> Result<String> {
 }
 fn main() -> Result<()> {
     secure::harden_process()?;
+    #[cfg(target_os = "linux")]
+    if env::args().len() == 2 {
+        match env::args().nth(1).as_deref() {
+            Some("observe-jvm") => return health::hotspot::serve(),
+            Some("host-health") => {
+                println!("{}", serde_json::to_string(&health::local_sample())?);
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(4)
@@ -410,6 +422,8 @@ async fn run() -> Result<()> {
             key: required("AGENT_KEY")?,
             boot_id: boot_id.clone(),
         })
+    } else if native.is_some() {
+        runtime_identity::agent_pair(&boot_id).await?
     } else {
         None
     };

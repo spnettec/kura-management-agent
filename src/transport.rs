@@ -141,6 +141,7 @@ pub async fn run(
     db: SqlitePool,
 ) -> Result<()> {
     let slots = std::sync::Arc::new(Semaphore::new(2));
+    let samples = crate::health::start();
     let mut changes = remote.subscribe();
     let mut delay = 1;
     loop {
@@ -156,7 +157,7 @@ pub async fn run(
             biased;
             changed = configs.changed() => { changed?; delay=1; continue; }
             changed = changes.changed() => { changed?; delay=1; continue; }
-            result = connect(config, &local, &db, &slots, &remote, &revision) => {
+            result = connect(config, &local, &db, &slots, &remote, &revision, &samples) => {
                 remote.connection(&revision,"DISCONNECTED");
                 if let Err(error) = result { tracing::warn!(%error,"control disconnected; reconnect scheduled"); }
             }
@@ -172,6 +173,65 @@ pub async fn run(
         }
     }
 }
+const UPDATER: &str = "/run/kura-management-package-updater.sock";
+
+fn valid_upgrade(package: &serde_json::Value, req: &AgentUpgrade) -> bool {
+    package["ready"] == true
+        && package["version"] == req.expected_version
+        && (1..=128).contains(&req.target_version.len())
+        && req.target_version != req.expected_version
+        && req.sha256.len() == 64
+        && req.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        && uuid::Uuid::parse_str(&req.id).is_ok_and(|id| id.to_string() == req.id)
+}
+
+#[cfg(test)]
+#[test]
+fn upgrade_requires_this_package_and_a_bound_request() {
+    let package = json!({"ready":true,"version":"0.1~r415-1"});
+    let mut update = AgentUpgrade {
+        id: uuid::Uuid::new_v4().to_string(),
+        expected_version: "0.1~r415-1".into(),
+        target_version: "0.1~r415-2".into(),
+        sha256: "a".repeat(64),
+    };
+    assert!(valid_upgrade(&package, &update));
+    assert!(!valid_upgrade(&json!({"version":"0.1~r415-1"}), &update));
+    assert!(!valid_upgrade(&json!({"ready":true,"version":"0.1~r414-1"}), &update));
+    update.sha256.truncate(63);
+    assert!(!valid_upgrade(&package, &update));
+}
+
+async fn agent_package() -> serde_json::Value {
+    let path = std::path::Path::new(UPDATER);
+    // The new process may start just before the independent updater has
+    // finished restoring Kura and committed its receipt.
+    if path.exists() {
+        let info = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                if let Ok(info) = package_helper(path, json!({"action":"agent-info"})).await {
+                    return info;
+                }
+                tokio::time::sleep(Duration::from_millis(700)).await;
+            }
+        }).await;
+        if let Ok(value) = info {
+            return value;
+        }
+    }
+    serde_json::Value::Null
+}
+
+fn upgrade_report(value: &serde_json::Value) -> AgentFrame {
+    AgentFrame {
+        payload: Some(agent_frame::Payload::AgentUpgradeReport(AgentUpgradeReport {
+            id: value["id"].as_str().unwrap_or_default().into(),
+            state: value["state"].as_str().unwrap_or("UNKNOWN").into(),
+            error: value["error"].as_str().unwrap_or_default().into(),
+        })),
+    }
+}
+
 async fn connect(
     config: &Config,
     local: &Local,
@@ -179,6 +239,7 @@ async fn connect(
     slots: &std::sync::Arc<Semaphore>,
     remote: &crate::remote::Remote,
     revision: &str,
+    samples: &crate::health::Samples,
 ) -> Result<()> {
     ensure!(
         config.endpoint.starts_with("https://"),
@@ -187,30 +248,54 @@ async fn connect(
     let tls = ClientTlsConfig::new()
         .ca_certificate(Certificate::from_pem(fs::read(&config.ca)?))
         .identity(tls_identity(&config.cert, &config.key).await?);
+    // Read the local end of the actual management connection. A host can
+    // have several interfaces and the center may only see a NAT address.
+    use tower::ServiceExt;
+    let local_ip = std::sync::Arc::new(std::sync::OnceLock::new());
+    let observed = local_ip.clone();
+    let mut tcp = hyper_util::client::legacy::connect::HttpConnector::new();
+    tcp.enforce_http(false);
+    tcp.set_nodelay(true);
+    tcp.set_connect_timeout(Some(Duration::from_secs(5)));
+    let connector = tcp.map_response(move |stream| {
+        if let Ok(addr) = stream.inner().local_addr() {
+            let _ = observed.set(addr.ip().to_canonical());
+        }
+        stream
+    });
     let channel = Endpoint::from_shared(config.endpoint.clone())?
         .tls_config(tls)?
         .connect_timeout(Duration::from_secs(5))
         .http2_keep_alive_interval(Duration::from_secs(10))
         .keep_alive_timeout(Duration::from_secs(5))
-        .connect()
+        .connect_with_connector(connector)
         .await?;
     let mut client = ControlClient::new(channel)
         .max_decoding_message_size(MAX_FRAME)
         .max_encoding_message_size(MAX_FRAME);
     let (tx, rx) = mpsc::channel(16);
-    let capabilities = capabilities::advertised(local).await;
+    let mut capabilities = capabilities::advertised(local).await;
+    let package = agent_package().await;
+    if let Some(arch) = package["architecture"].as_str() {
+        let kind = if package["ready"] == true { "update.v1" } else { "deb" };
+        capabilities.push(format!("agent.{kind}.{arch}"));
+    }
     tx.send(AgentFrame {
         payload: Some(agent_frame::Payload::Hello(Hello {
             protocol_major: 1,
             gateway_id: config.gateway.clone(),
             binding_generation: config.binding_generation,
-            agent_version: env!("CARGO_PKG_VERSION").into(),
+            agent_version: package["version"].as_str().unwrap_or(env!("CARGO_PKG_VERSION")).into(),
             boot_id: config.boot_id.clone(),
             capabilities,
         })),
     })
     .await?;
-    let mut stream = client.connect(ReceiverStream::new(rx)).await?.into_inner();
+    let mut request = tonic::Request::new(ReceiverStream::new(rx));
+    if let Some(ip) = local_ip.get() {
+        request.metadata_mut().insert("x-yofc-gateway-ip", ip.to_string().parse()?);
+    }
+    let mut stream = client.connect(request).await?.into_inner();
     let welcome = tokio::time::timeout(Duration::from_secs(5), stream.message())
         .await??
         .ok_or_else(|| anyhow::anyhow!("missing welcome"))?;
@@ -222,6 +307,9 @@ async fn connect(
         "invalid heartbeat interval"
     );
     remote.connection(revision, "CONNECTED");
+    if package["receipt"].is_object() {
+        tx.send(upgrade_report(&package["receipt"])).await?;
+    }
     // Locally minted only after the actual mTLS stream/welcome completes. The
     // center cannot rotate this witness by changing any command payload.
     let firewall_connection = format!(
@@ -248,6 +336,7 @@ async fn connect(
                 sequence+=1;
                 let (kura_available, configuration_ready)=local.configuration_bridge_state().await;
                 tx.try_send(AgentFrame{payload:Some(agent_frame::Payload::Heartbeat(Heartbeat{
+                    health:crate::health::latest(samples),
                     sequence,kura_available,uptime_seconds:local.started.elapsed().as_secs(),
                     configuration_update_ready:local.configuration_updates_enabled().then_some(configuration_ready),
                 }))})?;
@@ -255,6 +344,32 @@ async fn connect(
             incoming=stream.message()=>{
                 let Some(frame)=incoming? else{break};
                 match frame.payload {
+                    Some(console_frame::Payload::AgentUpgrade(update))=>{
+                        if !valid_upgrade(&package, &update) {
+                            tx.try_send(upgrade_report(&json!({
+                                "id":update.id, "state":"FAILED", "error":"CONFLICT"
+                            })))?;
+                            continue;
+                        }
+                        let admission = remote.admit(revision)?;
+                        let permit = slots.clone().try_acquire_owned()?;
+                        let tx = tx.clone();
+                        let request = json!({
+                            "action":"agent-upgrade", "id": update.id, "sha256": update.sha256,
+                            "expected":update.expected_version, "target":update.target_version,
+                            "gateway":config.gateway, "endpoint":config.endpoint, "revision":revision
+                        });
+                        tokio::spawn(async move {
+                            let (_permit, _admission) = (permit, admission);
+                            // Successful upgrades stop this process. The next authenticated
+                            // connection will report the durable outcome.
+                            let reply = package_helper(std::path::Path::new(UPDATER), request).await
+                                .unwrap_or_else(|code| json!({"id":update.id,
+                                    "state": if code=="OUTCOME_UNKNOWN" {"UNKNOWN"} else {"FAILED"},
+                                    "error":code}));
+                            let _ = tx.send(upgrade_report(&reply)).await;
+                        });
+                    }
                     Some(console_frame::Payload::TaskQuery(query))=>{
                         let _admission = remote.admit(revision)?;
                         ensure!(!query.command_ids.is_empty() && query.command_ids.len()<=16,"INVALID_ARGUMENT");
@@ -1126,6 +1241,11 @@ async fn perform(
             Ok(Operation::KuraPackageUpgrade) => {
                 match execute_package_upgrade(&command, rpc_client).await {
                     Ok(v) => v,
+                    Err("OUTCOME_UNKNOWN") => {
+                        state = TaskState::Unknown;
+                        error = ErrorCode::OutcomeUnknown;
+                        json!({})
+                    }
                     Err(e) => {
                         state = TaskState::Failed;
                         error = match e {
@@ -1358,20 +1478,24 @@ async fn execute_package_upgrade(
     command: &ReadCommand,
     rpc_client: Option<ControlClient<tonic::transport::Channel>>,
 ) -> Result<serde_json::Value, &'static str> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::AsyncWriteExt;
     let Some(upgrade) = command.kura_package_upgrade.as_ref() else {
         return Err("INVALID_ARGUMENT");
     };
     if !upgrade.valid() {
         return Err("INVALID_ARGUMENT");
     }
-    let Some(mut client) = rpc_client else {
-        return Err("UNSUPPORTED");
-    };
     let sock_path = std::path::Path::new("/run/kura-management-package-updater.sock");
     if !sock_path.exists() {
         return Err("UNSUPPORTED");
     }
+    if matches!(upgrade.action.as_str(), "inventory" | "remove") {
+        return package_helper(sock_path, json!({
+            "action": upgrade.action, "package": upgrade.package_name,
+            "expectedVersion": upgrade.expected_version,
+        })).await;
+    }
+    let Some(mut client) = rpc_client else { return Err("UNSUPPORTED"); };
     let staging_dir = std::path::Path::new("/var/lib/kura-management-agent-runtime");
     let staged_path = staging_dir.join(format!("staged-{}.deb", uuid::Uuid::new_v4()));
 
@@ -1441,30 +1565,35 @@ async fn execute_package_upgrade(
         return Err(code);
     }
 
-    let req_line = format!(
-        "{}\n",
-        json!({
-            "action": "install-deb",
-            "path": staged_path.to_string_lossy(),
-            "sha256": upgrade.sha256,
-            "sizeBytes": upgrade.size_bytes,
-        })
-    );
-    let helper_result: Result<serde_json::Value, &'static str> =
-        tokio::time::timeout(Duration::from_secs(280), async {
+    let reply = package_helper(sock_path, json!({
+        "action": if upgrade.action.is_empty() { "install-deb" } else { &upgrade.action },
+        "package": upgrade.package_name, "expectedVersion": upgrade.expected_version,
+        "path": staged_path.to_string_lossy(), "sha256": upgrade.sha256, "sizeBytes": upgrade.size_bytes,
+    })).await;
+    let _ = tokio::fs::remove_file(&staged_path).await;
+    reply
+}
+
+async fn package_helper(sock_path: &std::path::Path, request: serde_json::Value)
+    -> Result<serde_json::Value, &'static str>
+{
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let req_line = format!("{}\n", request);
+    tokio::time::timeout(Duration::from_secs(280), async {
             let mut stream = tokio::net::UnixStream::connect(sock_path)
                 .await
                 .map_err(|_| "UNSUPPORTED")?;
             stream
                 .write_all(req_line.as_bytes())
                 .await
-                .map_err(|_| "INTERNAL")?;
+                .map_err(|_| "OUTCOME_UNKNOWN")?;
             let _ = stream.shutdown().await;
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
-            reader.read_line(&mut line).await.map_err(|_| "INTERNAL")?;
+            reader.read_line(&mut line).await.map_err(|_| "OUTCOME_UNKNOWN")?;
             let reply: serde_json::Value =
-                serde_json::from_str(line.trim()).map_err(|_| "INTERNAL")?;
+                serde_json::from_str(line.trim()).map_err(|_| "OUTCOME_UNKNOWN")?;
+            if request["action"] == "agent-upgrade" && reply["state"].is_string() { return Ok(reply); }
             if let Some(err_code) = reply.get("error").and_then(|v| v.as_str()) {
                 return Err(match err_code {
                     "INVALID_ARGUMENT" => "INVALID_ARGUMENT",
@@ -1473,17 +1602,15 @@ async fn execute_package_upgrade(
                     "RESOURCE_EXHAUSTED" => "RESOURCE_EXHAUSTED",
                     "CONFLICT" => "CONFLICT",
                     "UNSUPPORTED" => "UNSUPPORTED",
-                    "TIMEOUT" => "TIMEOUT",
+                    "TIMEOUT" | "OUTCOME_UNKNOWN" => "OUTCOME_UNKNOWN",
                     _ => "INTERNAL",
                 });
             }
             Ok(reply)
         })
         .await
-        .map_err(|_| "TIMEOUT")?;
+        .map_err(|_| "OUTCOME_UNKNOWN")?
 
-    let _ = tokio::fs::remove_file(&staged_path).await;
-    helper_result
 }
 
 fn nm_authority(local: &Local) -> Result<String> {
