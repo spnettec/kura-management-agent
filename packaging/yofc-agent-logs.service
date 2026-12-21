@@ -1,0 +1,29 @@
+[Unit]
+Description=YOFC Agent on-demand service logs for the paired management center
+BindsTo=kura-management-agent-v2.service
+PartOf=kura-management-agent-v2.service
+Requires=yofc-agent-journal.socket yofc-agent-kura-log.socket
+After=kura-management-agent-v2.service yofc-agent-journal.socket yofc-agent-kura-log.socket
+ConditionPathExists=/etc/yofc-agent-pair/pair.json
+
+[Service]
+User=kura-management-agent
+Group=kura-management-agent
+ExecStart=/usr/lib/yofc-agent-logs/yofc-agent-logs
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+InaccessiblePaths=/var/log -/run/log/journal
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictSUIDSGID=yes
+MemoryMax=64M
+TasksMax=8
+LimitCORE=0
+
+[Install]
+WantedBy=kura-management-agent-v2.service

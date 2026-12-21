@@ -1,0 +1,24 @@
+[Unit]
+Description=Read fixed YOFC Agent journal logs on demand
+
+[Service]
+DynamicUser=yes
+SupplementaryGroups=systemd-journal
+ExecStart=/usr/bin/python3 -I -B /usr/lib/yofc-agent-logs/service_log_tail.py journal
+StandardInput=socket
+StandardOutput=socket
+StandardError=null
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+PrivateDevices=yes
+PrivateTmp=yes
+InaccessiblePaths=-/etc/yofc-agent-pair -/var/lib/kura-management-agent-runtime
+RestrictAddressFamilies=AF_UNIX
+RestrictSUIDSGID=yes
+MemoryMax=48M
+TasksMax=4
+RuntimeMaxSec=4s
+LimitCORE=0

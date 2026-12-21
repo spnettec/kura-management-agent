@@ -1,0 +1,13 @@
+[Unit]
+Description=YOFC Agent journal log reader socket
+PartOf=yofc-agent-logs.service
+StopWhenUnneeded=yes
+
+[Socket]
+ListenStream=/run/yofc-agent-journal.sock
+SocketUser=root
+SocketGroup=kura-management-agent
+SocketMode=0660
+Accept=yes
+RemoveOnStop=yes
+MaxConnections=2
