@@ -43,5 +43,6 @@ mod peer;
 mod profile;
 mod publication;
 mod snapshot;
+mod source;
 mod transition;
 mod transport;
