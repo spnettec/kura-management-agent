@@ -3,6 +3,7 @@
 Only image/execute are replaced here. Copies, WAL bytes, namespace/history,
 admission, publication and interruptions exercise the actual Python controller.
 """
+from contextlib import closing
 import copy
 import hashlib
 import json
@@ -65,7 +66,7 @@ class RetainedBusinessSourceTests(unittest.TestCase):
         self.assertEqual(directory.parent.stat().st_mode&0o777,0o711)
         inputs={p.name:{'bytes':p.stat().st_size,'sha256':hashlib.sha256(p.read_bytes()).hexdigest()}
                 for p in directory.iterdir()}
-        with sqlite3.connect('file:'+str(directory/'results.sqlite')+'?mode=ro',uri=True) as db:
+        with closing(sqlite3.connect('file:' + str(directory / 'results.sqlite') + '?mode=ro', uri=True)) as db:
             counts={t:db.execute('SELECT count(*) FROM '+t).fetchone()[0] for t in self.source.TABLES}
         self.assertEqual(counts['executions'],3)
         self.inspections.append(str(directory))

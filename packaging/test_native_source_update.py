@@ -1,5 +1,5 @@
 """Original source maintenance in disposable Root filesystem/command fixtures."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
@@ -37,9 +37,10 @@ class SourceUpdateTests(unittest.TestCase):
         self.profile.initialize(self.case.operation)
         self.calls = []; self.setup.systemctl = lambda *args: self.calls.append(args)
         db = self.setup.path(native.V2_STATE+'/results.sqlite')
-        with sqlite3.connect(db) as connection:
-            for name in native.SourceUpdate.TABLES-{'native_profile_generation'}:
-                connection.execute('CREATE TABLE '+name+'(command_id TEXT PRIMARY KEY)')
+        with closing(sqlite3.connect(db)) as connection:
+            with connection:
+                for name in native.SourceUpdate.TABLES-{'native_profile_generation'}:
+                    connection.execute('CREATE TABLE '+name+'(command_id TEXT PRIMARY KEY)')
         body=native.SourceUpdate.embedded(self.setup.path('/usr/lib/kura-management-agent/setup.py').read_bytes())+b'\n'
         body+=native.SourceUpdate.embedded(self.setup.path('/usr/lib/kura-management-agent/runtime_setup.py').read_bytes())+b'\n'
         self.control_body=body+self.lifecycle
@@ -126,7 +127,9 @@ class SourceUpdateTests(unittest.TestCase):
 
     def test_unknown_business_or_legacy_data_is_not_a_source_only_update(self):
         db=self.setup.path(native.V2_STATE+'/results.sqlite')
-        with sqlite3.connect(db) as connection:connection.execute("INSERT INTO executions VALUES('original-unknown')")
+        with closing(sqlite3.connect(db)) as connection:
+            with connection:
+                connection.execute("INSERT INTO executions VALUES('original-unknown')")
         before=self.case.snapshot()
         with self.assertRaisesRegex(RuntimeError,'business or unknown'):self.prepare()
         self.assertEqual(before,self.case.snapshot())

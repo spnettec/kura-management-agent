@@ -1,4 +1,5 @@
 """Native profile filesystem/command fixtures; not an installed systemd result."""
+from contextlib import closing
 import importlib.util
 import hashlib
 import hmac
@@ -61,9 +62,10 @@ class NativeProfileTests(unittest.TestCase):
         # Filesystem/command fixture only; actual Rust/bootstrap interop is
         # separately selected in a disposable Linux native profile.
         db = self.setup.path(native.V2_STATE + '/results.sqlite')
-        with sqlite3.connect(db) as connection:
-            connection.execute('CREATE TABLE native_profile_generation(singleton INTEGER,operation_id TEXT)')
-            connection.execute('INSERT INTO native_profile_generation VALUES(1,?)', (operation,))
+        with closing(sqlite3.connect(db)) as connection:
+            with connection:
+                connection.execute('CREATE TABLE native_profile_generation(singleton INTEGER,operation_id TEXT)')
+                connection.execute('INSERT INTO native_profile_generation VALUES(1,?)', (operation,))
         key = db.with_name(db.name + '.plan-key'); key.write_bytes(os.urandom(32))
         for path in [db, key]:
             os.chown(path, descriptor['uid'], descriptor['gid']); path.chmod(0o600)
@@ -576,8 +578,9 @@ class NativeProfileTests(unittest.TestCase):
         self.write(native.V2_STATE + '/results.sqlite', original, 0o600); os.chown(db, 995, 993)
         with self.assertRaisesRegex(RuntimeError, 'continuity changed'): self.native.check()
         db.unlink(); retained.rename(db)
-        with sqlite3.connect(db) as connection:
-            connection.execute('DELETE FROM native_profile_generation')
+        with closing(sqlite3.connect(db)) as connection:
+            with connection:
+                connection.execute('DELETE FROM native_profile_generation')
         before = self.snapshot()
         with self.assertRaisesRegex(RuntimeError, 'generation requires original recovery'): self.native.check()
         self.assertEqual(self.snapshot(), before)
