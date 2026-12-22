@@ -7,6 +7,11 @@ mod common;
 mod gateway;
 #[path = "admin/grant.rs"]
 mod grant;
+#[path = "admin/host.rs"]
+mod host;
+#[cfg(target_os = "linux")]
+#[path = "admin/nm.rs"]
+mod nm;
 #[path = "admin/pair.rs"]
 mod pair;
 #[cfg(target_os = "linux")]
@@ -47,6 +52,10 @@ fn dispatch(args: &[String]) -> Result<()> {
     match action.as_str() {
         #[cfg(target_os = "linux")]
         "stage-relay" if rest.is_empty() => return rights::serve(true),
+        #[cfg(target_os = "linux")]
+        "nm-deactivate" if rest.is_empty() => return nm::deactivate(),
+        #[cfg(target_os = "linux")]
+        "fence-reader" if rest.len() == 1 => return nm::reader(&rest[0]),
         "gateway" => return gateway::main(rest),
         "pair" => return pair::main(rest),
         "version" if rest.is_empty() => println!("{}", env!("CARGO_PKG_VERSION")),
