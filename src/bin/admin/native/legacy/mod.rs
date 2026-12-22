@@ -298,6 +298,8 @@ fn state_bytes(path: impl AsRef<Path>, limit: usize) -> Result<Vec<u8>> {
         Ok(())
     })
 }
+#[cfg(test)]
+mod cancel_tests;
 pub mod cli;
 mod fence;
 pub mod package;
