@@ -41,6 +41,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 ring = "0.17"
+hex = "0.4"
+shlex = "2"
 
 # Protocol is versioned in the console repository. Local workspace mapping only.
 # Release packaging must use the published, checksum-verified 0.1.0 crate.

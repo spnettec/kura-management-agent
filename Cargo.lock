@@ -2043,6 +2043,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64",
+ "hex",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -2058,6 +2059,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sha2",
+ "shlex",
  "sqlx",
  "tempfile",
  "tokio",
