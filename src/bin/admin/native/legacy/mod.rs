@@ -39,9 +39,6 @@ fn etc(name: &str) -> PathBuf {
 fn data(name: &str) -> PathBuf {
     Path::new(DATA).join(name)
 }
-fn epoch() -> Result<u64> {
-    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
-}
 fn openssl(args: &[&str], input: &[u8]) -> Result<Vec<u8>> {
     run(cmd("/usr/bin/openssl").args(args), input, MAX_RECORD, 60)
 }
@@ -301,6 +298,7 @@ fn state_bytes(path: impl AsRef<Path>, limit: usize) -> Result<Vec<u8>> {
         Ok(())
     })
 }
+pub mod cli;
 mod fence;
 pub mod package;
 mod rotate;

@@ -72,6 +72,8 @@ fn dispatch(args: &[String]) -> Result<()> {
         "auto-bridge" => return native::bridge::main(rest),
         #[cfg(target_os = "linux")]
         "native" => return native::cli::main(rest),
+        #[cfg(target_os = "linux")]
+        "legacy" => return native::legacy_cli::main(rest),
         "gateway" => return gateway::main(rest),
         "pair" => return pair::main(rest),
         "version" if rest.is_empty() => println!("{}", env!("CARGO_PKG_VERSION")),

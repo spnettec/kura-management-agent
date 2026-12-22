@@ -53,3 +53,4 @@ mod source;
 mod successor;
 mod transition;
 mod transport;
+pub use legacy::cli as legacy_cli;
