@@ -5,8 +5,13 @@
 mod common;
 #[path = "admin/gateway.rs"]
 mod gateway;
+#[path = "admin/grant.rs"]
+mod grant;
 #[path = "admin/pair.rs"]
 mod pair;
+#[cfg(target_os = "linux")]
+#[path = "admin/rights.rs"]
+mod rights;
 #[path = "admin/tls.rs"]
 mod tls;
 use anyhow::{Result, bail, ensure};
@@ -31,11 +36,17 @@ fn dispatch(args: &[String]) -> Result<()> {
     let Some((action, rest)) = args.split_first() else {
         bail!("operation required")
     };
+    #[cfg(target_os = "linux")]
+    if action == "stage-reader" && rest.is_empty() {
+        return rights::serve(false);
+    }
     ensure!(
         unsafe { libc::geteuid() } == 0,
         "local administrator required"
     );
     match action.as_str() {
+        #[cfg(target_os = "linux")]
+        "stage-relay" if rest.is_empty() => return rights::serve(true),
         "gateway" => return gateway::main(rest),
         "pair" => return pair::main(rest),
         "version" if rest.is_empty() => println!("{}", env!("CARGO_PKG_VERSION")),

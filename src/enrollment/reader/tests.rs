@@ -386,13 +386,17 @@ fn cross_uid_native_store_uses_readonly_publisher() {
                 "--clear-groups",
                 "--bounding-set=-all",
                 "--no-new-privs",
-                "/usr/bin/python3",
-                "-I",
             ])
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/packaging/enrollment_reader.py"
-            ))
+            .arg(
+                std::env::current_exe()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .join("yofc-agent-admin"),
+            )
+            .arg("stage-reader")
             .stdin(Stdio::from(OwnedFd::from(stream)))
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

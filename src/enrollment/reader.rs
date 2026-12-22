@@ -19,18 +19,8 @@ impl Transport {
         }
     }
 }
-pub(super) const FILES: [(&str, u64); 10] = [
-    ("private.pk8", 16384),
-    ("public.der", 16384),
-    ("request.pem", 16384),
-    ("gateway.id", 128),
-    ("complete", 64),
-    ("certificates/client-chain.pem", 65536),
-    ("certificates/issuer-ca.pem", 65536),
-    ("certificates/console-ca.pem", 65536),
-    ("certificates/manifest.json", 16384),
-    ("certificates/complete", 65),
-];
+mod wire;
+pub(super) use wire::FILES;
 
 pub(super) struct Snapshot(Vec<Secret>);
 
@@ -58,4 +48,4 @@ pub(super) fn snapshot(transport: Transport, id: &str, digest: &str, uid: u32) -
 mod native;
 
 #[cfg(target_os = "linux")]
-pub(crate) use native::receive_bytes as receive_descriptors;
+pub(crate) use wire::receive_bytes as receive_descriptors;

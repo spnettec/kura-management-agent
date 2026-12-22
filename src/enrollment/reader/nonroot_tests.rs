@@ -27,7 +27,9 @@ fn dedicated_native_store_receives_the_root_relay() {
     let unit = Path::new(crate::runtime_identity::UNIT);
     let program = Path::new("/usr/bin/yofc-management-agent");
     let manifest = Path::new("/usr/share/kura-management-agent/source-manifest.json");
+    let core = Path::new("/usr/lib/systemd/system/kura.service");
     for path in [
+        core,
         input,
         grant_file,
         public,
@@ -164,18 +166,45 @@ fn dedicated_native_store_receives_the_root_relay() {
     write(identity, &serde_json::to_vec(&json!({"schemaVersion":1,"profile":"native-nonroot-v1", "user":"kura-management-agent",
         "uid":995,"gid":993,"readerGid":994,"stateDirectory":state,"socket":crate::runtime_identity::SOCKET,
         "unitSha256":digest(unit),"binarySha256":digest(program),"sourceManifestSha256":digest(manifest)})).unwrap(), 0o644);
-    write(
-        grant_file,
-        &serde_json::to_vec(
-            &json!({"schemaVersion":1,"requestId":uuid::Uuid::new_v4().to_string(),
-        "agentUid":995,"agentGid":993,"readerGid":994,"sourceUid":997,"sourceRoot":SOURCE,
-        "upstreamSocket":SOCKET,"socket":public,"publisherPairSha256":"a".repeat(64),
-        "relayPairSha256":"b".repeat(64),"operator":"isolated-test"}),
-        )
-        .unwrap(),
-        0o600,
+    // The full non-root admission path requires a reviewed local peer and
+    // both public and private grants, even for an isolated FD transfer.
+    let peer_id = uuid::Uuid::new_v4().to_string();
+    let init = uuid::Uuid::new_v4().to_string();
+    let published = manifest.parent().unwrap();
+    let config = identity.parent().unwrap();
+    let reader = published.join("enrollment-reader.json");
+    let profile = published.join("native-profile.json");
+    let bridge = published.join("java-bridge.json");
+    write(core, b"[Service]\\nUser=kurad\\n", 0o644);
+    cleanup.0.push(core.into());
+    write(&reader, br#"{"publisherFixture":true}"#, 0o644);
+    write(&profile, br#"{"relayFixture":true}"#, 0o644);
+    let doc =
+        |path: &Path, v: serde_json::Value| write(path, &serde_json::to_vec(&v).unwrap(), 0o644);
+    doc(
+        &bridge,
+        json!({"coreLoaderProtocol":1,"coreLoaderSha256":"d".repeat(64)}),
     );
+    doc(&config.join("continuity.json"), json!({"operationId":init}));
+    doc(
+        &config.join("kura-peer.json"),
+        json!({"schemaVersion":1,"profile":"local-kura-v1","requestId":peer_id,
+       "initializationId":init,"nativeIdentitySha256":digest(identity),"controlGid":993,"kuraUid":997,"kuraGid":997,
+       "coreUnitSha256":digest(core),"coreLoaderSha256":"d".repeat(64),"javaBridgeMetadataSha256":digest(&bridge)}),
+    );
+    let mut grant = json!({"schemaVersion":1,"requestId":uuid::Uuid::new_v4().to_string(),
+        "agentUid":995,"agentGid":993,"readerGid":994,"sourceUid":997,"sourceRoot":SOURCE,
+        "upstreamSocket":SOCKET,"socket":public,"publisherPairSha256":digest(&reader),
+        "relayPairSha256":digest(&profile),"operator":"isolated-test"});
+    write(grant_file, &serde_json::to_vec(&grant).unwrap(), 0o600);
     cleanup.0.push(grant_file.into());
+    grant.as_object_mut().unwrap().remove("operator");
+    grant["profile"] = json!("staged-enrollment-reader-v1");
+    grant["remoteEnabled"] = json!(false);
+    grant["relayGrantSha256"] = json!(digest(grant_file));
+    grant["peerAuthorizationId"] = json!(peer_id);
+    grant["nativeIdentitySha256"] = json!(digest(identity));
+    doc(&config.join("enrollment-reader.json"), grant);
     fn listen(path: &Path, gid: u32, mode: u32) -> UnixListener {
         let listener = UnixListener::bind(path).unwrap();
         std::os::unix::fs::chown(path, Some(0), Some(gid)).unwrap();
@@ -202,20 +231,22 @@ fn dedicated_native_store_receives_the_root_relay() {
             if publisher {
                 command.args(["--reuid=997", "--regid=997", "--clear-groups"]);
             }
-            command.args([
-                "--bounding-set=-all",
-                "--no-new-privs",
-                "/usr/bin/python3",
-                "-I",
-            ]);
-            command.arg(if publisher {
-                concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/packaging/enrollment_reader.py"
+            command.args(["--bounding-set=-all", "--no-new-privs"]);
+            command
+                .arg(
+                    std::env::current_exe()
+                        .unwrap()
+                        .parent()
+                        .unwrap()
+                        .parent()
+                        .unwrap()
+                        .join("yofc-agent-admin"),
                 )
-            } else {
-                concat!(env!("CARGO_MANIFEST_DIR"), "/packaging/enrollment_relay.py")
-            });
+                .arg(if publisher {
+                    "stage-reader"
+                } else {
+                    "stage-relay"
+                });
             let result = command
                 .stdin(Stdio::from(OwnedFd::from(socket)))
                 .stdout(Stdio::null())
@@ -250,6 +281,13 @@ fn dedicated_native_store_receives_the_root_relay() {
         .env("KURA_READER_TEST_DIGEST", &request.expected_stage_sha256)
         .output()
         .unwrap();
+    if !output.status.success() {
+        eprintln!(
+            "native consumer: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     publisher.join().unwrap();
     relay.join().unwrap();
     assert!(
