@@ -301,4 +301,5 @@ fn state_bytes(path: impl AsRef<Path>, limit: usize) -> Result<Vec<u8>> {
         Ok(())
     })
 }
+mod rotate;
 mod token;
