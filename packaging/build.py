@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Stage self-contained Rust sources, or package the ELF with its Kura Java adapter."""
 import argparse
-import ast
 import hashlib
 import json
 import os
@@ -17,8 +16,8 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGING = ROOT / 'packaging'
+ADMIN = '/usr/lib/kura-management-agent/yofc-agent-admin'
 READER_FILES = {
-    '/usr/lib/kura-management-agent/enrollment_reader.py': 'enrollment_reader.py',
     '/usr/lib/systemd/system/kura-management-enrollment-reader.socket': 'kura-management-enrollment-reader.socket',
     '/usr/lib/systemd/system/kura-management-enrollment-reader@.service': 'kura-management-enrollment-reader@.service',
 }
@@ -27,25 +26,22 @@ FIREWALL_BOOT_META = 'usr/share/kura-management-agent/firewall-boot.json'
 ROOT_FENCE_UNIT = 'kura-management-nm-fence@.service'
 ROOT_FENCE_META = 'usr/share/kura-management-agent/root-fence.json'
 FENCE_READER_FILES = {
-    'scriptSha256': ('fence_reader.py', 'usr/lib/kura-management-agent/fence_reader.py'),
     'socketSha256': ('kura-management-nm-fence-reader.socket', 'usr/lib/systemd/system/kura-management-nm-fence-reader.socket'),
     'unitSha256': ('kura-management-nm-fence-reader@.service', 'usr/lib/systemd/system/kura-management-nm-fence-reader@.service'),
 }
 FENCE_READER_META = 'usr/share/kura-management-agent/root-fence-reader.json'
 
 NATIVE_FILES = {
-    '/usr/lib/kura-management-agent/runtime_setup.py': 'runtime_setup.py',
-    '/usr/lib/kura-management-agent/enrollment_relay.py': 'enrollment_relay.py',
     '/usr/lib/systemd/system/kura-management-agent-v2.service': 'kura-management-agent-v2.service',
     '/usr/lib/systemd/system/kura-management-agent-enrollment.socket': 'kura-management-agent-enrollment.socket',
     '/usr/lib/systemd/system/kura-management-agent-enrollment@.service': 'kura-management-agent-enrollment@.service',
 }
 
 
-def native_profile():
-    files = {**READER_FILES, **NATIVE_FILES, '/usr/lib/kura-management-agent/setup.py': 'setup.py'}
+def native_profile(admin_sha256):
+    files = {**READER_FILES, **NATIVE_FILES}
     return {'schemaVersion': 1, 'profile': 'native-nonroot-v1',
-            'files': {path: sha(PACKAGING / name) for path, name in files.items()}}
+            'files': {ADMIN: admin_sha256, **{path: sha(PACKAGING / name) for path, name in files.items()}}}
 
 
 def nm_observer_deb(version, destination, source_manifest):
@@ -62,7 +58,6 @@ def nm_observer_deb(version, destination, source_manifest):
         'usr/lib/systemd/system/kura-management-nm-firewall-boot.service': 'kura-management-nm-firewall-boot.service',
         'usr/lib/systemd/system/kura-management-nm-core-boot.socket': 'kura-management-nm-core-boot.socket',
         'usr/lib/systemd/system/kura-management-nm-core-boot@.service': 'kura-management-nm-core-boot@.service',
-        'usr/lib/kura-management-nm-observer/maintenance.py': 'nm_companion_maintenance.py',
         'usr/share/doc/kura-management-nm-observer/config.json.example': 'nm-observer.json.example',
     }
     for name, source in files.items():
@@ -78,14 +73,14 @@ Architecture: all
 Section: admin
 Priority: optional
 Maintainer: YOFC Kura maintainers
-Depends: kura-management-agent (= {version}), systemd, nftables, python3, util-linux
+Depends: kura-management-agent (= {version}), systemd, nftables, util-linux
 Description: NetworkManager brokers for the native Kura Agent
  Observation and the native writer are enabled separately.
 ''')
     for script, command in {
         'postinst': 'if test -d /run/systemd/system; then systemctl daemon-reload; fi',
         'prerm': 'case "$1" in remove|deconfigure)\n'
-                 '  exec /usr/bin/python3 -I -B /usr/lib/kura-management-nm-observer/maintenance.py\n'
+                 f'  exec {ADMIN} nm-deactivate\n'
                  'esac',
         'postrm': 'if test -d /run/systemd/system; then systemctl daemon-reload; fi',
     }.items():
@@ -104,27 +99,34 @@ Description: NetworkManager brokers for the native Kura Agent
     return receipt
 
 
-def embedded(path):
-    text = path.read_text()
-    node = ast.parse(text).body[-1]
-    if (not isinstance(node, ast.If) or not isinstance(node.test, ast.Compare)
-            or not isinstance(node.test.left, ast.Name) or node.test.left.id != '__name__'
-            or len(node.test.ops) != 1 or not isinstance(node.test.ops[0], ast.Eq)
-            or len(node.test.comparators) != 1 or not isinstance(node.test.comparators[0], ast.Constant)
-            or node.test.comparators[0].value != '__main__'):
-        raise RuntimeError('Exact top-level packaging main guard required')
-    return ''.join(text.splitlines(keepends=True)[:node.lineno-1])
+def hook_bytes(image, *, script, profile, version, loader, pair, expected):
+    """Only structured data follows the ELF. The same bytes must survive postrm."""
+    if len(image) > 48 * 1024 * 1024 - 8192 or hashlib.sha256(image).hexdigest() != expected:
+        raise RuntimeError('Administrative executable changed or is too large')
+    meta = {'schemaVersion': 1, 'script': script, 'profile': profile, 'version': version,
+            'coreLoaderSha256': loader, 'pair': pair, 'adminSha256': expected}
+    data = (json.dumps(meta, sort_keys=True, separators=(',', ':')) + '\n').encode()
+    if len(data) > 4096:
+        raise RuntimeError('Oversized Debian hook record')
+    return image + data + struct.pack('>I', len(data)) + b'YOFC-DEB-HOOK-v1\n'
+
+
+def entry_point(root, path, action):
+    wrapper = root / path
+    wrapper.parent.mkdir(parents=True, exist_ok=True)
+    wrapper.write_text(f'#!/bin/sh\nexec {ADMIN} {action} "$@"\n')
+    wrapper.chmod(0o755)
 
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def enrollment_reader():
+def enrollment_reader(admin_sha256):
     return {'schemaVersion': 1, 'protocolVersion': 1, 'user': 'kurad',
             'socket': '/run/kura-management-enrollment-reader.sock',
             'sourceRoot': '/opt/eclipse/kura/data/management-enrollment',
-            'files': {path: sha(PACKAGING / name) for path, name in READER_FILES.items()}}
+            'files': {ADMIN: admin_sha256, **{path: sha(PACKAGING / name) for path, name in READER_FILES.items()}}}
 
 
 def source_files():
@@ -216,7 +218,17 @@ def stage(protocol, expected, destination, revision=None):
         # Bind path dependency identity to the reviewed archive digest as well.
         vendor = destination / 'vendor' / expected
         vendor.mkdir(parents=True)
-        archive.extractall(vendor, filter='data')
+        # Python 3.11 builds do not all support tar extraction filters.
+        # Write only the regular entries admitted above, without restoring
+        # executable modes, owners or duplicate paths from a source archive.
+        for member in entries:
+            target = vendor / member.name
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with archive.extractfile(member) as source, target.open('xb') as output:
+                    shutil.copyfileobj(source, output)
     manifest = tomllib.loads((vendor / prefix / 'Cargo.toml').read_text())
     if manifest['package']['name'] != 'yofc-management-protocol' or manifest['package']['version'] != '0.1.0':
         raise RuntimeError('Protocol crate identity mismatch')
@@ -305,7 +317,7 @@ def verify_binary(binary, expected, architecture, version):
 
 
 def bridge_files(reporter=None):
-    files = {'usr/lib/yofc-agent-bridge/auto_bridge.py': PACKAGING / 'auto_bridge.py'}
+    files = {}
     for ext in ['service', 'timer', 'path']:
         unit = 'yofc-agent-bridge.' + ext
         files['usr/lib/systemd/system/' + unit] = PACKAGING / unit
@@ -371,7 +383,7 @@ Architecture: {architecture}
 Section: admin
 Priority: optional
 Maintainer: YOFC Kura maintainers
-Depends: kura-management-agent, systemd, {"python3, " if component == "bridge" else ""}libc6 (>= 2.36)
+Depends: kura-management-agent{f' (= {version})' if component == 'bridge' else ''}, systemd, libc6 (>= 2.36)
 Description: {description}
 ''')
     for script, action in actions.items():
@@ -392,10 +404,14 @@ Description: {description}
 
 
 def deb(binary, expected, architecture, version, destination, source_manifest, bridge_bundle, bridge_expected,
-        core_loader_sha256=None, runtime_profile='legacy-root-v1', bridge_reporter=None, reporter_sha256=None):
+        core_loader_sha256=None, runtime_profile='legacy-root-v1', bridge_reporter=None, reporter_sha256=None,
+        *, admin_binary=None, admin_sha256=None):
     if runtime_profile not in ['legacy-root-v1', 'native-nonroot-v1']:
         raise RuntimeError('Explicit supported runtime profile required')
     maximum_glibc = verify_binary(binary, expected, architecture, version)
+    if not admin_binary or not admin_sha256 or admin_sha256 == expected:
+        raise RuntimeError('A separately reviewed yofc-agent-admin binary and checksum are required')
+    maximum_glibc = max(maximum_glibc, verify_binary(admin_binary, admin_sha256, architecture, version))
     provenance = json.loads(source_manifest.read_text())
     verify_source_manifest(provenance)
     if not re.fullmatch('[0-9a-f]{64}', provenance['protocol']['sha256']):
@@ -415,8 +431,7 @@ def deb(binary, expected, architecture, version, destination, source_manifest, b
     root = destination / 'root'
     entries = [
         (binary, 'usr/bin/yofc-management-agent', 0o755),
-        (PACKAGING / 'setup.py', 'usr/lib/kura-management-agent/setup.py', 0o644),
-        (PACKAGING / 'package_updater.py', 'usr/lib/kura-management-agent/package_updater.py', 0o644),
+        (admin_binary, ADMIN.lstrip('/'), 0o755),
         (PACKAGING / 'kura-management-package-updater.socket', 'usr/lib/systemd/system/kura-management-package-updater.socket', 0o644),
         (PACKAGING / 'kura-management-package-updater@.service', 'usr/lib/systemd/system/kura-management-package-updater@.service', 0o644),
         (PACKAGING / 'kura-management-agent.service', 'usr/lib/systemd/system/kura-management-agent.service', 0o644),
@@ -435,8 +450,6 @@ def deb(binary, expected, architecture, version, destination, source_manifest, b
             maximum_glibc = max(maximum_glibc, verify_binary(bridge_reporter, reporter_sha256, architecture, version))
         entries.extend((source, path, 0o755 if source == bridge_reporter else 0o644)
                        for path, source in bridge_files(bridge_reporter).items())
-        entries.append((PACKAGING / 'yofcgw.py', 'usr/bin/yofcgw', 0o755))
-        entries.append((PACKAGING / 'agent_pair.py', 'usr/sbin/kura-agent-pair', 0o755))
         entries.append((PACKAGING / 'yofc-jvm-observer@.service', 'usr/lib/systemd/system/yofc-jvm-observer@.service', 0o644))
         entries.append((PACKAGING / 'kura-nm-startup.conf', 'usr/share/kura-management-agent/kura-nm-startup.conf', 0o644))
     if not native:
@@ -450,10 +463,11 @@ def deb(binary, expected, architecture, version, destination, source_manifest, b
         entries.append((publisher, publisher_path, 0o644))
         root_fence = {'schemaVersion': 1, 'unitPath': '/' + publisher_path, 'unitSha256': sha(publisher),
                       'binarySha256': expected, 'sourceManifestSha256': sha(source_manifest),
-                      'setupSha256': sha(PACKAGING / 'setup.py'), 'coreLoaderSha256': core_loader_sha256,
+                      'setupSha256': admin_sha256, 'coreLoaderSha256': core_loader_sha256,
                       'bridgeSha256': bridge_expected}
         entries.extend((PACKAGING / name, path, 0o644) for name, path in FENCE_READER_FILES.values())
         fence_reader = {'schemaVersion': 1, 'coreLoaderSha256': core_loader_sha256, 'bridgeSha256': bridge_expected,
+                        'scriptSha256': admin_sha256,
                         **{field: sha(PACKAGING / name) for field, (name, _) in FENCE_READER_FILES.items()}}
     for source, path, mode in entries:
         target = root / path
@@ -469,17 +483,14 @@ def deb(binary, expected, architecture, version, destination, source_manifest, b
     if native:
         marker.unlink()
         (root / 'usr/share/kura-management-agent/package-v2').write_text('kura-management-agent-v2\n')
-        (root / 'usr/share/kura-management-agent/native-profile.json').write_text(json.dumps(native_profile(), indent=2) + '\n')
+        (root / 'usr/share/kura-management-agent/native-profile.json').write_text(json.dumps(native_profile(admin_sha256), indent=2) + '\n')
     (root / 'usr/share/kura-management-agent/java-bridge.json').write_text(json.dumps(bridge, indent=2) + '\n')
-    reader = enrollment_reader()
+    reader = enrollment_reader(admin_sha256)
     (root / 'usr/share/kura-management-agent/enrollment-reader.json').write_text(json.dumps(reader, indent=2) + '\n')
-    wrapper = root / 'usr/sbin/kura-agent-setup'
-    wrapper.parent.mkdir(parents=True, exist_ok=True)
-    wrapper.write_text('#!/bin/sh\nexec /usr/bin/python3 -I /usr/lib/kura-management-agent/setup.py "$@"\n')
-    wrapper.chmod(0o755)
+    entry_point(root, 'usr/sbin/kura-agent-setup', 'native' if native else 'legacy')
     if native:
-        # A native selection never invokes a legacy Root-profile command.
-        wrapper.write_text('#!/bin/sh\nexec /usr/bin/python3 -I /usr/lib/kura-management-agent/runtime_setup.py "$@"\n')
+        entry_point(root, 'usr/sbin/kura-agent-pair', 'pair')
+        entry_point(root, 'usr/bin/yofcgw', 'gateway')
     control = root / 'DEBIAN'
     control.mkdir()
     optional_dependencies = 'Conflicts: kura-management-agent-bridge\nReplaces: kura-management-agent-bridge\n' if native else 'Suggests: nftables\n'
@@ -489,27 +500,19 @@ Architecture: {architecture}
 Section: admin
 Priority: optional
 Maintainer: YOFC Kura maintainers
-Pre-Depends: python3
-Depends: libc6 (>= 2.39), libgcc-s1, openssl, systemd, passwd, iproute2, util-linux{'' if native else ', netplan.io'}
+Pre-Depends: libc6 (>= 2.39), libgcc-s1
+Depends: openssl, systemd, passwd, iproute2, util-linux{'' if native else ', netplan.io'}
 {optional_dependencies}Description: Independent YOFC Rust gateway management agent
  Explicit registered mTLS identity and OS UID authorization. No automatic network takeover.
 ''')
-    setup = embedded(PACKAGING / 'setup.py')
-    if native:
-        setup += '\n' + embedded(PACKAGING / 'runtime_setup.py')
-    lifecycle = (PACKAGING / ('native_lifecycle.py' if native else 'lifecycle.py')).read_text()
-    package_pair = (
-        'PACKAGE_NATIVE_PAIR = ' + repr({'sourceManifestSha256': sha(source_manifest),
-            'binarySha256': expected, 'unitSha256': sha(PACKAGING / 'kura-management-agent-v2.service')})
-        if native else 'PACKAGE_LEGACY_NM_PAIR = ' + repr({'version': version, 'binarySha256': expected,
-            'bridgeSha256': bridge_expected})
-    )
+    pair = ({'sourceManifestSha256': sha(source_manifest), 'binarySha256': expected,
+             'unitSha256': sha(PACKAGING / 'kura-management-agent-v2.service')}
+            if native else {'version': version, 'binarySha256': expected, 'bridgeSha256': bridge_expected})
+    image = (root / ADMIN.lstrip('/')).read_bytes()
     for name in ['preinst', 'postinst', 'prerm', 'postrm']:
         script = control / name
-        script.write_text('#!/usr/bin/python3 -I\nSCRIPT_NAME = ' + repr(name) +
-                          '\nPACKAGE_CORE_LOADER_SHA256 = ' + repr(core_loader_sha256) +
-                          '\n' + package_pair +
-                          '\n' + setup + '\n' + lifecycle)
+        script.write_bytes(hook_bytes(image, script=name, profile=runtime_profile, version=version,
+                                      loader=core_loader_sha256, pair=pair, expected=admin_sha256))
         script.chmod(0o755)
     for path in root.rglob('*'):
         if path.is_dir():
@@ -521,13 +524,16 @@ Depends: libc6 (>= 2.39), libgcc-s1, openssl, systemd, passwd, iproute2, util-li
     receipt = {'package': str(package), 'sha256': sha(package), 'binarySha256': expected,
                'architecture': architecture, 'maximumGlibc': '.'.join(map(str, maximum_glibc)),
                'sourceManifestSha256': sha(source_manifest), 'javaBridge': bridge, 'enrollmentReader': reader}
+    if package.stat().st_size > 64 * 1024 * 1024:
+        raise RuntimeError('Agent release exceeds the reviewed 64 MiB delivery limit')
     receipt['runtimeProfile'] = runtime_profile
+    receipt['adminSha256'] = admin_sha256
     if not native:
         receipt['firewallBoot'] = firewall_boot
         receipt['rootFence'] = root_fence
         receipt['rootFenceReader'] = fence_reader
     if native:
-        receipt['nativeProfile'] = native_profile()
+        receipt['nativeProfile'] = native_profile(admin_sha256)
     (destination / 'package.json').write_text(json.dumps(receipt, indent=2) + '\n')
     return receipt
 
@@ -551,6 +557,8 @@ if __name__ == '__main__':
         companion.add_argument('--source-manifest', type=Path, required=True)
     package = sub.add_parser('deb')
     package.add_argument('--binary', type=Path, required=True)
+    package.add_argument('--admin-binary', type=Path, required=True)
+    package.add_argument('--admin-sha256', required=True)
     package.add_argument('--sha256', required=True)
     package.add_argument('--architecture', choices=['arm64', 'amd64'], required=True)
     package.add_argument('--version', required=True)
@@ -580,5 +588,6 @@ if __name__ == '__main__':
         result = nm_observer_deb(args.version, args.destination, args.source_manifest)
     else:
         result = deb(args.binary, args.sha256, args.architecture, args.version, args.destination, args.source_manifest,
-                     args.bridge_bundle, args.bridge_sha256, args.core_loader_sha256, args.runtime_profile, args.bridge_reporter, args.reporter_sha256)
+                     args.bridge_bundle, args.bridge_sha256, args.core_loader_sha256, args.runtime_profile, args.bridge_reporter, args.reporter_sha256,
+                     admin_binary=args.admin_binary, admin_sha256=args.admin_sha256)
     print(json.dumps(result, indent=2))

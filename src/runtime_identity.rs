@@ -25,7 +25,7 @@ const KURA_PEER: &str = "/etc/kura-management-runtime/kura-peer.json";
 const CORE_NETWORKING_DROP_IN: &str = "/usr/lib/systemd/system/kura.service.d/kura-networking.conf";
 // Reviewed vendor copies of the Core Networking drop-in: the original dependency
 // declaration and the successor that also orders the legacy firewall launcher
-// before every Kura start (kura-networking 9ef768b). runtime_setup.py records
+// before every Kura start (kura-networking 9ef768b). The native setup controller records
 // the effective copy; the removal allowance must recognise both.
 const CORE_NETWORKING_DEPENDENCIES_SHA256: [&str; 2] = [
     "06589b8dede5926f63d760ec0a94a51aa6ef6ce6ddffee1c78dfcf978ec30473",

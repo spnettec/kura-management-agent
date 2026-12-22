@@ -7,6 +7,6 @@ ConditionPathExists=|/etc/yofc-gateway/outbox
 [Service]
 Type=oneshot
 UMask=0077
-ExecStart=/usr/bin/python3 -I -B /usr/lib/yofc-agent-bridge/auto_bridge.py
+ExecStart=/usr/lib/kura-management-agent/yofc-agent-admin auto-bridge
 ExecStartPost=-/usr/bin/yofcgw notify
 TimeoutStartSec=420

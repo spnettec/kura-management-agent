@@ -562,7 +562,7 @@ fn agent_upgrade(req: &Json) -> Result<Json> {
     })();
     let pending = exists(PENDING).unwrap_or(true);
     if pending {
-        folder.keep();
+        let _retained_for_recovery = folder.keep();
     }
     match result {
         Ok(v) => Ok(v),

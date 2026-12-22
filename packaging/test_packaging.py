@@ -1832,13 +1832,13 @@ class SourceArtifactTests(unittest.TestCase):
         destination = self.root / 'source'
         result = build.stage(artifact, build.sha(artifact), destination)
         records = {row['path']: row['sha256'] for row in result['sourceFiles']}
-        for name in ('build.py', 'setup.py', 'lifecycle.py', 'kura-management-agent.service', build.FIREWALL_BOOT_UNIT):
+        for name in ('build.py', 'kura-management-agent-v2.service', 'kura-management-agent.service', build.FIREWALL_BOOT_UNIT):
             relative = 'packaging/' + name
             self.assertEqual(build.sha(build.ROOT / relative), records[relative])
             self.assertEqual(records[relative], build.sha(destination / relative))
         with patch.object(build, 'ROOT', destination):
             build.verify_source_manifest(result)
-            for relative in ('packaging/lifecycle.py', 'src/main.rs', 'packaging/kura-management-agent.service',
+            for relative in ('src/bin/yofc-agent-admin.rs', 'src/bin/admin/native/lifecycle.rs', 'src/main.rs', 'packaging/kura-management-agent.service',
                              'crates/firewall-policy/Cargo.toml', 'crates/firewall-policy/src/netlink.rs',
                              'crates/firewall-policy/src/witness.rs', 'crates/firewall-policy/src/witness/compat.rs'):
                 path = destination / relative

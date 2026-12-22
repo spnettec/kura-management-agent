@@ -217,9 +217,6 @@ pub fn private(path: impl AsRef<Path>) -> Result<Vec<u8>> {
 pub fn record(path: impl AsRef<Path>) -> Result<Json> {
     decode(private(path)?)
 }
-pub fn text(path: impl AsRef<Path>, limit: usize) -> Result<String> {
-    Ok(String::from_utf8(read(path, limit)?)?)
-}
 pub fn sync(dir: impl AsRef<Path>) -> Result<()> {
     OpenOptions::new()
         .read(true)

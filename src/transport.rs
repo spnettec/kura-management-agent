@@ -93,7 +93,7 @@ async fn control_client(
         .max_encoding_message_size(MAX_FRAME))
 }
 
-/// Contract for packaging/setup.py: ACTIVE exits 0; revoked, unknown, and
+/// Contract for the legacy Rust setup controller: ACTIVE exits 0; revoked, unknown, and
 /// unreachable all fail closed. Only status text is reported, never secrets.
 pub async fn check_transfer_revocation(
     endpoint: &str,
