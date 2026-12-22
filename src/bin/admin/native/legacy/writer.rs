@@ -398,3 +398,115 @@ mod tests {
         .unwrap();
     }
 }
+
+const INTERFACES: &str = "AGENT_NETWORK_INTERFACES";
+fn interfaces(list: &str) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for name in list.split(',') {
+        ensure!(
+            (1..=15).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                && seen.insert(name),
+            "invalid or duplicate interface"
+        );
+    }
+    Ok(())
+}
+pub fn delegate(list: &str, name: &str) -> Result<()> {
+    operator(name)?;
+    interfaces(list)?;
+    host::stopped(SERVICE)?;
+    transactions(false, None)?;
+    let mut map = settings()?;
+    ensure!(
+        map.get(INTERFACES).is_none_or(String::is_empty)
+            && !exists(data("network/confirmed.json"))?,
+        "hand over the current writer and confirmed configuration first"
+    );
+    map.insert(INTERFACES.into(), list.to_owned());
+    put(SETTINGS, serialize(&map))?;
+    auth::check(true)?;
+    Ok(())
+}
+pub fn release(name: &str, discard: bool) -> Result<()> {
+    operator(name)?;
+    host::stopped(SERVICE)?;
+    transactions(false, None)?;
+    let mut map = settings()?;
+    let list = map.get(INTERFACES).map_or("", String::as_str);
+    let path = data("network/confirmed.json");
+    if exists(&path)? {
+        host::parents(&path)?;
+        let bytes = read(&path, MAX_RECORD)?;
+        let original = decode(&bytes)?;
+        let yaml = original["yaml"].as_str().filter(|s| !s.is_empty());
+        let managed = Path::new("/etc/netplan/90-yofc-managed.yaml");
+        let present = exists(managed)?;
+        if let Some(text) = yaml
+            && present
+        {
+            host::parents(managed)?;
+            ensure!(
+                read(managed, MAX_RECORD)? == text.as_bytes(),
+                "managed Netplan file differs from confirmed contents"
+            );
+        }
+        let base = data("network/handovers");
+        mkdir(&base)?;
+        let next = names(&base)?
+            .iter()
+            .filter_map(|s| {
+                s.parse::<u32>()
+                    .ok()
+                    .filter(|n| *n > 0 && n.to_string() == *s)
+            })
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .context("handover count exceeded")?;
+        let dir = base.join(next.to_string());
+        mkdir(&dir)?;
+        create(dir.join("confirmed.json"), &bytes)?;
+        if let Some(text) = yaml
+            && present
+            && discard
+        {
+            ensure!(
+                read(managed, MAX_RECORD)? == text.as_bytes(),
+                "managed Netplan file changed"
+            );
+            remove(managed)?;
+        }
+        let receipt = json!({"schema":"yofc.agent.network-writer-handover.v1","interfaces":list,"revision":original["revision"],
+           "confirmedYamlSha256":yaml.map(sha),"keptManagedConfigFile":yaml.is_none() || exists(managed)?,
+           "operator":name,"handedOverAtUnixMs":SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis()});
+        create(dir.join("receipt.json"), encode(&receipt)?)?;
+        ensure!(
+            read(&path, MAX_RECORD)? == bytes,
+            "confirmed network changed"
+        );
+        remove(path)?;
+    } else {
+        ensure!(
+            !list.is_empty() && !discard,
+            "missing original confirmed network"
+        );
+    }
+    map.insert(INTERFACES.into(), String::new());
+    put(SETTINGS, serialize(&map))?;
+    auth::check(true)?;
+    Ok(())
+}
+#[cfg(test)]
+mod delegation_tests {
+    use super::*;
+    #[test]
+    fn writer_interfaces_are_unique_and_bounded() {
+        interfaces("eth0.1,eth_2,wan-3").unwrap();
+        for list in ["", ",eth0", "en0,en0", "eth0/1", "0123456789012345", "a\nb"] {
+            assert!(interfaces(list).is_err());
+        }
+    }
+}

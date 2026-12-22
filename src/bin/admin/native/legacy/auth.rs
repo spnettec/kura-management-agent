@@ -323,3 +323,158 @@ mod tests {
         }
     }
 }
+
+pub fn authorize(name: &str) -> Result<()> {
+    host::stopped(SERVICE)?;
+    let mut map = settings()?;
+    let uid = account(name, true)?.to_string();
+    let old = value(&map, LOCAL)?;
+    ensure!(
+        old == UNSET || old == uid,
+        "another Kura account is already authorized"
+    );
+    writer::stopped()?;
+    ensure!(
+        dropins()?.keys().all(|n| *n == name),
+        "another service is already authorized"
+    );
+    let file = dropin(service(name)?);
+    let parent = file.parent().context("missing service directory")?;
+    host::parents(&file)?;
+    if !exists(parent)? {
+        directory(parent, 0, 0, 0o755)?;
+    }
+    if !exists(&file)? {
+        publish(file, DROPIN, 0, 0, 0o644, false)?;
+    }
+    map.insert(LOCAL.into(), uid);
+    map.insert("AGENT_KURA_NETWORK_INTERFACES".into(), String::new());
+    put(SETTINGS, serialize(&map))?;
+    host::ctl(&["daemon-reload"])?;
+    Ok(())
+}
+pub fn offline(map: &Settings) -> Result<()> {
+    ensure!(
+        map.get("AGENT_REMOTE_ENABLED").is_none_or(|v| v == "0")
+            && (!exists(DECISION)? || record(DECISION)?["enabled"] == false),
+        "disable the remote channel first"
+    );
+    Ok(())
+}
+pub fn grant(op: &str, name: &str) -> Result<Json> {
+    actor(name)?;
+    let existing = status(op)?;
+    if existing["phase"] != "UNOBSERVED" {
+        return Ok(existing);
+    }
+    writer::stopped()?;
+    let mut map = check(true)?;
+    let uid = authorized(&map, true)?;
+    offline(&map)?;
+    ensure!(
+        !exists(ENROLLMENT)? && !map.contains_key(READER_KEY),
+        "existing enrollment grant"
+    );
+    let pair = profile::reader_pair()?;
+    mkdir(AUTH)?;
+    guard()?;
+    let grant = json!({"schemaVersion":1,"requestId":op,"sourceUid":uid,"sourceRoot":READER_ROOT,"socket":SOCKET,"pairSha256":pair,"operator":name});
+    let raw = encode(&grant)?;
+    let previous = raw_bounded(SETTINGS, 65536)?;
+    ensure!(parse(&previous)? == map, "local settings changed");
+    map.insert(READER_DIR.into(), READER_ROOT.into());
+    map.insert(READER_KEY.into(), SOCKET.into());
+    let requested = serialize(&map);
+    let mut intent = grant;
+    intent["action"] = json!(GRANT);
+    intent["grantSha256"] = json!(sha(&raw));
+    intent["previousEnvSha256"] = json!(sha(&previous));
+    intent["envSha256"] = json!(sha(&requested));
+    let bytes = encode(&intent)?;
+    create(path(op, "intent.json"), &bytes)?;
+    create(PENDING_AUTH, &bytes)?;
+    create(path(op, "previous.env"), previous)?;
+    create(path(op, "requested.env"), &requested)?;
+    create(path(op, "grant.json"), &raw)?;
+    create(ENROLLMENT, &raw)?;
+    put(SETTINGS, &requested)?;
+    ensure!(
+        private(SETTINGS)? == requested.as_bytes()
+            && private(ENROLLMENT)? == raw
+            && profile::reader_pair()? == pair,
+        "original local authorization needs recovery"
+    );
+    create(path(op, "result.json"), encode(&receipt(&intent, &bytes)?)?)?;
+    remove(PENDING_AUTH)?;
+    check(true)?;
+    status(op)
+}
+pub fn migrate_remote(enabled: bool, name: &str) -> Result<()> {
+    operator(name)?;
+    writer::stopped()?;
+    ensure!(
+        check(false)?.contains_key(END) && !exists(DECISION)?,
+        "need bound identity without an existing decision"
+    );
+    if !exists(DATA)? {
+        mkdir(DATA)?;
+    }
+    let v = json!({"version":1,"revision":new_id(),"enabled":enabled,"actor":format!("migration:{name}")});
+    create(DECISION, encode(&v)?)?;
+    check(true)?;
+    Ok(())
+}
+pub fn configure(request: &Path, remote: bool, name: &str) -> Result<()> {
+    operator(name)?;
+    writer::stopped()?;
+    let mut map = check(true)?;
+    ensure!(
+        request.is_absolute(),
+        "absolute grant request path required"
+    );
+    root_bytes(request, 0o600, 512 * 1024)?;
+    let id = new_id();
+    let target = etc(&format!("system-control-{id}.json"));
+    let v = decode(run(
+        cmd(DAEMON)
+            .args(["seal-system-control", "--request"])
+            .arg(request)
+            .arg("--output")
+            .arg(&target),
+        &[],
+        65536,
+        90,
+    )?)?;
+    let hash = sha(private(&target)?);
+    ensure!(
+        v["grantSha256"] == hash
+            && ["unitStarted", "unitEnabled", "remoteEnabled"]
+                .iter()
+                .all(|k| v[*k] == false),
+        "unverified system grant"
+    );
+    let old = private(SETTINGS)?;
+    ensure!(parse(&old)? == map, "original settings changed");
+    let audit = data("system-control-installations");
+    mkdir(&audit)?;
+    create(audit.join(format!("{id}.previous.env")), &old)?;
+    map.insert(
+        "AGENT_SYSTEM_CONTROL_CONFIG".into(),
+        target.to_str().context("invalid grant path")?.to_owned(),
+    );
+    map.insert(
+        "AGENT_SYSTEM_CONTROL_REMOTE".into(),
+        u8::from(remote).to_string(),
+    );
+    let requested = serialize(&map);
+    let entry = encode(
+        &json!({"schema":1,"id":id,"operator":name,"grant":target,"grantSha256":hash,"previousEnvSha256":sha(&old),
+      "envSha256":sha(&requested),"remote":remote,"unitStarted":false,"unitEnabled":false}),
+    )?;
+    create(CONTROL, &entry)?;
+    put(SETTINGS, requested)?;
+    create(audit.join(format!("{id}.json")), entry)?;
+    remove(CONTROL)?;
+    check(true)?;
+    Ok(())
+}
