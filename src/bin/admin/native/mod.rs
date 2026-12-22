@@ -33,6 +33,7 @@ mod business;
 mod core;
 mod enrollment;
 mod history;
+mod peer;
 mod profile;
 mod snapshot;
 mod transition;
