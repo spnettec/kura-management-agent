@@ -28,6 +28,7 @@ const MARKER: &str = "/var/lib/kura-management-agent-runtime/.native-profile-v1"
 const PRERM: &str = "/var/lib/dpkg/info/kura-management-agent.prerm";
 const POSTRM: &str = "/var/lib/dpkg/info/kura-management-agent.postrm";
 mod approval;
+mod archive;
 mod assets;
 pub mod bridge;
 mod business;
