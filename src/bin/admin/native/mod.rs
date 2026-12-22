@@ -33,6 +33,7 @@ mod assets;
 pub mod bridge;
 mod business;
 mod candidate;
+pub mod cli;
 mod companion;
 mod core;
 mod enrollment;

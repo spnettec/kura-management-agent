@@ -66,6 +66,8 @@ fn dispatch(args: &[String]) -> Result<()> {
         "packages" if rest.is_empty() => return packages::serve(),
         #[cfg(target_os = "linux")]
         "auto-bridge" => return native::bridge::main(rest),
+        #[cfg(target_os = "linux")]
+        "native" => return native::cli::main(rest),
         "gateway" => return gateway::main(rest),
         "pair" => return pair::main(rest),
         "version" if rest.is_empty() => println!("{}", env!("CARGO_PKG_VERSION")),
