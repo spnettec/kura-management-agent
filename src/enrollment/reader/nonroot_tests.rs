@@ -19,6 +19,7 @@ fn dedicated_native_store_receives_the_root_relay() {
         std::env::var("KURA_NATIVE_PROFILE_DISPOSABLE").as_deref(),
         Ok("1")
     );
+    let admin = super::tests::admin_program();
     let input = Path::new("/run/kura-enrollment-stage-input");
     let grant_file = Path::new("/run/kura-enrollment-relay-grant.json");
     let public = Path::new(crate::runtime_identity::READER_SOCKET);
@@ -212,7 +213,8 @@ fn dedicated_native_store_receives_the_root_relay() {
         listener.set_nonblocking(true).unwrap();
         listener
     }
-    fn worker(listener: UnixListener, publisher: bool) -> std::thread::JoinHandle<()> {
+    let worker = |listener: UnixListener, publisher: bool| {
+        let admin = admin.clone();
         std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(20);
             let socket = loop {
@@ -232,21 +234,11 @@ fn dedicated_native_store_receives_the_root_relay() {
                 command.args(["--reuid=997", "--regid=997", "--clear-groups"]);
             }
             command.args(["--bounding-set=-all", "--no-new-privs"]);
-            command
-                .arg(
-                    std::env::current_exe()
-                        .unwrap()
-                        .parent()
-                        .unwrap()
-                        .parent()
-                        .unwrap()
-                        .join("yofc-agent-admin"),
-                )
-                .arg(if publisher {
-                    "stage-reader"
-                } else {
-                    "stage-relay"
-                });
+            command.arg(&admin).arg(if publisher {
+                "stage-reader"
+            } else {
+                "stage-relay"
+            });
             let result = command
                 .stdin(Stdio::from(OwnedFd::from(socket)))
                 .stdout(Stdio::null())
@@ -259,7 +251,7 @@ fn dedicated_native_store_receives_the_root_relay() {
                 String::from_utf8_lossy(&result.stderr)
             );
         })
-    }
+    };
     let publisher = worker(listen(Path::new(SOCKET), 0, 0o600), true);
     cleanup.0.push(SOCKET.into());
     let relay = worker(listen(public, 994, 0o660), false);

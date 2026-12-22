@@ -281,6 +281,21 @@ fn receives_late_rights_and_rejects_rights_on_an_extra_frame() {
     }
 }
 
+pub(super) fn admin_program() -> std::path::PathBuf {
+    let path = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("yofc-agent-admin");
+    assert!(
+        path.is_file(),
+        "build yofc-agent-admin in the same profile before the descriptor tests"
+    );
+    path
+}
+
 // Explicitly selected only in a disposable Root Linux container. These fixed
 // native paths must never be created on a developer's host or a running gateway.
 #[test]
@@ -292,6 +307,20 @@ fn cross_uid_native_store_uses_readonly_publisher() {
         process::{Command, Stdio},
     };
     assert_eq!(unsafe { libc::geteuid() }, 0);
+    // The consumer verifies its exact effective mask after setpriv. Without
+    // this capability in the container it exits before the server can accept.
+    const CAP_NET_ADMIN: u32 = 12;
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let bounds = status
+        .lines()
+        .find_map(|s| s.strip_prefix("CapBnd:"))
+        .unwrap();
+    assert_ne!(
+        u64::from_str_radix(bounds.trim(), 16).unwrap() & (1 << CAP_NET_ADMIN),
+        0,
+        "disposable reader fixture requires NET_ADMIN in its bounding set"
+    );
+    let admin = admin_program();
     let source = Path::new("/run/kura-enrollment-stage-input");
     assert!(!source.try_exists().unwrap() && !Path::new(SOCKET).try_exists().unwrap());
     let (store, input) = crate::enrollment::tests::fixture();
@@ -387,15 +416,7 @@ fn cross_uid_native_store_uses_readonly_publisher() {
                 "--bounding-set=-all",
                 "--no-new-privs",
             ])
-            .arg(
-                std::env::current_exe()
-                    .unwrap()
-                    .parent()
-                    .unwrap()
-                    .parent()
-                    .unwrap()
-                    .join("yofc-agent-admin"),
-            )
+            .arg(admin)
             .arg("stage-reader")
             .stdin(Stdio::from(OwnedFd::from(stream)))
             .stdout(Stdio::null())
