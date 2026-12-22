@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: EPL-2.0
+//! Short-lived gateway administration. No network listener, no setuid bit.
+//! The service manager or a local administrator selects a single operation.
+#[path = "admin/common.rs"]
+mod common;
+#[path = "admin/gateway.rs"]
+mod gateway;
+#[path = "admin/pair.rs"]
+mod pair;
+#[path = "admin/tls.rs"]
+mod tls;
+use anyhow::{Result, bail, ensure};
+
+fn main() -> std::process::ExitCode {
+    // All process-wide initialization runs on this single thread before
+    // starting any worker or the TLS runtime.
+    unsafe {
+        libc::umask(0o077);
+    }
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match dispatch(&args) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Gateway operation refused: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn dispatch(args: &[String]) -> Result<()> {
+    let Some((action, rest)) = args.split_first() else {
+        bail!("operation required")
+    };
+    ensure!(
+        unsafe { libc::geteuid() } == 0,
+        "local administrator required"
+    );
+    match action.as_str() {
+        "gateway" => return gateway::main(rest),
+        "pair" => return pair::main(rest),
+        "version" if rest.is_empty() => println!("{}", env!("CARGO_PKG_VERSION")),
+        _ => bail!("unknown administration command"),
+    }
+    Ok(())
+}

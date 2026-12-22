@@ -2043,11 +2043,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64",
+ "http-body-util",
+ "hyper",
  "hyper-util",
  "kura-firewall-policy",
  "libc",
  "prost",
  "rand_core",
+ "regex",
  "ring",
  "rustls",
  "serde",
@@ -2055,6 +2058,7 @@ dependencies = [
  "serde_yaml_ng",
  "sha2",
  "sqlx",
+ "tempfile",
  "tokio",
  "tokio-rustls",
  "tokio-stream",
@@ -2062,8 +2066,10 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
  "yofc-management-protocol",
+ "zeroize",
 ]
 
 [[package]]
