@@ -339,7 +339,6 @@ def bridge_deb(binary, expected, architecture, version, destination, source_mani
 
 def logs_deb(binary, expected, architecture, version, destination, source_manifest):
     files = {'usr/lib/yofc-agent-logs/yofc-agent-logs': binary,
-             'usr/lib/yofc-agent-logs/service_log_tail.py': PACKAGING / 'service_log_tail.py',
              'usr/share/yofc-agent-logs/source-manifest.json': source_manifest}
     for unit in ['yofc-agent-logs.service', 'yofc-agent-journal.socket', 'yofc-agent-journal@.service',
                  'yofc-agent-kura-log.socket', 'yofc-agent-kura-log@.service']:
@@ -372,7 +371,7 @@ Architecture: {architecture}
 Section: admin
 Priority: optional
 Maintainer: YOFC Kura maintainers
-Depends: kura-management-agent, systemd, python3, libc6 (>= 2.36)
+Depends: kura-management-agent, systemd, {"python3, " if component == "bridge" else ""}libc6 (>= 2.36)
 Description: {description}
 ''')
     for script, action in actions.items():

@@ -4,7 +4,7 @@ Description=Read fixed YOFC Agent application logs on demand
 [Service]
 User=kurad
 InaccessiblePaths=-/run/log/journal -/var/log/journal
-ExecStart=/usr/bin/python3 -I -B /usr/lib/yofc-agent-logs/service_log_tail.py application
+ExecStart=/usr/lib/yofc-agent-logs/yofc-agent-logs application
 StandardInput=socket
 StandardOutput=socket
 StandardError=null

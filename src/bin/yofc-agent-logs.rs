@@ -19,9 +19,12 @@ use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 use yofc_management_protocol::v1::{LogReply, LogSource, gateway_logs_client::GatewayLogsClient};
 
+#[path = "support/log_reader.rs"]
+mod reader;
+
 const JOURNAL: &str = "/run/yofc-agent-journal.sock";
 const APPLICATION: &str = "/run/yofc-agent-kura-log.sock";
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Tail {
     lines: Vec<String>,
@@ -108,6 +111,11 @@ async fn main() -> Result<()> {
         unsafe { libc::geteuid() } != 0,
         "native Agent user required"
     );
+    match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
+        [] => (),
+        [mode] if mode == "application" || mode == "journal" => return reader::read(mode),
+        _ => anyhow::bail!("unsupported log mode"),
+    }
     let _ = rustls::crypto::ring::default_provider().install_default();
     loop {
         if let Ok(revision) = enabled(Path::new(STATE)) {
