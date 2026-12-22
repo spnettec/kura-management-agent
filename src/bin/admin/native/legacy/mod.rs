@@ -302,5 +302,6 @@ fn state_bytes(path: impl AsRef<Path>, limit: usize) -> Result<Vec<u8>> {
     })
 }
 mod fence;
+pub mod package;
 mod rotate;
 mod token;

@@ -98,9 +98,9 @@ fn native(meta: &Json, args: &[String]) -> Result<()> {
     Ok(())
 }
 pub fn dispatch(meta: &Json, args: &[String]) -> Result<()> {
-    ensure!(
-        meta["profile"] == VERSION,
-        "unsupported Agent package profile"
-    );
-    native(meta, args)
+    match field(meta, "profile")? {
+        VERSION => native(meta, args),
+        hook::LEGACY_VERSION => legacy::package::dispatch(meta, args),
+        _ => bail!("unsupported Agent package profile"),
+    }
 }
