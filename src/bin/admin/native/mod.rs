@@ -27,6 +27,7 @@ const PLAN_KEY: &str = "/var/lib/kura-management-agent-runtime/results.sqlite.pl
 const MARKER: &str = "/var/lib/kura-management-agent-runtime/.native-profile-v1";
 const PRERM: &str = "/var/lib/dpkg/info/kura-management-agent.prerm";
 const POSTRM: &str = "/var/lib/dpkg/info/kura-management-agent.postrm";
+mod approval;
 mod assets;
 mod business;
 mod core;
