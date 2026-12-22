@@ -204,5 +204,74 @@ class JavaBridgeArtifactTests(unittest.TestCase):
             build.java_bridge(path, build.sha(path))
 
 
+class RustPackageTests(unittest.TestCase):
+    def test_every_service_has_a_native_entrypoint(self):
+        for path in build.PACKAGING.glob('*.service'):
+            unit = path.read_text()
+            with self.subTest(path.name):
+                self.assertNotIn('python', unit.lower())
+                self.assertNotIn('.py', unit)
+        required = {
+            'kura-management-agent-v2.service': 'native check --publish-snapshot-validation-peer',
+            'kura-management-agent.service': 'legacy check',
+            'kura-management-agent-enrollment@.service': 'stage-relay',
+            'kura-management-enrollment-reader@.service': 'stage-reader',
+            'kura-management-package-updater@.service': 'packages',
+            'kura-management-nm-fence-reader@.service': 'fence-reader %n',
+            'kura-management-nm-fence@.service': 'legacy publish-nm-fence --operation-id %i',
+            'yofc-agent-bridge.service': 'auto-bridge',
+        }
+        for name, operation in required.items():
+            with self.subTest(name):
+                self.assertIn(build.ADMIN + ' ' + operation + '\n', (build.PACKAGING / name).read_text())
+
+    def test_reader_and_profile_pin_the_identical_executable(self):
+        digest = hashlib.sha256(b'compiled controller').hexdigest()
+        reader = build.enrollment_reader(digest)['files']
+        native = build.native_profile(digest)['files']
+        self.assertEqual(native[build.ADMIN], digest)
+        self.assertEqual(len(reader), 3)
+        self.assertEqual(len(native), 6)
+        self.assertEqual(reader, {path: native[path] for path in reader})
+        self.assertFalse(any(path.endswith('.py') for path in native))
+
+    def test_hook_contains_only_the_pinned_executable_and_canonical_metadata(self):
+        image = b'\x7fELF\x02\x01' + bytes(33)
+        digest = hashlib.sha256(image).hexdigest()
+        for profile in ('legacy-root-v1', 'native-nonroot-v1'):
+            for hook in ('preinst', 'postinst', 'prerm', 'postrm'):
+                blob = build.hook_bytes(image, script=hook, profile=profile, version='0.1.0-1',
+                                        loader='0'*64, pair={'sample':True}, expected=digest)
+                marker = b'YOFC-DEB-HOOK-v1\n'
+                self.assertTrue(blob.endswith(marker))
+                rest = blob[:-len(marker)]
+                size = int.from_bytes(rest[-4:], 'big')
+                self.assertEqual(rest[:-4-size], image)
+                encoded = rest[-4-size:-4]
+                data = json.loads(encoded)
+                self.assertEqual(data['adminSha256'], digest)
+                self.assertEqual(data['profile'], profile)
+                self.assertEqual(data['script'], hook)
+                self.assertEqual(encoded, (json.dumps(data, sort_keys=True, separators=(',', ':'))+'\n').encode())
+
+    def test_wrong_digest_and_oversized_receipt_are_rejected(self):
+        image = b'\x7fELF'
+        opts = dict(script='preinst', profile='native-nonroot-v1', version='1', loader='0'*64)
+        with self.assertRaises(RuntimeError):
+            build.hook_bytes(image, expected='0'*64, pair={}, **opts)
+        with self.assertRaises(RuntimeError):
+            build.hook_bytes(image, expected=hashlib.sha256(image).hexdigest(), pair={'bad':'X'*4096}, **opts)
+
+    def test_no_interpreted_admin_is_exported(self):
+        programs = {p.relative_to(build.ROOT).as_posix() for p in build.source_files() if p.suffix=='.py'}
+        self.assertEqual(programs, {'packaging/build.py','packaging/test_packaging.py'})
+        with tempfile.TemporaryDirectory() as d:
+            for role in ('native','legacy','gateway','pair'):
+                build.entry_point(Path(d), 'usr/bin/tool', role)
+                script = Path(d)/'usr/bin/tool'
+                self.assertEqual(script.stat().st_mode & 0o777, 0o755)
+                self.assertEqual(script.read_text(), '#!/bin/sh\nexec '+build.ADMIN+' '+role+' "$@"\n')
+
+
 if __name__ == '__main__':
     unittest.main()

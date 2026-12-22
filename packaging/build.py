@@ -501,7 +501,7 @@ Section: admin
 Priority: optional
 Maintainer: YOFC Kura maintainers
 Pre-Depends: libc6 (>= 2.39), libgcc-s1
-Depends: openssl, systemd, passwd, iproute2, util-linux{'' if native else ', netplan.io'}
+Depends: openssl, systemd, passwd, iproute2, util-linux, apt{', curl' if native else ', netplan.io'}
 {optional_dependencies}Description: Independent YOFC Rust gateway management agent
  Explicit registered mTLS identity and OS UID authorization. No automatic network takeover.
 ''')
