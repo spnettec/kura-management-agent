@@ -97,8 +97,14 @@ fn marker(root: &Path, operation: &str) -> Result<()> {
 
 async fn check_generation(file: &File, operation: &str) -> Result<()> {
     use std::os::fd::AsRawFd;
+    // Open the inspected descriptor on both supported test hosts. Reopening
+    // results.sqlite by name would allow a rename to select a different file.
+    #[cfg(target_os = "macos")]
+    let descriptors = "/dev/fd";
+    #[cfg(not(target_os = "macos"))]
+    let descriptors = "/proc/self/fd";
     let options = SqliteConnectOptions::new()
-        .filename(format!("/proc/self/fd/{}", file.as_raw_fd()))
+        .filename(format!("{descriptors}/{}", file.as_raw_fd()))
         .read_only(true)
         .immutable(true)
         .create_if_missing(false);
@@ -433,6 +439,15 @@ mod tests {
             root_overlay: None,
         };
         verify_at(&root, &proof).await?;
+        {
+            let opened = File::open(&db_path)?;
+            let retained = root.join("original.sqlite");
+            fs::rename(&db_path, &retained)?;
+            fs::write(&db_path, b"wrong generation")?;
+            check_generation(&opened, &proof.operation_id).await?;
+            assert!(verify_at(&root, &proof).await.is_err());
+            fs::rename(retained, &db_path)?;
+        }
         let original_key = fs::read(&key_path)?;
         fs::write(&key_path, [0u8; 32])?;
         assert!(verify_at(&root, &proof).await.is_err());
