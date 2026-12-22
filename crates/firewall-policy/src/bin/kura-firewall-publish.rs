@@ -6,6 +6,9 @@ mod admission;
 mod forwarding;
 #[path = "kura-firewall-publish/journal.rs"]
 mod journal;
+#[cfg(target_os = "linux")]
+#[path = "kura-firewall-publish/maintenance.rs"]
+mod maintenance;
 #[path = "kura-firewall-publish/root_identity.rs"]
 mod root_identity;
 #[path = "kura-firewall-publish/persistent_root.rs"]
@@ -155,6 +158,15 @@ fn snapshot(deadline: Instant) -> Result<(u32, RuleDump)> {
 }
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if let [flag, hook, action] = args.as_slice()
+        && flag == "--package-maintenance"
+    {
+        return maintenance::check(
+            hook.to_str().context("Invalid hook")?,
+            action.to_str().context("Invalid action")?,
+        );
+    }
     let readback = match args.as_slice() {
         [flag, family] if flag == "--read-family" => Some((family, None)),
         [flag, family, name] if flag == "--read-table" => {

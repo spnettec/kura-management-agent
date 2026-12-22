@@ -56,10 +56,18 @@ staged binding only when the actual current kernel-derived bytes match exactly;
 it never replaces incomplete, conflicting or foreign staged bytes. No success
 receipt for a firewall operation is created by this command.
 
-The self-contained Python package-maintenance gate independently recomputes the
-same kernel identity and Scope. It checks the marker even when no intents exist,
-and refuses incomplete/foreign bindings and pending operations without needing
-the installed worker. Thus removing the executable does not bypass the gate.
+The Linux worker accepts `--package-maintenance HOOK ACTION` from a
+self-contained copy staged by the package maintainer. The copy must survive
+removal of the installed payload. The read-only gate checks the original Root
+binding and settled publication history under the journal lock, even with no
+intents, and refuses a pending restore or sender. It does not initialize
+state or run an installed worker. A supported postinst abort reports
+`preserve` on pending operations. An invalid Root remains an error.
+
+Networking's separately pinned 0.1.18 source archive still contains its own
+historical helper. Do not silently replace that archive. A future paired
+Networking release needs to pin the new source, provide the standalone ELF
+through postrm and validate the hand-off before changing its maintainer.
 
 The worker never calls `open_by_handle_at` and needs no additional capability.
 Unsupported filesystems, missing filesystem IDs and handles exceeding 128 bytes
@@ -75,13 +83,20 @@ sets `authorizesMigration:false`. Observation cannot authorize an old ID on a
 different Root. Removing a marker cannot authorize v2 IDs under the different
 legacy Scope, and is not a supported recovery operation.
 
-Run `tests/root_domain_linux.py --worker /absolute/worker --test-parent
-/var/lib/NEW-test-directory` explicitly in an isolated, no-Kura ARM64 Linux
-fixture with Python 3, util-linux and strace. It retains all synthetic cases,
-uses private mount namespaces, and tests FD3 fences, unchanged legacy history,
-incomplete/conflicting bindings, actual rename EINTR, workerless remove/purge
-gates and object replacement without dispatching business operations. It is
-separate from the normal crate regressions and is not a real receipt test.
+Run the opt-in Rust regression only as root on a disposable Linux fixture
+with util-linux and strace, no installed Kura, and no existing firewall state.
+
+```sh
+KURA_FIREWALL_TEST_PARENT=/var/lib/NEW-test-directory \
+  cargo test --locked -p kura-firewall-policy --test root_domain_linux -- --ignored --nocapture
+```
+
+For a prebuilt test executable use the same parent and set
+`KURA_FIREWALL_TEST_WORKER` to an absolute path to the standalone native
+worker. Each case uses a private mount namespace. The test retains synthetic
+evidence for FD3 fences, unchanged legacy history, incomplete and conflicting
+bindings, rename EINTR, remove and purge gates, and object replacement.
+No business operation is dispatched.
 
 The earlier independent C/Rust observation proved that the tested OrbStack
 btrfs clone retained machine-id and inode numbers but had different kernel
