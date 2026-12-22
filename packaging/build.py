@@ -327,14 +327,42 @@ def bridge_files(reporter=None):
     return files
 
 
-def bridge_deb(binary, expected, architecture, version, destination, source_manifest):
+STANDALONE_ADMIN = '/usr/lib/yofc-agent-bridge/yofc-agent-admin'
+
+
+def standalone_service():
+    # Earlier paired gateways have neither the new host tool nor a Rust
+    # yofcgw wrapper. Never fall back to a predecessor's interpreter.
+    text = (PACKAGING / 'yofc-agent-bridge.service').read_text()
+    for before, after in (
+            (f'ExecStart={ADMIN} auto-bridge', f'ExecStart={STANDALONE_ADMIN} auto-bridge'),
+            ('ExecStartPost=-/usr/bin/yofcgw notify', f'ExecStartPost=-{STANDALONE_ADMIN} gateway notify')):
+        if text.splitlines().count(before) != 1:
+            raise RuntimeError('Review the standalone bridge service entry points')
+        text = text.replace(before + '\n', after + '\n')
+    return text.encode()
+
+
+def bridge_deb(binary, expected, architecture, version, destination, source_manifest, *,
+               admin_binary, admin_sha256):
+    if not admin_binary or not admin_sha256 or admin_sha256 == expected:
+        raise RuntimeError('Standalone bridge needs its own reviewed administrator')
+    verify_binary(admin_binary, admin_sha256, architecture, version)
     files = bridge_files(binary)
+    files[STANDALONE_ADMIN.lstrip('/')] = admin_binary
+    files['usr/lib/systemd/system/yofc-agent-bridge.service'] = standalone_service()
     files['usr/share/yofc-agent-bridge/source-manifest.json'] = source_manifest
     watch = 'yofc-agent-bridge.path yofc-agent-bridge.timer'
     observer = 'yofc-agent-bridge-observer.service'
     # Enabling the observer must not activate an intentionally stopped Agent,
     # or depend on an Agent waiting for its old grant to be retired.
     actions = {
+        'preinst': '''case "$1" in install|upgrade)
+    test -f /usr/share/kura-management-agent/package-v2 || {
+      echo 'Standalone bridge requires a native Agent' >&2
+      exit 1
+    }
+  esac''',
         'postinst': f'''systemctl daemon-reload
   systemctl enable --now {watch}
   systemctl enable {observer}
@@ -373,8 +401,11 @@ def companion_deb(binary, expected, architecture, version, destination, source_m
     for name, source in files.items():
         target = root / name
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, target)
-        target.chmod(0o755 if source == binary else 0o644)
+        if isinstance(source, bytes):
+            target.write_bytes(source)
+        else:
+            shutil.copyfile(source, target)
+        target.chmod(0o755 if source == binary or name == STANDALONE_ADMIN.lstrip('/') else 0o644)
     control = root / 'DEBIAN'
     control.mkdir()
     (control / 'control').write_text(f'''Package: kura-management-agent-{component}
@@ -383,7 +414,7 @@ Architecture: {architecture}
 Section: admin
 Priority: optional
 Maintainer: YOFC Kura maintainers
-Depends: kura-management-agent{f' (= {version})' if component == 'bridge' else ''}, systemd, libc6 (>= 2.36)
+Depends: kura-management-agent, systemd, libc6 (>= 2.39), libgcc-s1
 Description: {description}
 ''')
     for script, action in actions.items():
@@ -555,6 +586,9 @@ if __name__ == '__main__':
         companion.add_argument('--version', required=True)
         companion.add_argument('--destination', type=Path, required=True)
         companion.add_argument('--source-manifest', type=Path, required=True)
+        if component == 'bridge-deb':
+            companion.add_argument('--admin-binary', type=Path, required=True)
+            companion.add_argument('--admin-sha256', required=True)
     package = sub.add_parser('deb')
     package.add_argument('--binary', type=Path, required=True)
     package.add_argument('--admin-binary', type=Path, required=True)
@@ -581,7 +615,8 @@ if __name__ == '__main__':
         else:
             result = stage_release(args.protocol, args.protocol_release, args.destination)
     elif args.action == 'bridge-deb':
-        result = bridge_deb(args.binary, args.sha256, args.architecture, args.version, args.destination, args.source_manifest)
+        result = bridge_deb(args.binary, args.sha256, args.architecture, args.version, args.destination,
+                            args.source_manifest, admin_binary=args.admin_binary, admin_sha256=args.admin_sha256)
     elif args.action == 'logs-deb':
         result = logs_deb(args.binary, args.sha256, args.architecture, args.version, args.destination, args.source_manifest)
     elif args.action == 'nm-observer-deb':

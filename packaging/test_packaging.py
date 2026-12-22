@@ -225,6 +225,35 @@ class RustPackageTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertIn(build.ADMIN + ' ' + operation + '\n', (build.PACKAGING / name).read_text())
 
+    def test_standalone_bridge_is_self_contained_on_predecessors(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            admin = base / 'admin'
+            observer = base / 'observer'
+            manifest = base / 'manifest.json'
+            manifest.write_text('{}')
+            admin.write_bytes(b'controller fixture')
+            observer.write_bytes(b'observer fixture')
+            out = base / 'output'
+            with patch.object(build, 'verify_binary') as verify, patch.object(build, 'verify_source_manifest'), \
+                    patch.object(build.subprocess, 'run', side_effect=lambda argv, **_: Path(argv[-1]).touch()):
+                receipt = build.bridge_deb(observer, build.sha(observer), 'arm64', '1.2-3', out, manifest,
+                                           admin_binary=admin, admin_sha256=build.sha(admin))
+                self.assertEqual(verify.call_count, 2)
+                verify.assert_any_call(admin, build.sha(admin), 'arm64', '1.2-3')
+            root = out / 'root'
+            path = build.STANDALONE_ADMIN.lstrip('/')
+            self.assertEqual(build.sha(root / path), build.sha(admin))
+            self.assertEqual(receipt['files'][path], build.sha(admin))
+            self.assertEqual((root / path).stat().st_mode & 0o777, 0o755)
+            unit = (root / 'usr/lib/systemd/system/yofc-agent-bridge.service').read_text()
+            self.assertIn('ExecStart=/' + path + ' auto-bridge\n', unit)
+            self.assertIn('ExecStartPost=-/' + path + ' gateway notify\n', unit)
+            self.assertNotIn(build.ADMIN, unit)
+            self.assertNotIn('/usr/bin/yofcgw', unit)
+            self.assertIn('package-v2', (root / 'DEBIAN/preinst').read_text())
+            self.assertNotIn('kura-management-agent (=', (root / 'DEBIAN/control').read_text())
+
     def test_reader_and_profile_pin_the_identical_executable(self):
         digest = hashlib.sha256(b'compiled controller').hexdigest()
         reader = build.enrollment_reader(digest)['files']
