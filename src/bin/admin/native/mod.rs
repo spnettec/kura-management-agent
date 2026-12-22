@@ -37,6 +37,7 @@ mod core;
 mod enrollment;
 mod history;
 pub mod hook;
+mod loader;
 mod peer;
 mod profile;
 mod snapshot;

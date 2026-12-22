@@ -103,14 +103,11 @@ pub fn authority_core(desc: &Json, original: &Json, digest: &str, starting: bool
         if SOURCES.maybe(id(&ticket)?, "intent.json")?.as_ref() == Some(&ticket) {
             allowed.push(t["incoming"].clone());
             if has(&ticket, "installedCoreLoader") {
-                let (old, new) = transition::java(&ticket, true)?;
-                let version =
-                    host::dpkg("kura-core", "${Version}")?.context("no installed Core")?;
-                bridge = if ticket["installedCoreLoader"]["core"]["version"] == version {
-                    old.clone()
-                } else {
-                    new.clone()
-                };
+                let version = archive::installed("kura-core")?;
+                bridge = loader::verify(
+                    &ticket,
+                    ticket["installedCoreLoader"]["core"]["version"] != version,
+                )?;
             }
         }
     } else {

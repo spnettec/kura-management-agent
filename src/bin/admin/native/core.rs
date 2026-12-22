@@ -22,7 +22,7 @@ const KEY_SERVICE: &str = "/var/lib/kura-key-service";
 const CONFIGURE: &str = "/var/lib/kura-package-configure";
 const POSTINST: &str = "/var/lib/dpkg/info/kura-core.postinst";
 
-fn signed(bytes: &[u8], key: &[u8], domain: &[u8]) -> Result<Json> {
+pub(super) fn signed(bytes: &[u8], key: &[u8], domain: &[u8]) -> Result<Json> {
     use ring::hmac;
     let mut v = decode(bytes)?;
     let tag = v
@@ -64,7 +64,7 @@ fn head(records: &BTreeMap<String, Json>) -> Result<(&str, &str)> {
     assert_digest(record, "manifestSha256")?;
     Ok((head, field(record, "manifestSha256")?))
 }
-fn released() -> Result<(String, String)> {
+pub(super) fn released() -> Result<(String, String)> {
     let folder = Path::new(KEY_SERVICE).join("package-history");
     check_dir(&folder, 0, 0, 0o700)?;
     let mut records = BTreeMap::new();
