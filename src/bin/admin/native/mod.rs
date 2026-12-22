@@ -42,6 +42,7 @@ mod loader;
 mod peer;
 mod profile;
 mod publication;
+mod retained;
 mod snapshot;
 mod source;
 mod transition;

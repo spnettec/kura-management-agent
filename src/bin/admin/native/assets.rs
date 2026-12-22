@@ -52,6 +52,9 @@ pub fn empty_legacy() -> Result<()> {
     Ok(())
 }
 fn maximum(path: &str, business: bool) -> u64 {
+    if Path::new(path).starts_with(SOURCES.dir) && path.ends_with(".prerm") {
+        return archive::MAX_HOOK as u64;
+    }
     if business {
         if path == DB || path == format!("{DB}-wal") {
             return state::LIMIT;
