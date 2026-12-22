@@ -32,6 +32,7 @@ mod archive;
 mod assets;
 pub mod bridge;
 mod business;
+mod candidate;
 mod core;
 mod enrollment;
 mod history;
