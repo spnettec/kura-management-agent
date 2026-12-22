@@ -376,12 +376,6 @@ pub fn main(args: &[String]) -> Result<()> {
         "notify" if args.len() == 1 => return notify(),
         "logout" | "unregister" if args.len() == 1 => {}
         "start" => {}
-        "--help" | "-h" => {
-            println!(
-                "yofcgw start [--auth-key-stdin | --auth-key=KEY] | status | logout | unregister | notify"
-            );
-            return Ok(());
-        }
         _ => bail!(
             "usage: sudo yofcgw start [--auth-key-stdin | --auth-key=KEY] | status | logout | unregister | notify"
         ),

@@ -207,12 +207,6 @@ pub fn main(args: &[String]) -> Result<()> {
     let (action, rest) = args
         .split_first()
         .context("native setup operation required")?;
-    if matches!(action.as_str(), "-h" | "--help") && rest.is_empty() {
-        println!(
-            "kura-agent-setup <operation> [options]\n  initialize | status --request-id UUID\n  check | inspect | inspect-maintenance | initialization-id\n  authorize-kura-peer | authorize-enrollment-reader --request-id UUID\n  prepare-source-update --initialization-id UUID --request-id UUID --package FILE --sha256 HASH\n  snapshot-inventory | validate-snapshot | stage-recovery-input\nSee the Agent maintenance guide for the scope of each operation."
-        );
-        return Ok(());
-    }
     let _held = setup_lock()?;
     match action.as_str() {
         "initialization-id" if rest.is_empty() => {

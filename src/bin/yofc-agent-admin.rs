@@ -8,6 +8,8 @@ mod gateway;
 #[cfg(any(target_os = "linux", test))]
 #[path = "admin/grant.rs"]
 mod grant;
+#[path = "admin/help.rs"]
+mod help;
 #[cfg(target_os = "linux")]
 #[path = "admin/host.rs"]
 mod host;
@@ -61,6 +63,9 @@ fn dispatch(args: &[String]) -> Result<()> {
         unsafe { libc::geteuid() } == 0,
         "local administrator required"
     );
+    if help::show(action, rest)? {
+        return Ok(());
+    }
     match action.as_str() {
         #[cfg(target_os = "linux")]
         "stage-relay" if rest.is_empty() => return rights::serve(true),

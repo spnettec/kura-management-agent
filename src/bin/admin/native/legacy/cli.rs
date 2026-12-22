@@ -193,12 +193,6 @@ pub fn main(args: &[String]) -> Result<()> {
     let (action, rest) = args
         .split_first()
         .context("legacy setup operation required")?;
-    if matches!(action.as_str(), "-h" | "--help") && rest.is_empty() {
-        println!(
-            "kura-agent-setup <operation> [options]\n  init-local | check | activate\n  import-identity | import-bundle | create-certificate-request | activate-pending-certificate\n  rotate-client-certificate | rotate-bundle | transfer-identity\n  authorize-kura | grant-kura-enrollment | configure-system-control\n  grant-network-writer | handover-network-writer"
-        );
-        return Ok(());
-    }
     let activate_reader = {
         let held = lock(SETUP_LOCK, true)?;
         ensure!(held.metadata()?.mode() & 0o077 == 0, "unsafe setup lock");
