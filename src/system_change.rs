@@ -41,17 +41,33 @@ impl Guard {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)?;
-        use std::os::unix::fs::MetadataExt;
-        let m = file.metadata()?;
+        let validate = |m: Metadata| -> Result<()> {
+            ensure!(
+                m.is_file() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0,
+                "FORBIDDEN: unsafe Core boot maintenance lock"
+            );
+            Ok(())
+        };
+        validate(file.metadata()?)?;
+        let guard = Self::initial_writer(file, path, "CONFLICT: Core boot maintenance is executing")?;
+        validate(guard.file.metadata()?)?;
+        Ok(guard)
+    }
+
+    // A concurrent fork can hold a CLOEXEC copy until exec, even after the
+    // initiating thread has dropped its guard. Wait only for this first flock.
+    // No transaction has been admitted yet. Never unlock another descriptor,
+    // retry an operation, or extend an explicit caller-supplied timeout.
+    fn initial_writer(file: File, path: &Path, busy: &'static str) -> Result<Self> {
+        let guard = Self::wait_lock(file, libc::LOCK_EX, std::time::Duration::from_millis(25))
+            .context(busy)?;
+        let held = guard.file.metadata()?;
+        let named = std::fs::symlink_metadata(path).context("CONFLICT: maintenance lock disappeared")?;
         ensure!(
-            m.is_file() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0,
-            "FORBIDDEN: unsafe Core boot maintenance lock"
+            named.is_file() && (held.dev(), held.ino()) == (named.dev(), named.ino()),
+            "CONFLICT: maintenance lock replaced"
         );
-        ensure!(
-            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-            "CONFLICT: Core boot maintenance is executing"
-        );
-        Ok(Self { file })
+        Ok(guard)
     }
     pub fn acquire(root: &Path, caller: Subsystem) -> Result<Self> {
         let guard = Self::observe(root)?;
@@ -199,12 +215,11 @@ impl Guard {
     /// Serialize a coherent observation without admitting a system write. This
     /// intentionally works while retained journals require recovery.
     pub(crate) fn observe(root: &Path) -> Result<Self> {
-        let file = Self::open(root)?;
-        ensure!(
-            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
-            "CONFLICT: another system change is executing"
-        );
-        Ok(Self { file })
+        let guard = Self::initial_writer(
+            Self::open(root)?, &root.join("system-change.lock"), "CONFLICT: another system change is executing",
+        )?;
+        Self::validate_file(&guard.file.metadata()?)?;
+        Ok(guard)
     }
     /// Wait for a coherent original-outcome query that can settle already-issued evidence.
     pub(crate) fn observe_exclusive_for(root: &Path, timeout: std::time::Duration) -> Result<Self> {
@@ -372,6 +387,36 @@ impl Guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_lived_descriptor_copies_never_bypass_writer_exclusion() {
+        use std::{thread, time::Duration};
+        let root = std::env::temp_dir().join(format!("system-spawn-{}", uuid::Uuid::new_v4()));
+        let writer = Guard::observe(&root).unwrap();
+        let inherited = writer.file.try_clone().unwrap();
+        drop(writer);
+        assert!(Guard::observe_exclusive_for(&root, Duration::ZERO).is_err());
+        let child = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(2));
+            drop(inherited);
+        });
+        let next = Guard::observe(&root).unwrap();
+        child.join().unwrap();
+        assert!(Guard::observe_existing_shared(&root).is_err());
+        drop(next);
+
+        let core = root.join("core.lock");
+        let active = Guard::native_boot_lock(&core).unwrap();
+        assert!(Guard::native_boot_lock(&core).is_err());
+        drop(active);
+        let stale = Guard::open_existing(&root).unwrap();
+        let path = root.join("system-change.lock");
+        std::fs::rename(&path, root.join("old")).unwrap();
+        let replacement = Guard::observe(&root).unwrap();
+        assert!(Guard::initial_writer(stale, &path, "busy").is_err());
+        drop(replacement);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn original_lock_proof_rejects_shared_and_replaced_files() {
