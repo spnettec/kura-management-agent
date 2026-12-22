@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: EPL-2.0
 //! Debian maintainer policy for existing legacy-root installations.
 use super::*;
-const LOGS: &str = "/var/log/kura-management-agent";
+// Both services log to journald. Ubuntu delegates /var/log to the
+// syslog group. Do not treat it as a trusted settings parent, create a
+// privileged directory there, or recursively erase historical log files.
 const MARKER: &[u8] = b"kura-management-agent-v1\n";
 fn preflight() -> Result<()> {
     let known = (exists(host::MARKER_V1)? && raw(host::MARKER_V1, 0o644)? == MARKER)
@@ -10,7 +12,7 @@ fn preflight() -> Result<()> {
         "/etc/systemd/system/kura-management-agent.service",
         host::MARKER_V2,
     ])?;
-    for name in [DIR, DATA, LOGS, DAEMON] {
+    for name in [DIR, DATA, DAEMON] {
         if exists(name)? && !known {
             ensure!(
                 fs::symlink_metadata(name)?.is_dir() && names(name)?.is_empty(),
@@ -68,7 +70,7 @@ fn purge() -> Result<()> {
         }
     }
     let dropins = auth::dropins()?;
-    let dirs = [DIR, DATA, LOGS];
+    let dirs = [DIR, DATA];
     for dir in dirs {
         host::parents(dir)?;
         if exists(dir)? {
@@ -120,7 +122,7 @@ fn reader(remove: bool) -> Result<()> {
 fn configure() -> Result<()> {
     preflight()?;
     profile::ensure_group(host::GROUP)?;
-    for dir in [DIR, DATA, LOGS] {
+    for dir in [DIR, DATA] {
         host::parents(dir)?;
         if exists(dir)? {
             evidence::protected_dir(Path::new(dir))?;
