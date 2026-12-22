@@ -356,7 +356,7 @@ pub fn authorize(name: &str) -> Result<()> {
 pub fn offline(map: &Settings) -> Result<()> {
     ensure!(
         map.get("AGENT_REMOTE_ENABLED").is_none_or(|v| v == "0")
-            && (!exists(DECISION)? || record(DECISION)?["enabled"] == false),
+            && (!exists(DECISION)? || decode(state_bytes(DECISION, 4096)?)?["enabled"] == false),
         "disable the remote channel first"
     );
     Ok(())

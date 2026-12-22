@@ -211,7 +211,7 @@ fn remote(map: &Settings, bound: bool, required: bool) -> Result<()> {
         );
     }
     if exists(DECISION)? {
-        let d = decode(raw_bounded(DECISION, 4096)?)?;
+        let d = decode(state_bytes(DECISION, 4096)?)?;
         keys(&d, &["version", "revision", "actor", "enabled"])?;
         uuid(field(&d, "revision")?)?;
         ensure!(
@@ -288,4 +288,16 @@ mod tests {
 mod auth;
 mod credentials;
 mod evidence;
+mod imports;
 mod writer;
+fn state_bytes(path: impl AsRef<Path>, limit: usize) -> Result<Vec<u8>> {
+    let group = fs::symlink_metadata(DATA)?.gid();
+    host::parents(&path)?;
+    read_stable(path, limit, |m| {
+        ensure!(
+            m.uid() == 0 && (m.gid() == 0 || m.gid() == group) && m.mode() & 0o7777 == 0o600,
+            "unsafe retained Agent record"
+        );
+        Ok(())
+    })
+}
