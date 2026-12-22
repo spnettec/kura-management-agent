@@ -347,16 +347,29 @@ fn logout() -> Result<()> {
     println!("Unregistered. Remote management disconnected.");
     Ok(())
 }
+// A caller can consume just the gateway ID and close its pipe. Do not
+// panic in the privileged process on that normal read-only CLI path.
+fn status_line(out: &mut impl Write, value: impl std::fmt::Display) -> Result<()> {
+    match writeln!(out, "{value}") {
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => Ok(result?),
+    }
+}
+
 pub fn main(args: &[String]) -> Result<()> {
     let action = args.first().map(String::as_str).unwrap_or_default();
     match action {
         "status" if args.len() == 1 => {
+            let mut out = std::io::stdout();
             if exists(PAIR)? {
                 let v = decode(root_bytes(Path::new(PAIR).join("pair.json"), 0o644, 65536)?)?;
-                println!("Gateway ID: {}", field(&v, "gateway")?);
-                println!("{}", pair::status()?);
+                status_line(
+                    &mut out,
+                    format_args!("Gateway ID: {}", field(&v, "gateway")?),
+                )?;
+                status_line(&mut out, pair::status()?)?;
             } else {
-                println!("Not registered. Run sudo yofcgw start");
+                status_line(&mut out, "Not registered. Run sudo yofcgw start")?;
             }
             return Ok(());
         }
@@ -400,6 +413,16 @@ mod tests {
             URL_SAFE_NO_PAD.encode(format!("{origin}\n{pin}"))
         )
     }
+    #[test]
+    fn closing_a_status_pipe_is_not_an_admin_failure() {
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        drop(reader);
+        status_line(&mut writer, "unread detail").unwrap();
+        let mut buf = Vec::new();
+        status_line(&mut buf, "Gateway ID: sample").unwrap();
+        assert_eq!(buf, b"Gateway ID: sample\n");
+    }
+
     #[test]
     fn pinned_origin_only() {
         let origin = "https://192.0.2.50:18443";
