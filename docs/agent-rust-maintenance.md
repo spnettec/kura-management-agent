@@ -31,6 +31,8 @@ systemctl is-enabled yofc-agent-bridge.path yofc-agent-bridge.timer yofc-agent-b
 
 ## 排障和维护边界
 
+`sudo yofcgw --help`、`sudo kura-agent-pair --help` 和 `sudo kura-agent-setup --help` 分别列出注册、手工配对和当前安装模式支持的操作。在命令后加 `--help` 可检查参数，例如 `sudo kura-agent-setup prepare-source-update --help`。帮助请求不获取维护锁、不读取密钥、不启动服务。
+
 - 使用 `sudo kura-agent-setup initialization-id` 查询原生 Agent 的初始化 ID。它与中心分配的网关 ID、每次升级的请求 ID 各自独立。
 - 查看服务日志可执行 `sudo journalctl -u kura-management-agent-v2.service -u yofc-agent-bridge.service -n 60 --no-pager`。已绑定的网关可用 `sudo /usr/lib/kura-management-agent/yofc-agent-admin auto-bridge --check` 只检查桥接。不要在排障时直接调用 dpkg 维护钩子。
 - 包升级、桥接授权、CSR 和网络授权分别判定。收到 `UNKNOWN` 时，用原请求查原网关。没有原始回执就保留未决状态。改绑中心无法替代原网关的维护凭据。
@@ -74,5 +76,10 @@ cargo test --locked --bin yofc-management-agent \
   ordinary_cancel_original_command_resolves_once_and_survives_later_prepare_history
 cargo test --locked --bin yofc-agent-admin original_recovery_producer -- --ignored
 ```
+
+跨用户文件描述符测试要写入固定系统路径，仅在空白、可销毁的 Linux 容器里运行。先在同一编译配置下构建 `cargo build --locked --bin yofc-agent-admin`。两项测试都需要 root、`setpriv` 和独立的 /run、/etc、/usr、/var 目录。不要挂载宿主机的这些目录。分别在独立容器运行以下命令。
+
+- `cargo test --locked --bin yofc-management-agent cross_uid_native_store_uses_readonly_publisher -- --ignored` 需要测试容器的能力边界包含 `NET_ADMIN`，以验证经过权限收缩的旧版调用方。该测试不需要外网。
+- `KURA_NATIVE_PROFILE_DISPOSABLE=1 cargo test --locked --bin yofc-management-agent dedicated_native_store_receives_the_root_relay -- --ignored` 验证专用账号通过本地中继获取只读描述符。该测试不要求增加 `NET_ADMIN`。
 
 原 Python 测试的大量用例通过替换模块内部函数工作。旧版测试可从迁移前的 Git 历史独立复核。新版 Rust 单元测试、实际 deb 检查和上机操作的覆盖范围应分别记录，不按测试数量换算通过率。
