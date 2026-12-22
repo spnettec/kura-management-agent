@@ -5,8 +5,10 @@
 mod common;
 #[path = "admin/gateway.rs"]
 mod gateway;
+#[cfg(any(target_os = "linux", test))]
 #[path = "admin/grant.rs"]
 mod grant;
+#[cfg(target_os = "linux")]
 #[path = "admin/host.rs"]
 mod host;
 #[cfg(target_os = "linux")]

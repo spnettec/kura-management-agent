@@ -127,10 +127,10 @@ pub fn publish(ticket: &Json, desc: &Json) -> Result<Json> {
     if current != ptr {
         replace_inner(Path::new(SOURCES.current), &encode(&ptr)?, 0o600, companion)?;
     }
-    if let Some(incoming) = ticket.get("peerTransition").map(|v| &v["incoming"]) {
-        if public(PEER)? != *incoming {
-            replace_inner(Path::new(PEER), &encode(incoming)?, 0o644, companion)?;
-        }
+    if let Some(incoming) = ticket.get("peerTransition").map(|v| &v["incoming"])
+        && public(PEER)? != *incoming
+    {
+        replace_inner(Path::new(PEER), &encode(incoming)?, 0o644, companion)?;
     }
     if let Some(v) = ticket.get("materialTransition") {
         let public = &v["incoming"];

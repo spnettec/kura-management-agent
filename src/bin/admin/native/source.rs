@@ -280,12 +280,14 @@ fn snapshot(ticket: &Json, publishing: bool, loader: bool) -> Result<Json> {
     let paired = has(ticket, "peerTransition");
     let material = has(ticket, "materialTransition");
     ensure!(
-        (!enrolled || paired && material)
-            && (!material || paired)
-            && (!online || !material)
-            && !has(ticket, "companionTransition"),
-        "inconsistent maintenance scope"
+        !has(ticket, "companionTransition"),
+        "unexpected companion transition"
     );
+    if material {
+        ensure!(paired && !online, "invalid staged material authority");
+    } else {
+        ensure!(!enrolled, "enrolled gateway lacks a material transition");
+    }
     ensure!(
         approval::has_material()? == material,
         "unexpected material authority"

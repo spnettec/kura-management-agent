@@ -21,14 +21,19 @@ pub(super) use uuid::Uuid;
 
 pub const UNIT: &str = "kura-management-agent-v2.service";
 pub const AGENT: &str = "kura-management-agent";
+#[cfg(target_os = "linux")]
 pub const CORE: &str = "kura.service";
 pub const PAIR: &str = "/etc/yofc-agent-pair";
 pub const CONFIG: &str = "/etc/yofc-gateway";
 pub const ADMIN: &str = "/var/lib/kura-management-agent-admin";
 pub const STATE: &str = "/var/lib/kura-management-agent-runtime";
+#[cfg(target_os = "linux")]
 pub const PUBLIC: &str = "/etc/kura-management-runtime";
+#[cfg(target_os = "linux")]
 pub const ETC: &str = "/etc/kura-management-agent-runtime";
+#[cfg(target_os = "linux")]
 pub const SHARE: &str = "/usr/share/kura-management-agent";
+#[cfg(target_os = "linux")]
 pub const DAEMON: &str = "/usr/bin/yofc-management-agent";
 pub const TOOL: &str = "/usr/lib/kura-management-agent/yofc-agent-admin";
 pub const SETUP_LOCK: &str = "/run/lock/kura-management-agent-setup.lock";
@@ -65,6 +70,7 @@ pub fn field<'a>(v: &'a Json, name: &str) -> Result<&'a str> {
         .filter(|s| !s.is_empty())
         .with_context(|| format!("required field {name}"))
 }
+#[cfg(any(target_os = "linux", test))]
 pub fn keys(v: &Json, fields: &[&str]) -> Result<()> {
     ensure!(
         v.as_object()
@@ -355,6 +361,7 @@ pub fn user_opt(name: &str) -> Result<Option<(u32, u32)>> {
 pub fn user(name: &str) -> Result<(u32, u32)> {
     user_opt(name)?.with_context(|| format!("missing account {name}"))
 }
+#[cfg(target_os = "linux")]
 pub fn group_opt(name: &str) -> Result<Option<u32>> {
     let name = std::ffi::CString::new(name)?;
     let mut buf = vec![0u8; 65536];
@@ -378,6 +385,7 @@ pub fn group_opt(name: &str) -> Result<Option<u32>> {
     }
     Ok(Some(unsafe { entry.assume_init() }.gr_gid))
 }
+#[cfg(target_os = "linux")]
 pub fn group(name: &str) -> Result<u32> {
     group_opt(name)?.with_context(|| format!("missing group {name}"))
 }

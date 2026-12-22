@@ -69,7 +69,7 @@ pub(crate) fn receive_bytes(
                 && length >= base
             {
                 let count = (length - base) / std::mem::size_of::<libc::c_int>();
-                unexpected |= (length - base) % std::mem::size_of::<libc::c_int>() != 0;
+                unexpected |= !(length - base).is_multiple_of(std::mem::size_of::<libc::c_int>());
                 for index in 0..count {
                     let raw = std::ptr::read_unaligned(
                         libc::CMSG_DATA(header).cast::<libc::c_int>().add(index),

@@ -1,6 +1,6 @@
 //! Native, explicitly granted staged-identity descriptors. Never a Core key reader.
 use super::Secret;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, bail};
 
 pub(crate) const SOCKET: &str = "/run/kura-management-enrollment-reader.sock";
 pub(crate) const SOURCE: &str = "/opt/eclipse/kura/data/management-enrollment";

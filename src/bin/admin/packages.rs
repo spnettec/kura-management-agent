@@ -571,7 +571,7 @@ fn agent_upgrade(req: &Json) -> Result<Json> {
 }
 fn handle(s: &UnixStream) -> Result<Json> {
     let uid = rights::peer(s)?.uid;
-    if uid != 0 && !user_opt(AGENT)?.is_some_and(|(agent, _)| agent == uid) {
+    if uid != 0 && user_opt(AGENT)?.is_none_or(|(agent, _)| agent != uid) {
         return Ok(error("FORBIDDEN"));
     }
     let mut raw = vec![];

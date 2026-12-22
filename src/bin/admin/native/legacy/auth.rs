@@ -300,30 +300,6 @@ pub fn generation() -> Result<()> {
     check(false)?;
     Ok(())
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn exact_vendor_user_required() {
-        verify_service("[Service]\nUser=kurad", "kurad").unwrap();
-        for s in [
-            "User=kurad",
-            "[Unit]\nUser=kurad",
-            "[Service]\nUser=kurad\nUser=root",
-        ] {
-            assert!(verify_service(s, "kurad").is_err());
-        }
-        assert!(service("root").is_err());
-    }
-    #[test]
-    fn authorization_operator_has_a_byte_limit() {
-        actor("网关管理员").unwrap();
-        for s in ["a\nb", "\u{200b}", "\u{3000}", "", &"管".repeat(43)] {
-            assert!(actor(s).is_err());
-        }
-    }
-}
-
 pub fn authorize(name: &str) -> Result<()> {
     host::stopped(SERVICE)?;
     let mut map = settings()?;
@@ -477,4 +453,28 @@ pub fn configure(request: &Path, remote: bool, name: &str) -> Result<()> {
     remove(CONTROL)?;
     check(true)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_vendor_user_required() {
+        verify_service("[Service]\nUser=kurad", "kurad").unwrap();
+        for s in [
+            "User=kurad",
+            "[Unit]\nUser=kurad",
+            "[Service]\nUser=kurad\nUser=root",
+        ] {
+            assert!(verify_service(s, "kurad").is_err());
+        }
+        assert!(service("root").is_err());
+    }
+    #[test]
+    fn authorization_operator_has_a_byte_limit() {
+        actor("网关管理员").unwrap();
+        for s in ["a\nb", "\u{200b}", "\u{3000}", "", &"管".repeat(43)] {
+            assert!(actor(s).is_err());
+        }
+    }
 }

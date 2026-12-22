@@ -218,7 +218,7 @@ fn original_digest(t: &Json) -> Result<&str> {
         proof[0] == 0o755 && proof[1].as_str().is_some_and(digest),
         "invalid original postrm"
     );
-    Ok(proof[1].as_str().context("missing postrm hash")?)
+    proof[1].as_str().context("missing postrm hash")
 }
 fn recovered(t: &Json, pair: &Json) -> Result<Json> {
     let op = id(t)?;

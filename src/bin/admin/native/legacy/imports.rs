@@ -255,26 +255,6 @@ pub fn review(csr: bool) -> Result<Json> {
         json!({"scope":current,(if csr{"csrSha256"}else{"bundle"}):proof,"remoteEnabled":remote,"transactionsSettled":ready,"executions":executions}),
     )
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn resumed_import_uses_original_setting_order() {
-        let map = identity("https://example.test", "gw-1", "1").unwrap();
-        let data = target(b"# original\nZ=last\nA=first\n", &map).unwrap();
-        assert!(data.starts_with(b"Z=last\nA=first\nAGENT_CONSOLE_ENDPOINT=https://example.test\nAGENT_GATEWAY_ID=gw-1\n"));
-        assert!(target(&data, &map).is_err());
-    }
-    #[test]
-    fn scope_matches_legacy_json_whitespace() {
-        let v = json!({"machine":"abc","remoteDecision":null,"directories":[[1,2],[3,4]]});
-        assert_eq!(
-            historical_scope(&v).unwrap(),
-            sha(br#"{"directories": [[1, 2], [3, 4]], "machine": "abc", "remoteDecision": null}"#)
-        );
-    }
-}
-
 fn already(
     map: &Settings,
     requested: &Settings,
@@ -456,4 +436,24 @@ pub fn activate(
     }
     println!("Activated locally generated identity for {}", request.id);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn resumed_import_uses_original_setting_order() {
+        let map = identity("https://example.test", "gw-1", "1").unwrap();
+        let data = target(b"# original\nZ=last\nA=first\n", &map).unwrap();
+        assert!(data.starts_with(b"Z=last\nA=first\nAGENT_CONSOLE_ENDPOINT=https://example.test\nAGENT_GATEWAY_ID=gw-1\n"));
+        assert!(target(&data, &map).is_err());
+    }
+    #[test]
+    fn scope_matches_legacy_json_whitespace() {
+        let v = json!({"machine":"abc","remoteDecision":null,"directories":[[1,2],[3,4]]});
+        assert_eq!(
+            historical_scope(&v).unwrap(),
+            sha(br#"{"directories": [[1, 2], [3, 4]], "machine": "abc", "remoteDecision": null}"#)
+        );
+    }
 }

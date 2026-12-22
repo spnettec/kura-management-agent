@@ -1,5 +1,6 @@
 use super::wire::receive_bytes;
 use super::*;
+use anyhow::ensure;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
