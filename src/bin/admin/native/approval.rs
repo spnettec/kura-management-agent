@@ -382,6 +382,7 @@ pub fn check(starting: bool) -> Result<Json> {
             == profile::parse_env(&expected)?,
         "unreviewed native environment"
     );
+    transport::check(&desc, starting)?;
     material(&desc, local.as_ref())?;
     if host::systemd() {
         let info = host::properties(UNIT, "LoadState,FragmentPath,DropInPaths,User,Group")?;
