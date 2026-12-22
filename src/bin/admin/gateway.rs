@@ -354,7 +354,7 @@ pub fn main(args: &[String]) -> Result<()> {
             if exists(PAIR)? {
                 let v = decode(root_bytes(Path::new(PAIR).join("pair.json"), 0o644, 65536)?)?;
                 println!("Gateway ID: {}", field(&v, "gateway")?);
-                println!("{}", pair::rpc("remote.status", json!({}))?);
+                println!("{}", pair::status()?);
             } else {
                 println!("Not registered. Run sudo yofcgw start");
             }

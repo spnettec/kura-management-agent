@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: EPL-2.0
 //! Manual and online enrollments share this staging and verification path.
 use super::{common::*, tls};
-use std::os::unix::fs::FileTypeExt;
 use zeroize::Zeroizing;
 pub const MANUAL: &str = "/var/lib/kura-management-agent-admin/agent-csr";
 
@@ -109,14 +108,43 @@ pub fn rpc(method: &str, params: Json) -> Result<Json> {
         .cloned()
         .context("local Agent request failed")
 }
-pub fn local_status() -> Result<Json> {
-    for _ in 0..30 {
-        if fs::symlink_metadata(SOCK).is_ok_and(|s| s.file_type().is_socket()) {
-            break;
+fn wait_for_status(
+    mut fetch: impl FnMut() -> Result<Json>,
+    delay: Duration,
+    attempts: usize,
+) -> Result<Json> {
+    for _ in 1..attempts {
+        match fetch() {
+            Err(e)
+                if e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                    matches!(
+                        io.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    )
+                }) =>
+            {
+                std::thread::sleep(delay)
+            }
+            result => return result,
         }
-        std::thread::sleep(Duration::from_millis(500));
     }
-    rpc("remote.status", json!({}))
+    fetch()
+}
+pub fn local_status() -> Result<Json> {
+    // Type=simple can be active before bind(). Retry only the read-only status,
+    // never registration, enabling, or any other mutating request.
+    wait_for_status(
+        || rpc("remote.status", json!({})),
+        Duration::from_millis(250),
+        61,
+    )
+}
+pub fn status() -> Result<Json> {
+    wait_for_status(
+        || rpc("remote.status", json!({})),
+        Duration::from_millis(100),
+        21,
+    )
 }
 pub fn enable() -> Result<()> {
     ensure!(exists(PAIR)?, "No pair to enable");
@@ -228,7 +256,7 @@ pub fn main(args: &[String]) -> Result<()> {
         .context("Expected request, bind, enable or status")?
         .as_str();
     if action == "status" && args.len() == 1 {
-        println!("{}", rpc("remote.status", json!({}))?);
+        println!("{}", status()?);
         return Ok(());
     }
     let _guard = lock(JOIN_LOCK, false)?;
@@ -244,6 +272,42 @@ pub fn main(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wait_only_for_absent_or_not_listening_socket() {
+        let mut calls = 0;
+        let result = wait_for_status(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    return Err(std::io::Error::from(if calls == 1 {
+                        std::io::ErrorKind::NotFound
+                    } else {
+                        std::io::ErrorKind::ConnectionRefused
+                    })
+                    .into());
+                }
+                Ok(json!("ready"))
+            },
+            Duration::ZERO,
+            3,
+        )
+        .unwrap();
+        assert_eq!(result, "ready");
+        assert_eq!(calls, 3);
+        let mut denied = 0;
+        assert!(
+            wait_for_status(
+                || {
+                    denied += 1;
+                    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
+                },
+                Duration::ZERO,
+                3
+            )
+            .is_err()
+        );
+        assert_eq!(denied, 1);
+    }
     #[test]
     fn ids_keep_subject_and_paths_unambiguous() {
         for s in [
