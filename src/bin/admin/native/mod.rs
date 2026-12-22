@@ -30,6 +30,7 @@ const POSTRM: &str = "/var/lib/dpkg/info/kura-management-agent.postrm";
 mod assets;
 mod business;
 mod core;
+mod enrollment;
 mod history;
 mod profile;
 mod snapshot;
