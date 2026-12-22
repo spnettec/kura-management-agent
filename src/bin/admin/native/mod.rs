@@ -46,5 +46,6 @@ mod removal;
 mod retained;
 mod snapshot;
 mod source;
+mod successor;
 mod transition;
 mod transport;
