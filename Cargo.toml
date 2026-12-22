@@ -33,6 +33,7 @@ serde = { version = "1", features = ["derive"] }
 serde_yaml_ng = "=0.10.0"
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite"] }
+libsqlite3-sys = "0.30"
 uuid = { version = "1", features = ["v4"] }
 base64 = "0.22"
 libc = "0.2"

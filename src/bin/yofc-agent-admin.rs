@@ -10,6 +10,9 @@ mod grant;
 #[path = "admin/host.rs"]
 mod host;
 #[cfg(target_os = "linux")]
+#[path = "admin/native/mod.rs"]
+mod native;
+#[cfg(target_os = "linux")]
 #[path = "admin/nm.rs"]
 mod nm;
 #[cfg(target_os = "linux")]

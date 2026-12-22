@@ -2048,6 +2048,7 @@ dependencies = [
  "hyper-util",
  "kura-firewall-policy",
  "libc",
+ "libsqlite3-sys",
  "prost",
  "rand_core",
  "regex",
