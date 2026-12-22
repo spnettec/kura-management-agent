@@ -54,3 +54,5 @@ mod successor;
 mod transition;
 mod transport;
 pub use legacy::cli as legacy_cli;
+#[cfg(test)]
+mod release_tests;
