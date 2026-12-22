@@ -44,6 +44,10 @@ fn main() -> std::process::ExitCode {
 }
 
 fn dispatch(args: &[String]) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if let Some(meta) = native::hook::running()? {
+        return native::lifecycle::dispatch(&meta, args);
+    }
     let Some((action, rest)) = args.split_first() else {
         bail!("operation required")
     };
