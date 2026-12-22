@@ -3,7 +3,7 @@ use super::*;
 use crate::nm::handover::initialization::{BootImage, PublishedBaseline, imported_boot_source};
 use std::time::{Duration, Instant};
 
-const SOURCE: &str = "/opt/eclipse/kura/libexec/addons/networking/kura_firewall_boot.py";
+mod source;
 
 #[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -124,59 +124,6 @@ pub(super) fn original(root: &Path) -> Result<Value> {
     Ok(json!({"state":"NO_RECORD"}))
 }
 
-fn source() -> Result<PublishedBaseline> {
-    let path = fs::canonicalize(SOURCE)?;
-    ensure!(
-        path.starts_with("/opt/eclipse")
-            && path.ends_with("libexec/addons/networking/kura_firewall_boot.py"),
-        "FORBIDDEN: installed Networking publisher path"
-    );
-    for parent in path.ancestors().skip(1) {
-        directory(parent, false)?;
-    }
-    let metadata = fs::symlink_metadata(&path)?;
-    ensure!(
-        metadata.is_file()
-            && metadata.nlink() == 1
-            && metadata.uid() == 0
-            && metadata.mode() & 0o7022 == 0,
-        "FORBIDDEN: unsafe installed Networking publisher"
-    );
-    let output = crate::process::run_isolated(
-        Path::new("/usr/bin/python3"),
-        &[
-            "-I",
-            "-B",
-            path.to_str()
-                .context("Networking publisher path encoding")?,
-            "shared-model",
-        ],
-        Duration::from_secs(40),
-    )?;
-    ensure!(
-        output.status.success(),
-        "CONFLICT: original Networking publication unavailable ({})",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    let current = fs::symlink_metadata(&path)?;
-    ensure!(
-        fs::canonicalize(SOURCE)? == path
-            && (
-                current.dev(),
-                current.ino(),
-                current.ctime(),
-                current.ctime_nsec()
-            ) == (
-                metadata.dev(),
-                metadata.ino(),
-                metadata.ctime(),
-                metadata.ctime_nsec()
-            ),
-        "CONFLICT: installed Networking publisher changed"
-    );
-    Ok(serde_json::from_slice(&output.stdout)?)
-}
-
 pub(super) fn publish_baseline(root: &Path, guard: &Guard) -> Result<Value> {
     let (owner, image) = imported_boot_source(root)?;
     let (boot, net_device, net_inode) = imported::kernel_identity()?;
@@ -214,7 +161,7 @@ pub(super) fn publish_baseline(root: &Path, guard: &Guard) -> Result<Value> {
     }
 
     super::super::require_forwarding(image.forwarding_families()?)?;
-    let staged = image.prepare_independent_baseline(&source()?, &live)?;
+    let staged = image.prepare_independent_baseline(&source::read()?, &live)?;
     let metadata = fs::symlink_metadata(root)?;
     let intent = Intent {
         schema_version: 1,
