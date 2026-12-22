@@ -274,3 +274,186 @@ mod tests {
         );
     }
 }
+
+fn already(
+    map: &Settings,
+    requested: &Settings,
+    credentials: &Credentials,
+    signer: Option<&[u8]>,
+) -> Result<()> {
+    no_paths(&[INSTALLING])?;
+    for (name, expected) in requested {
+        if !matches!(
+            name.as_str(),
+            LOCAL
+                | "AGENT_NETWORK_INTERFACES"
+                | "AGENT_NETWORK_ALLOW_VIRTUAL_FIXTURE"
+                | "AGENT_REMOTE_ENABLED"
+                | "AGENT_KURA_REMOTE_MANAGEMENT"
+        ) {
+            ensure!(
+                map.get(name) == Some(expected),
+                "different installed identity or permissions"
+            );
+        }
+    }
+    ensure!(
+        private(TRUST)? == credentials.ca
+            && private(CERT)? == credentials.cert
+            && Zeroizing::new(private(KEY)?) == credentials.key,
+        "explicit transfer or recovery required"
+    );
+    if let Some(raw) = signer {
+        ensure!(
+            public_key(Path::new(SIGNER))? == raw,
+            "existing signer differs"
+        );
+    }
+    Ok(())
+}
+fn install(
+    endpoint: &str,
+    id: &str,
+    credentials: &Credentials,
+    signer: Option<&[u8]>,
+    bundle: Option<&str>,
+    csr: Option<&str>,
+) -> Result<()> {
+    host::stopped(SERVICE)?;
+    ensure!(
+        !exists(data("enrollment"))?,
+        "retained managed identity requires recovery or transfer"
+    );
+    let requested = identity(endpoint, id, "1")?;
+    credentials.verify()?;
+    if let Some(raw) = signer {
+        spki(raw)?;
+    }
+    mkdir(DIR)?;
+    let previous = if exists(SETTINGS)? {
+        let map = settings()?;
+        if BINDING.iter().any(|k| map.contains_key(*k)) {
+            return already(&map, &requested, credentials, signer);
+        }
+        writer::stopped()?;
+        ensure!(auth::check(true)? == map, "local settings changed");
+        Some(private(SETTINGS)?)
+    } else {
+        unbound()?;
+        None
+    };
+    no_paths(&[TRUST, CERT, KEY, SIGNER, INSTALLING, TRANSFERRING])?;
+    let new = if let Some(local) = &previous {
+        target(local, &requested)?
+    } else {
+        serialize(&requested).into_bytes()
+    };
+    if let (Some(digest), Some(old)) = (bundle, &previous) {
+        no_paths(&[RECEIPT])?;
+        let mut v = json!({"schema":if csr.is_some(){CSR}else{IMPORT},"operationId":new_id(),"bundleSha256":digest,"gatewayId":id,"endpoint":endpoint,
+            "fingerprint":fingerprint(&credentials.cert)?,"originalEnv":sha(old),"targetEnv":sha(&new),"fence":fence()?});
+        if let Some(digest) = csr {
+            v["csrSha256"] = json!(digest);
+        }
+        create(INSTALLING, encode(&v)?)?;
+        return complete(&v, credentials, &new, false);
+    }
+    create(INSTALLING, b"v1\n")?;
+    if let Some(old) = &previous {
+        create(BACKUP, old)?;
+    }
+    create(TRUST, &credentials.ca)?;
+    create(CERT, &credentials.cert)?;
+    create(KEY, &*credentials.key)?;
+    if let Some(raw) = signer {
+        publish(SIGNER, raw, 0, 0, 0o644, false)?;
+    }
+    publish(SETTINGS, &new, 0, 0, 0o600, previous.is_some())?;
+    remove(INSTALLING)
+}
+pub fn import(
+    endpoint: &str,
+    id: &str,
+    material: &Credentials,
+    signer: Option<&Path>,
+) -> Result<()> {
+    no_paths(&[REQUESTS])?;
+    let key = signer.map(public_key).transpose()?;
+    install(endpoint, id, material, key.as_deref(), None, None)
+}
+pub fn bundle(bundle: &Bundle, expected: Option<&str>) -> Result<()> {
+    no_paths(&[REQUESTS])?;
+    let v = &bundle.manifest;
+    ensure!(
+        v["purpose"] == "identity" && expected.is_none_or(|s| s == bundle.digest),
+        "use the originally reviewed identity bundle"
+    );
+    install(
+        field(v, "endpoint")?,
+        field(v, "gatewayId")?,
+        &bundle.credentials,
+        None,
+        expected,
+        None,
+    )
+}
+pub fn activate(
+    endpoint: &str,
+    ca: &Path,
+    certificate: &Path,
+    original: Option<&str>,
+    maintenance: Option<&str>,
+) -> Result<()> {
+    host::stopped(SERVICE)?;
+    let dir = Path::new(REQUESTS);
+    let signed_ca = dir.join("signed-ca.pem");
+    let signed_cert = dir.join("signed-leaf.pem");
+    ensure!(
+        !exists(&signed_ca)? && !exists(&signed_cert)?,
+        "retain original signed CSR operation"
+    );
+    let request = credentials::retained()?;
+    ensure!(
+        original.is_none_or(|v| v == request.digest),
+        "different original certificate request"
+    );
+    let material = Credentials {
+        ca: read(ca, MAX_RECORD)?,
+        cert: read(certificate, MAX_RECORD)?,
+        key: request.key,
+    };
+    identity(endpoint, &request.id, "1")?;
+    material.verify()?;
+    let mut csr = None;
+    if let Some(expected) = maintenance {
+        ensure!(
+            original == Some(request.digest.as_str())
+                && material.signed_digest(&request.digest, endpoint)? == expected
+                && !exists(BUNDLE)?,
+            "original reviewed signed CSR required"
+        );
+        writer::stopped()?;
+        ensure!(
+            !auth::check(true)?.contains_key(ID),
+            "original local-only Agent required"
+        );
+        create(&signed_ca, &material.ca)?;
+        create(&signed_cert, &material.cert)?;
+        csr = Some(request.digest.as_str());
+    } else {
+        ensure!(
+            names(dir)? == set(&["pending.json", "agent.key", "request.csr"]),
+            "unexpected request material"
+        );
+    }
+    install(endpoint, &request.id, &material, None, maintenance, csr)?;
+    if maintenance.is_none() {
+        for name in ["pending.json", "request.csr", "agent.key"] {
+            remove(dir.join(name))?;
+        }
+        fs::remove_dir(dir)?;
+        sync(DATA)?;
+    }
+    println!("Activated locally generated identity for {}", request.id);
+    Ok(())
+}
