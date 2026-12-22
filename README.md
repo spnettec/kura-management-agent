@@ -4,16 +4,34 @@
 socket（系统身份校验）服务本机 Kura，并主动向管理中心（`../kura-management-console/`，
 Rust/Axum/Tonic）建立 mTLS gRPC 双向流。
 
-2026-11-27：合并后的源码重新编译的 agent 已随中心在 3 台 OrbStack（Debian 13）+ 1 台 Parallels
-（Ubuntu 26.04）网关上完成全链 E2E（bootstrap → 初始化 → 双授权 → keygen → 签发 → 注册 →
-stage → enroll，网关 `online=true`、`kuraAvailable=true`）。一键脚本与操作手册在中心仓
-`docs/e2e-scripts-20261126/`、`docs/manual/e2e-deployment-manual-20261127.html`。
+## 安装和升级
+
+管理中心发布与网关架构匹配的原生 Agent 和日志包后，在网关上执行以下命令。把 `CENTER` 改成网关能访问的管理中心地址。首次下载必须能验证中心的 HTTPS 证书。使用私有 CA 时给 `curl` 增加 `--cacert /path/to/approved-ca.pem`。
+
+```sh
+CENTER=https://center.example.org:18443
+curl -qfsS --proto '=https' "$CENTER/installer.sh" | sudo sh
+sudo yofcgw start --auth-key-stdin
+sudo yofcgw status
+```
+
+执行 `yofcgw start` 时，粘贴中心生成的授权密钥并回车。管理中心分配 UUID，按网关 IP 显示初始名称。已有配对用 `sudo yofcgw start` 恢复连接。改绑时输入另一个中心的新密钥。执行 `sudo yofcgw logout` 在本地解除绑定，原中心不可达时会保留通知记录。
+
+从依赖 Python 的原生旧包首次切换，使用配套新中心的安装器。保留现有配对、初始化记录和任务库。在 dpkg 完成过渡前保留旧包所需的解释器。已配备 Rust 更新程序并信任同一发行签名密钥的网关可以直接从中心升级。
+
+```sh
+curl -qfsS --proto '=https' "$CENTER/installer.sh" | sudo sh -s -- upgrade
+sudo yofcgw status
+dpkg-query -W kura-management-agent kura-management-agent-logs
+```
+
+此流程适用于 `native-nonroot-v1`。`legacy-root-v1` 用原维护流程。版本切换、打包和回归步骤见 [Rust 维护程序说明](docs/agent-rust-maintenance.md)。历史 E2E 脚本和发行包绑定，不能用其内部 Python 路径操作新版。
 
 ## Agent 配对后的 Kura 本机桥接
 
-原生非 Root 版通过 `kura-agent-pair bind` 或 `enable` 确认与中心连通后，启用本机桥接检查。若已安装受支持的 `kura-core`，检查立即开始。后装 Core 时由 dpkg 状态变更触发，计时器会重试延后的操作。首次授权会短暂停止服务，结束时只恢复原先运行的服务。请预留维护时间。
+原生非 Root 版通过 `yofcgw start` 或兼容的 `kura-agent-pair bind`、`enable` 确认与中心连通后，启用本机桥接检查。若已安装受支持的 `kura-core`，检查立即开始。后装 Core 时由 dpkg 状态变更触发，计时器会重试延后的操作。首次授权会短暂停止服务，结束时只恢复原先运行的服务。请预留维护时间。
 
-- 新装时使用带桥接的 `native-nonroot-v1` 包。生成独立源码目录后，编译 `yofc-management-agent` 和 `yofc-agent-bridge`。在原 `packaging/build.py deb` 参数上增加 `--bridge-reporter "$BIN" --reporter-sha256 "$SHA"`，其中 BIN 为后一个二进制的路径，SHA 为其 SHA-256。该观察进程负责上报诊断状态。
+- 新装时使用带桥接的 `native-nonroot-v1` 包。生成独立源码目录后，编译 `yofc-management-agent`、`yofc-agent-admin` 和 `yofc-agent-bridge`。在原 `packaging/build.py deb` 参数上增加 `--bridge-reporter "$BIN" --reporter-sha256 "$SHA"`，其中 BIN 为后一个二进制的路径，SHA 为其 SHA-256。该观察进程负责上报诊断状态。
 - 对已经通过上述命令配对的旧版网关，单独安装 `kura-management-agent-bridge`，保留原 Agent、初始化记录和配对材料。这两种包互斥。同版本、已完成的授权无需重做。旧的人工授权保留给原操作维护。
 - 自动操作核对已配对身份、系统服务、原生控制组和任务库。任务状态不确定、记录冲突或 Core 身份不符时应先检查日志。不要重复登记、手动改 UID 或删除授权回执。自动授权仅允许本机 Kura 访问 Agent 管理套接字。配置写入、证书签发和网络接管各自仍需原有的授权。
 - 卸载 Core 时，只撤销本组件签发且未发生变化的本机授权，原始回执归档至 `/var/lib/yofc-agent-bridge/<请求 ID>/`。随后重装可重新授权。
@@ -21,9 +39,11 @@ stage → enroll，网关 `online=true`、`kuraAvailable=true`）。一键脚本
 在带校验清单的 Linux ARM64 独立源码目录中构建旧版网关适用的兼容包。
 
 ```bash
-cargo build --release --locked --bin yofc-agent-bridge
+cargo build --release --locked --bin yofc-agent-bridge --bin yofc-agent-admin
+ADMIN=target/release/yofc-agent-admin
 BIN=target/release/yofc-agent-bridge
 python3 -B packaging/build.py bridge-deb --binary "$BIN" \
+  --admin-binary "$ADMIN" --admin-sha256 "$(sha256sum "$ADMIN" | cut -d' ' -f1)" \
   --sha256 "$(sha256sum "$BIN" | cut -d' ' -f1)" --architecture arm64 \
   --version '0.1.0~r412.bridge4-1' --source-manifest source-manifest.json \
   --destination ../agent-bridge-deb
@@ -33,7 +53,7 @@ python3 -B packaging/build.py bridge-deb --binary "$BIN" \
 
 ## 读取网关服务日志
 
-在使用 `kura-agent-pair` 绑定的 Linux 网关上，可另外安装 `kura-management-agent-logs`。该软件包使用原 Agent 用户、客户端证书、远程开关与中心的 18444 端口，建立只读 mTLS 日志流。中心只在相同网关的控制会话有效时允许管理员读取。关闭远程管理、断开 Agent、撤销证书或切换连接后，旧连接无法继续读取。此版本支持本机 CSR 配对方式，不会自动接管旧的 Kura 登记身份。
+在使用 `yofcgw` 或 `kura-agent-pair` 绑定的 Linux 网关上，可另外安装 `kura-management-agent-logs`。该软件包使用原 Agent 用户、客户端证书、远程开关与中心的 18444 端口，建立只读 mTLS 日志流。中心只在相同网关的控制会话有效时允许管理员读取。关闭远程管理、断开 Agent、撤销证书或切换连接后，旧连接无法继续读取。此版本支持本机 CSR 配对方式，不会自动接管旧的 Kura 登记身份。
 
 在已核验协议包并通过 `packaging/build.py source` 生成的独立源码目录中，以 Linux ARM64 为例执行以下命令。目标输出目录应尚未创建。
 
@@ -66,8 +86,9 @@ python3 -B packaging/build.py logs-deb --binary "$BIN" \
 ```
 Cargo.toml, src/          Rust 可执行文件；workspace 成员 crates/firewall-policy
 crates/firewall-policy/   防火墙策略 crate（根域身份见 ROOT-IDENTITY.md）
-packaging/                打包与生命周期：build.py、runtime_setup.py、setup.py、lifecycle.py、
-                          native_lifecycle.py、systemd unit/socket、*.conf.example 与对应测试
+src/bin/admin/            网关注册、安装与升级、授权、dpkg 生命周期和系统维护
+src/bin/support/          日志读取与辅助逻辑
+packaging/                开发机打包脚本和测试、systemd 服务与套接字、配置示例
 docs/                     契约文档（*-v1.md）、evidence/ 与 package 示例
 pom.xml, src/main/java    2026-10-31 之前的 Java/MQTT 迁移基线，仅作历史保留，不是现行实现
 ```
@@ -80,7 +101,7 @@ pom.xml, src/main/java    2026-10-31 之前的 Java/MQTT 迁移基线，仅作�
 ```bash
 cargo build --locked
 cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets
 ```
 
 ## 打包与安装
@@ -91,16 +112,15 @@ cargo clippy --locked --all-targets -- -D warnings
 python3 packaging/build.py source --protocol <protocol.crate> --sha256 <SHA256> --destination <dir>
 python3 packaging/build.py deb --binary <agent> --sha256 <SHA256> --architecture arm64|amd64 \
   --version <version> --destination <dir> --source-manifest <manifest> \
+  --admin-binary <yofc-agent-admin> --admin-sha256 <SHA256> \
   --bridge-bundle <bundle> --bridge-sha256 <SHA256> --core-loader-sha256 <SHA256> \
   --runtime-profile legacy-root-v1|native-nonroot-v1
 python3 packaging/build.py nm-observer-deb --version <native-agent-version> \
   --destination <dir> --source-manifest <manifest>
 ```
 
-- 安装只配置账号与载荷：不启动 agent、不注册网关、不接管网卡、不改网络配置；网络写入需单独授权。
-- 网关上线步骤（`runtime_setup.py initialize` → `authorize-kura-peer` → `authorize-enrollment-reader`
-  → 中心注册/stage → 网关 bind/enroll → 配置传输端点）以中心仓 E2E 手册为准；顺序或授权缺失会被
-  状态机拒绝（如未注册即 bind 返回 FORBIDDEN）。
+- 原生包可加 `--bridge-reporter <yofc-agent-bridge> --reporter-sha256 <SHA256>` 上报桥接诊断。离线打包使用 [完整参数示例](packaging/README.md#source-and-binary-inputs)。
+- 单独安装原生 deb 仅配置账号和载荷。在线安装器还配置证书与配套日志服务。网关注册使用 `yofcgw start`。已有的手动 CSR 和授权流程保留 `kura-agent-setup`、`kura-agent-pair` 入口。网络写入需单独授权。
 - 两种运行时 profile（`legacy-root-v1`、`native-nonroot-v1`）、保留/清除语义、防火墙与离线恢复见
   [packaging/README.md](packaging/README.md)。
 

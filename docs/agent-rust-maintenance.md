@@ -1,0 +1,78 @@
+# Agent 的 Rust 维护程序
+
+适用范围为本仓库生成的原生 Agent、兼容 Root Agent、日志包、独立桥接包和 NM 观察包。开发机仍用 Python 生成源材料和 deb，并运行构建测试。网关上的这五种包没有 Python 运行依赖。Core 和 Networking 有各自的安装依赖和独立固定的发行版本，安装这些包时系统仍可能安装 Python。
+
+## 按网关状态选择操作
+
+| 当前状态 | 操作 | 完成标志 |
+|---|---|---|
+| 未安装 | 在网关验证中心 HTTPS 证书，下载 `/installer.sh` 安装。到中心创建授权密钥，执行 `sudo yofcgw start --auth-key-stdin` 并输入密钥 | `sudo yofcgw status` 返回 UUID 和已连接状态，看板 IP 与网关一致 |
+| 已注册的原生旧版 | 先更新中心并发布签名的 Rust 版 Agent 和配套日志包。在维护时间内执行下方首次升级命令 | 登记 UUID、原初始化 ID 和配对证书不变，服务按原状态恢复 |
+| 已安装 Rust 更新程序 | 检查可升级的完整版本和发行来源。在管理中心发起一次升级，等待终态 | 新心跳报告目标版本，升级记录为 `SUCCEEDED` |
+| 只有旧独立桥接包需要更新 | 对仍使用独立桥接的原生网关使用 `bridge-deb`。它带有自己的 Rust 管理程序和观察程序 | 桥接路径和定时器处于原定启用状态，已配对才运行观察程序 |
+| 已安装集成桥接的 Agent | 直接升级主包。它与独立桥接包互斥 | 安装器在替换前保存 path、timer、observer 的启用和活动状态，替换后逐一核对 |
+| 兼容 Root 版 | 继续用 `legacy-root-v1` 的安装与维护流程。保持现有身份、网络权限及原操作记录 | 核验配置后按原意执行 `sudo kura-agent-setup activate` |
+| 未决任务、来源发生变化或存在中断记录 | 保留原目录、请求号、原包和日志，按对应维护操作查询 | 查清原有状态前不要重发命令、删除记录或重新初始化 |
+
+旧原生版本的更新器可能要求目标包提供 Python 文件。第一次迁移用新版中心的安装器，由它核对指定版本、架构、包摘要和配置的发行签名，从目标包中启动 Rust 控制器。旧包自己的 dpkg 卸载钩子可能在过渡期执行，等维护完成后再处理旧依赖。不要卸载其他软件仍使用的系统解释器。
+
+```sh
+CENTER=https://center.example.org:18443
+curl -qfsS --proto '=https' "$CENTER/installer.sh" | sudo sh -s -- upgrade
+sudo yofcgw status
+dpkg-query -W kura-management-agent kura-management-agent-logs
+sudo dpkg --audit
+systemctl is-enabled yofc-agent-bridge.path yofc-agent-bridge.timer yofc-agent-bridge-observer.service
+```
+
+若使用私有 CA，给 `curl` 增加 `--cacert /path/to/approved-ca.pem`。首段 HTTPS 下载也要验证服务端身份。首次授权可能需要短暂停止 Kura 和 Agent。此前停用的服务可以继续停用。主服务恢复后等待下一次心跳，Kura 尚未安装时看板允许只显示 Agent 在线。
+
+`sudo yofcgw logout` 在本地撤销管理。换中心时使用新中心颁发的密钥再次执行 `start --auth-key-stdin`。原中心若暂时不可达，会保留待通知记录。切换控制中心时，网关保留本机信任的发行签名公钥。新中心若用另一把密钥签发 Agent，升级会以 `VERIFICATION` 失败。请在新中心配置同一受信任的发行来源，或另行核定密钥轮换。不要通过删除公钥绕过检查。
+
+## 排障和维护边界
+
+- 使用 `sudo kura-agent-setup initialization-id` 查询原生 Agent 的初始化 ID。它与中心分配的网关 ID、每次升级的请求 ID 各自独立。
+- 查看服务日志可执行 `sudo journalctl -u kura-management-agent-v2.service -u yofc-agent-bridge.service -n 60 --no-pager`。已绑定的网关可用 `sudo /usr/lib/kura-management-agent/yofc-agent-admin auto-bridge --check` 只检查桥接。不要在排障时直接调用 dpkg 维护钩子。
+- 包升级、桥接授权、CSR 和网络授权分别判定。收到 `UNKNOWN` 时，用原请求查原网关。没有原始回执就保留未决状态。改绑中心无法替代原网关的维护凭据。
+- 删除主包前先核对保留或清除策略。保留数据的移除、重装以及兼容 Root 版身份导入见 [打包与生命周期](../packaging/README.md)。不要用 `purge` 代替升级。
+- 应用日志按 `kurad` 权限读取当前文件，系统日志只支持既定服务。Kura 停止后仍可读取原有日志。日志可能含业务数据，避免无意转发。
+
+## 代码入口
+
+主程序 `yofc-management-agent` 在原生模式以专用账号运行。需要本机管理员或 systemd 授权的命令交给短时运行的 `yofc-agent-admin`。没有新增 setuid 程序或远程 shell。安装后的三个命令名保留为固定 `exec` 包装。主包的四个维护钩子都是带受限元数据的 Rust ELF，移除载荷后的 `postrm` 可独立工作。
+
+| 旧功能 | Rust 入口 |
+|---|---|
+| 密钥注册、换中心与本地注销 | `src/bin/admin/gateway.rs`、`pair.rs`、`tls.rs` |
+| 本地桥接与维护后恢复 | `src/bin/admin/native/bridge.rs` |
+| 日志、游标和页大小限制 | `src/bin/yofc-agent-logs.rs`、`src/bin/support/log_reader.rs` |
+| deb 安装、重装、卸载与 Agent 签名升级 | `src/bin/admin/packages.rs` |
+| 本机证书暂存、只读文件描述符与中继 | `src/bin/admin/rights.rs`、`grant.rs` 和 `src/enrollment/reader/wire.rs` |
+| 原生配置、包来源及生命周期 | `src/bin/admin/native/cli.rs`、`source.rs`、`hook.rs`、`lifecycle.rs` |
+| 兼容 Root 配置、身份、维护及原始回执 | `src/bin/admin/native/legacy/` |
+| NetworkManager 配套维护和隔离读取 | `src/bin/admin/nm.rs` |
+| 防火墙策略库维护检查 | `crates/firewall-policy/src/bin/kura-firewall-publish/maintenance.rs` |
+
+旧脚本的路径和摘要仍用于核验旧安装记录。控制器把它们作为历史数据读取。新脚本接入点应调用上述固定命令，不能导入或运行旧文件。
+
+## 回归检查
+
+在开发机执行 `python3 -B -m unittest discover -s packaging`。Linux 运行 `cargo test --locked --workspace`。在测试结束前，避免在同一 target 中重建测试可执行文件，部分测试需要启动当前二进制的子进程。
+
+按 [构建参数](../packaging/README.md#source-and-binary-inputs) 生成独立源码目录以及五个版本一致的 deb。将四个受核验的原始 ELF 放在 `$RELEASE/bin/`，将各个构建命令输出目录分别设为 `$RELEASE/native-nonroot-v1`、`$RELEASE/legacy-root-v1`、`$RELEASE/bridge`、`$RELEASE/logs`、`$RELEASE/nm`。每个目录均保留 `package.json` 和对应 deb。下列测试只读压缩包，不安装任何软件。
+
+```sh
+YOFC_AGENT_TEST_RELEASE="$RELEASE" cargo test --locked --bin yofc-agent-admin \
+  built_debs_have_only_reviewed_executables -- --ignored
+```
+
+核对取消恢复的跨进程回执时，在专用 Linux 测试机上以相同的 root 身份执行以下命令。使用一个尚不存在的绝对路径，保留原始夹具供复查。
+
+```sh
+export YOFC_ORDINARY_CANCEL_GUARD_FIXTURE="/root/recovery-test-$(cat /proc/sys/kernel/random/uuid)"
+cargo test --locked --bin yofc-management-agent \
+  ordinary_cancel_original_command_resolves_once_and_survives_later_prepare_history
+cargo test --locked --bin yofc-agent-admin original_recovery_producer -- --ignored
+```
+
+原 Python 测试的大量用例通过替换模块内部函数工作。旧版测试可从迁移前的 Git 历史独立复核。新版 Rust 单元测试、实际 deb 检查和上机操作的覆盖范围应分别记录，不按测试数量换算通过率。

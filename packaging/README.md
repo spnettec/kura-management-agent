@@ -1,5 +1,7 @@
 # Independent Rust agent package
 
+See the [current Rust administrator and upgrade guide](../docs/agent-rust-maintenance.md) first. Dated entries below describe earlier fixtures and acceptance limits.
+
 2026-11-06 command proof extension: review `bootoutcome1` artifacts include original-command native decision records for boot tasks 16–19. Both agent lifecycle and Core preinst/postinst guards must understand the optional `commandDecisions`/`issuedCommand` metadata before this optional capability is activated. Legacy records remain valid; unknown/unlinked decisions are retained. See [the exact proof contract](../docs/ordinary-boot-task-outcome-v1.md). This remains a review candidate, not a formal release or full Kura recovery certification.
 
 2026-11-06 optional boot-policy extension: `AGENT_ORDINARY_BOOT_REQUEST` is absent by default. A locally provisioned private fixed request can expose admin-only UDS and center tasks 15–19; callers cannot choose commands or units. The default service sandbox does not grant these system writes. `ordinary-boot.conf.example` is a separately reviewed example, never automatically installed. Preserve read-only sealed inputs and use only the required writable paths. See [the contract](../docs/ordinary-boot-remote-v1.md) and console `docs/reviews/center-ordinary-boot-20261106.md`. Current `centerboot2` deb/ELF are review artifacts; original Orb packages were not upgraded, and Parallels only extracted the deb.
@@ -11,11 +13,9 @@ remains pending. Network write delegation requires separate authorization.
 The build CLI requires an explicit `--runtime-profile` selection. The new
 `native-nonroot-v1` candidate installs a dedicated, non-login, cap0/NNP1 agent
 profile, the narrow enrollment services and exact Root source/unit metadata.
-Installation configures its accounts and payload only. A separate original-UUID
-initialization creates known new state as that UID; explicit activation and the
-complete OS GUI workflow remain pending. It rejects retained legacy or native
-profiles before replacing data; upgrade/migration and verified removal are not
-implemented by treating retained state as a new installation. See
+Installation configures its accounts and payload only. The online installer and `yofcgw start` handle first registration. For offline provisioning,
+initialize with one UUID and retain it across maintenance. Existing identities require
+their original source-update or retained-state operation. See
 [the native profile contract](../docs/native-agent-identity-v2-candidate.md).
 
 The explicit `legacy-root-v1` candidate retains historical behavior. It installs
@@ -67,7 +67,11 @@ the complete source set; an exported build also rechecks its vendored protocol t
 Changed or omitted inputs are refused. Local packaging does not publish to a registry.
 
 ```sh
-python3 packaging/build.py deb --binary /path/to/linux/yofc-management-agent \
+cd /new/source-directory
+cargo build --release --locked --bins
+python3 packaging/build.py deb --binary target/release/yofc-management-agent \
+  --admin-binary target/release/yofc-agent-admin --admin-sha256 REVIEWED_ADMIN_SHA256 \
+  --bridge-reporter target/release/yofc-agent-bridge --reporter-sha256 REVIEWED_REPORTER_SHA256 \
   --sha256 REVIEWED_BINARY_SHA256 --architecture arm64 --version 0.1.0~candidate1 \
   --source-manifest /new/source-directory/source-manifest.json \
   --bridge-bundle /path/to/org.eclipse.kura.management.bridge.jar \
@@ -77,12 +81,21 @@ python3 packaging/build.py deb --binary /path/to/linux/yofc-management-agent \
   --destination /new/package-directory
 ```
 
-Packaging requires Python 3.12+, readelf and dpkg-deb. The ELF architecture and glibc
-requirements are checked; Mach-O or a binary requiring glibc newer than 2.39 is refused.
-The runtime pre-depends on Python because the preinst script uses its standard library.
-All payload entries are root-owned; keys, gateway identity and state are absent from
-the archive. Each maintainer script embeds its own lifecycle code so purge works
-after ordinary removal of the program payload.
+Use Python 3.12+, readelf and dpkg-deb on the build host. Check the ELF architecture
+and glibc requirements. The binary must support glibc 2.39. Both profiles require the
+reviewed administrator, Java bridge and Core loader digest. Omit the two reporter
+arguments when building `legacy-root-v1`. The separate `bridge-deb` for older native
+installations needs its own `--admin-binary` and `--admin-sha256` alongside the reporter.
+`logs-deb` takes the log executable. The NetworkManager observer depends on the same
+native Agent version.
+
+On the gateway, the main package has four Rust ELF maintainer programs. Each carries
+its own bounded metadata trailer so even post-removal cleanup can validate the original
+profile. The service units invoke Rust tools. Fixed shell entry points retain existing
+command names. Python is only needed on the build host for this package. A predecessor
+can still run its own maintainer programs during the first upgrade. Keep its dependencies
+until dpkg completes. Separately installed Core and Networking packages have independent
+requirements.
 
 The adapter lives under `/usr/share/kura-management-agent/java/`, outside the Core
 initialization namespace. A supported Core loader validates the complete adapter
