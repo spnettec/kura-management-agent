@@ -288,3 +288,4 @@ mod tests {
 mod auth;
 mod credentials;
 mod evidence;
+mod writer;
