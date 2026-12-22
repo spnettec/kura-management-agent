@@ -39,6 +39,7 @@ mod core;
 mod enrollment;
 mod history;
 pub mod hook;
+mod legacy;
 pub mod lifecycle;
 mod loader;
 mod peer;
