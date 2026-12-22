@@ -29,6 +29,7 @@ const PRERM: &str = "/var/lib/dpkg/info/kura-management-agent.prerm";
 const POSTRM: &str = "/var/lib/dpkg/info/kura-management-agent.postrm";
 mod approval;
 mod assets;
+pub mod bridge;
 mod business;
 mod core;
 mod enrollment;

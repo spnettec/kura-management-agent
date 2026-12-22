@@ -64,6 +64,8 @@ fn dispatch(args: &[String]) -> Result<()> {
         "fence-reader" if rest.len() == 1 => return nm::reader(&rest[0]),
         #[cfg(target_os = "linux")]
         "packages" if rest.is_empty() => return packages::serve(),
+        #[cfg(target_os = "linux")]
+        "auto-bridge" => return native::bridge::main(rest),
         "gateway" => return gateway::main(rest),
         "pair" => return pair::main(rest),
         "version" if rest.is_empty() => println!("{}", env!("CARGO_PKG_VERSION")),
