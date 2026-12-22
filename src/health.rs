@@ -235,6 +235,7 @@ pub(crate) fn latest(rx: &Samples) -> Option<HostHealth> {
         .map(|(_, m)| *m)
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn local_sample() -> HostHealth {
     let baseline = measure(None).0;
     std::thread::sleep(Duration::from_secs(1));

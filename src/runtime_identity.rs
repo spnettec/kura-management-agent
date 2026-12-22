@@ -830,6 +830,40 @@ pub(crate) fn enrollment_relay_group(root: &Path, kura: u32) -> Result<u32> {
     Ok(group)
 }
 
+/// A local administrator can bind a new Agent before a Java peer exists.
+/// Fixed paths only. Never infer a new authority from environment variables.
+pub(crate) async fn agent_pair(boot: &str) -> Result<Option<crate::transport::Config>> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields, rename_all = "camelCase")]
+    struct Pair {
+        initialization_id: String,
+        gateway: String,
+        endpoint: String,
+        ca_sha256: String,
+        cert_sha256: String,
+        key_sha256: String,
+    }
+    let dir = Path::new("/etc/yofc-agent-pair");
+    if !dir.try_exists()? {return Ok(None);}
+    let pair: Pair = serde_json::from_slice(&protected(&dir.join("pair.json"),4096)?)?;
+    ensure!(pair.initialization_id == crate::native_state::verified_initialization().await?
+            && (1..=128).contains(&pair.gateway.len())
+            && pair.gateway.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)),
+            "invalid Agent pairing");
+    endpoint_host(&pair.endpoint)?;
+    let ca = dir.join("ca.pem");
+    let cert = dir.join("client.pem");
+    let key = dir.join("client.key");
+    ensure!(checksum(&ca,0o644,65536)? == pair.ca_sha256
+        && checksum(&cert,0o644,65536)? == pair.cert_sha256
+        && fs::symlink_metadata(&key)?.is_file() && fs::metadata(&key)?.len()<=8192
+        && crate::durable::hash(&fs::read(&key)?)==pair.key_sha256, "paired identity changed");
+    Ok(Some(crate::transport::Config {
+        endpoint:pair.endpoint, gateway:pair.gateway, binding_generation:1,
+        ca:ca.display().to_string(),cert:cert.display().to_string(),key:key.display().to_string(),boot_id:boot.to_owned(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1236,38 +1270,4 @@ mod tests {
         assert_eq!(source.unwrap(), PathBuf::from("/legacy-explicit"));
         assert!(socket.is_none());
     }
-}
-
-/// A local administrator can bind a new Agent before a Java peer exists.
-/// Fixed paths only. Never infer a new authority from environment variables.
-pub(crate) async fn agent_pair(boot: &str) -> Result<Option<crate::transport::Config>> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields, rename_all = "camelCase")]
-    struct Pair {
-        initialization_id: String,
-        gateway: String,
-        endpoint: String,
-        ca_sha256: String,
-        cert_sha256: String,
-        key_sha256: String,
-    }
-    let dir = Path::new("/etc/yofc-agent-pair");
-    if !dir.try_exists()? {return Ok(None);}
-    let pair: Pair = serde_json::from_slice(&protected(&dir.join("pair.json"),4096)?)?;
-    ensure!(pair.initialization_id == crate::native_state::verified_initialization().await?
-            && (1..=128).contains(&pair.gateway.len())
-            && pair.gateway.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)),
-            "invalid Agent pairing");
-    endpoint_host(&pair.endpoint)?;
-    let ca = dir.join("ca.pem");
-    let cert = dir.join("client.pem");
-    let key = dir.join("client.key");
-    ensure!(checksum(&ca,0o644,65536)? == pair.ca_sha256
-        && checksum(&cert,0o644,65536)? == pair.cert_sha256
-        && fs::symlink_metadata(&key)?.is_file() && fs::metadata(&key)?.len()<=8192
-        && crate::durable::hash(&fs::read(&key)?)==pair.key_sha256, "paired identity changed");
-    Ok(Some(crate::transport::Config {
-        endpoint:pair.endpoint, gateway:pair.gateway, binding_generation:1,
-        ca:ca.display().to_string(),cert:cert.display().to_string(),key:key.display().to_string(),boot_id:boot.to_owned(),
-    }))
 }
