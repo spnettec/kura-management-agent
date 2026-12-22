@@ -12,6 +12,9 @@ mod host;
 #[cfg(target_os = "linux")]
 #[path = "admin/nm.rs"]
 mod nm;
+#[cfg(target_os = "linux")]
+#[path = "admin/packages.rs"]
+mod packages;
 #[path = "admin/pair.rs"]
 mod pair;
 #[cfg(target_os = "linux")]
@@ -56,6 +59,8 @@ fn dispatch(args: &[String]) -> Result<()> {
         "nm-deactivate" if rest.is_empty() => return nm::deactivate(),
         #[cfg(target_os = "linux")]
         "fence-reader" if rest.len() == 1 => return nm::reader(&rest[0]),
+        #[cfg(target_os = "linux")]
+        "packages" if rest.is_empty() => return packages::serve(),
         "gateway" => return gateway::main(rest),
         "pair" => return pair::main(rest),
         "version" if rest.is_empty() => println!("{}", env!("CARGO_PKG_VERSION")),
