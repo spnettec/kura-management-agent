@@ -1568,6 +1568,7 @@ async fn execute_package_upgrade(
     let reply = package_helper(sock_path, json!({
         "action": if upgrade.action.is_empty() { "install-deb" } else { &upgrade.action },
         "package": upgrade.package_name, "expectedVersion": upgrade.expected_version,
+        "releaseSignature": upgrade.release_signature,
         "path": staged_path.to_string_lossy(), "sha256": upgrade.sha256, "sizeBytes": upgrade.size_bytes,
     })).await;
     let _ = tokio::fs::remove_file(&staged_path).await;

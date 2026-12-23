@@ -25,6 +25,7 @@ pub(super) async fn advertised(local: &Local) -> Vec<String> {
     if std::path::Path::new("/run/kura-management-package-updater.sock").exists() {
         capabilities.push(SYSTEM_PACKAGE_UPGRADE_CAPABILITY.into());
         capabilities.push(yofc_management_protocol::PACKAGE_MANAGEMENT.into());
+        capabilities.push(yofc_management_protocol::SIGNED_KURA_PACKAGE.into());
     }
     if let Some(network) = &local.network {
         capabilities.extend(

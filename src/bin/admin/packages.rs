@@ -268,6 +268,12 @@ fn modules(req: &Json) -> Result<Json> {
     if checked_copy(req, Path::new(STATE), &path).is_err() {
         return Ok(error("INVALID_ARGUMENT"));
     }
+    // The transport and its SHA-256 both originate at the center. Authenticate
+    // the private copy against the local pin before even asking dpkg-deb to
+    // parse its metadata. This also covers the original install-deb action.
+    if verify_module(req, &path, Path::new(UPDATE_KEY)).is_err() {
+        return Ok(error("FORBIDDEN"));
+    }
     let Ok(pkg) = inspect(&path) else {
         return Ok(error("FORBIDDEN"));
     };
@@ -420,6 +426,27 @@ fn release_matches(req: &Json, package: &Package, before: &str, arch: &str) -> R
 fn verify_bytes(deb: &Path, key: &Path, expected: &str) -> Result<()> {
     let raw = root_bytes(deb, 0o600, 64 * 1024 * 1024)?;
     ensure!(sha(raw) == expected, "digest mismatch");
+    verify_signature(deb, key)
+}
+fn verify_module(req: &Json, deb: &Path, key: &Path) -> Result<()> {
+    let signature = field(req, "releaseSignature")?;
+    ensure!(
+        yofc_management_protocol::valid_release_signature(signature),
+        "invalid signature encoding"
+    );
+    publish(
+        deb.with_extension("sig"),
+        hex::decode(signature)?,
+        0,
+        0,
+        0o600,
+        false,
+    )?;
+    // checked_copy already streamed the hash of the whole module. Do not
+    // load another 256 MiB into a short-lived root worker.
+    verify_signature(deb, key)
+}
+fn verify_signature(deb: &Path, key: &Path) -> Result<()> {
     private(key)?;
     run(
         command("/usr/bin/openssl")
@@ -771,6 +798,26 @@ mod tests {
         )
         .unwrap();
         verify_bytes(&deb, &public, &sha("signed")).unwrap();
+        let signature = hex::encode(fs::read(deb.with_extension("sig")).unwrap());
+        let signed = json!({"releaseSignature": signature});
+        let module = dir.join("module.deb");
+        put(&module, b"signed").unwrap();
+        for bad in [
+            json!({}),
+            json!({"releaseSignature": ""}),
+            json!({"releaseSignature": "g".repeat(140)}),
+        ] {
+            assert!(verify_module(&bad, &module, &public).is_err());
+        }
+        verify_module(&signed, &module, &public).unwrap();
+        let unpinned = dir.join("unpinned.deb");
+        put(&unpinned, b"signed").unwrap();
+        assert!(verify_module(&signed, &unpinned, &dir.join("missing.pem")).is_err());
+        let changed = dir.join("changed.deb");
+        put(&changed, b"tampered").unwrap();
+        // A center may recompute the transport digest but cannot re-sign.
+        let altered = json!({"releaseSignature": signature, "sha256": sha("tampered")});
+        assert!(verify_module(&altered, &changed, &public).is_err());
         assert!(verify_bytes(&deb, &public, &sha("other")).is_err());
         put(&deb, b"changed").unwrap();
         assert!(verify_bytes(&deb, &public, &sha("changed")).is_err());
