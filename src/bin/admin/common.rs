@@ -408,7 +408,9 @@ where
         .build()?;
     let result = runtime
         .block_on(async { tokio::time::timeout(Duration::from_secs(seconds), future).await });
-    runtime.shutdown_background();
+    // Let short-lived blocking workers exit before subsequent maintenance
+    // steps. A stuck resolver must not hang dpkg indefinitely.
+    runtime.shutdown_timeout(Duration::from_secs(2));
     result.context("operation timed out; inspect original state")?
 }
 // Never include command arguments or command output in errors. They may
@@ -553,6 +555,23 @@ impl<'a> Args<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bounded_drains_started_blocking_work_on_return() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        bounded(2, async {
+            let (started, ready) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(15));
+                let _ = tx.send(());
+            });
+            ready.await?;
+            Ok(())
+        })
+        .unwrap();
+        rx.try_recv().unwrap();
+    }
+
     #[test]
     fn ambiguous_records_and_frames_are_rejected() {
         assert!(decode(br#"{"a":[{"x":0,"x":1}]}"#).is_err());

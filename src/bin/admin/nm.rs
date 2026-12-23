@@ -152,6 +152,14 @@ fn no_fences() -> Result<()> {
 // see an object owned by the wrong identity. No credentials change in the
 // parent holding the setup and writer locks.
 fn first_lock(dir: &File, uid: u32, gid: u32) -> Result<()> {
+    // shutdown_timeout may leave a blocked worker behind. This single-command
+    // helper starts no new work between this check and the child creation.
+    let mut tasks = fs::read_dir("/proc/self/task")?;
+    ensure!(
+        tasks.next().transpose()?.is_some() && tasks.next().transpose()?.is_none(),
+        "maintenance workers still active"
+    );
+    drop(tasks);
     let d = dir.as_raw_fd();
     // SAFETY: child calls only async-signal-safe syscalls, never returns into Rust.
     let pid = unsafe { libc::fork() };
@@ -286,6 +294,19 @@ pub fn deactivate() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn first_creation_refuses_a_process_with_workers() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = File::open(temp.path()).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let err = first_lock(&dir, 0, 0).unwrap_err();
+                assert!(err.to_string().contains("workers still active"));
+            });
+        });
+        assert!(!temp.path().join("system-change.lock").exists());
+    }
+
     #[test]
     fn identities_distinguish_replacement_links_modes_and_absence() {
         if unsafe { libc::geteuid() } != 0 {
