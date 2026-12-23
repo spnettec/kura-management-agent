@@ -44,6 +44,20 @@ def native_profile(admin_sha256):
             'files': {ADMIN: admin_sha256, **{path: sha(PACKAGING / name) for path, name in files.items()}}}
 
 
+def normalize_deb_modes(root):
+    """Keep the archive root and control data independent of the builder's umask."""
+    root.chmod(0o755)
+    for path in root.rglob('*'):
+        if path.is_symlink():
+            raise RuntimeError('Unexpected symlink in package tree')
+        if path.is_dir():
+            path.chmod(0o755)
+        elif path.is_file():
+            path.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
+        else:
+            raise RuntimeError('Unexpected special file in package tree')
+
+
 def nm_observer_deb(version, destination, source_manifest):
     if not re.fullmatch(r'[0-9][A-Za-z0-9.+:~\-]*', version):
         raise RuntimeError('Invalid native Agent package version')
@@ -87,9 +101,7 @@ Description: NetworkManager brokers for the native Kura Agent
         path = control / script
         path.write_text('#!/bin/sh\nset -eu\n' + command + '\n')
         path.chmod(0o755)
-    for path in root.rglob('*'):
-        if path.is_dir():
-            path.chmod(0o755)
+    normalize_deb_modes(root)
     package = destination / f'kura-management-nm-observer_{version}_all.deb'
     subprocess.run(['dpkg-deb', '--root-owner-group', '--build', str(root), str(package)], check=True)
     receipt = {'package': str(package), 'version': version, 'sha256': sha(package),
@@ -421,10 +433,7 @@ Description: {description}
         path = control / script
         path.write_text('#!/bin/sh\nset -eu\nif test -d /run/systemd/system; then\n  ' + action + '\nfi\n')
         path.chmod(0o755)
-    for path in root.rglob('*'):
-        if path.is_dir():
-            path.chmod(0o755)
-    root.chmod(0o755)
+    normalize_deb_modes(root)
     package = destination / f'kura-management-agent-{component}_{version}_{architecture}.deb'
     subprocess.run(['dpkg-deb', '--root-owner-group', '--build', str(root), str(package)], check=True)
     receipt = {'package': str(package), 'version': version, 'sha256': sha(package),
@@ -545,11 +554,7 @@ Depends: openssl, systemd, passwd, iproute2, util-linux, apt{', curl' if native 
         script.write_bytes(hook_bytes(image, script=name, profile=runtime_profile, version=version,
                                       loader=core_loader_sha256, pair=pair, expected=admin_sha256))
         script.chmod(0o755)
-    for path in root.rglob('*'):
-        if path.is_dir():
-            path.chmod(0o755)
-        elif not path.stat().st_mode & 0o111:
-            path.chmod(0o644)
+    normalize_deb_modes(root)
     package = destination / f'kura-management-agent_{version}_{architecture}.deb'
     # Each control hook has to work with the payload absent. Keep the four
     # role-bound trailers and make xz reuse the shared ELF across them.

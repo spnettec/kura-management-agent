@@ -28,6 +28,26 @@ class SourceArtifactTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
 
+    def test_archive_root_control_and_payload_modes_ignore_build_umask(self):
+        root = self.root / 'root'
+        control = root / 'DEBIAN'
+        control.mkdir(parents=True)
+        hook = control / 'preinst'
+        hook.touch()
+        hook.chmod(0o755)
+        data = control / 'control'
+        data.touch()
+        for mask in (0, 0o077):
+            root.chmod(0o777 & ~mask)
+            control.chmod(0o777 & ~mask)
+            data.chmod(0o666 & ~mask)
+            build.normalize_deb_modes(root)
+            self.assertEqual([p.stat().st_mode & 0o7777 for p in (root, control, hook, data)],
+                             [0o755, 0o755, 0o755, 0o644])
+        (root / 'escape').symlink_to(self.root)
+        with self.assertRaisesRegex(RuntimeError, 'symlink'):
+            build.normalize_deb_modes(root)
+
     def artifact(self, unsafe=False, marker='', revision=None):
         path = self.root / 'protocol.crate'
         with tarfile.open(path, 'w:gz') as archive:
