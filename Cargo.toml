@@ -49,3 +49,9 @@ tar = { version = "0.4.47", default-features = false }
 # Release packaging must use the published, checksum-verified 0.1.0 crate.
 [patch.crates-io]
 yofc-management-protocol = { path = "../kura-management-console/crates/management-protocol" }
+
+[profile.release]
+opt-level = "s"
+codegen-units = 1
+strip = "symbols"
+lto = "thin"

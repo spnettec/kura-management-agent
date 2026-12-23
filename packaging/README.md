@@ -2,6 +2,13 @@
 
 See the [current Rust administrator and upgrade guide](../docs/agent-rust-maintenance.md) first. Dated entries below describe earlier fixtures and acceptance limits.
 
+Release builds optimize for size, strip symbols and use thin LTO. Build the
+main deb with dpkg-deb 1.21.9 or later for single-threaded xz compression.
+Each native hook must run even before unpack or after removal. Keep the four
+standalone executables with their distinct verified trailers. A 16 MiB xz
+dictionary shares the common bytes inside the control archive. Disk use
+after installation still includes four control files.
+
 2026-11-06 command proof extension: review `bootoutcome1` artifacts include original-command native decision records for boot tasks 16–19. Both agent lifecycle and Core preinst/postinst guards must understand the optional `commandDecisions`/`issuedCommand` metadata before this optional capability is activated. Legacy records remain valid; unknown/unlinked decisions are retained. See [the exact proof contract](../docs/ordinary-boot-task-outcome-v1.md). This remains a review candidate, not a formal release or full Kura recovery certification.
 
 2026-11-06 optional boot-policy extension: `AGENT_ORDINARY_BOOT_REQUEST` is absent by default. A locally provisioned private fixed request can expose admin-only UDS and center tasks 15–19; callers cannot choose commands or units. The default service sandbox does not grant these system writes. `ordinary-boot.conf.example` is a separately reviewed example, never automatically installed. Preserve read-only sealed inputs and use only the required writable paths. See [the contract](../docs/ordinary-boot-remote-v1.md) and console `docs/reviews/center-ordinary-boot-20261106.md`. Current `centerboot2` deb/ELF are review artifacts; original Orb packages were not upgraded, and Parallels only extracted the deb.

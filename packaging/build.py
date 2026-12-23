@@ -551,7 +551,11 @@ Depends: openssl, systemd, passwd, iproute2, util-linux, apt{', curl' if native 
         elif not path.stat().st_mode & 0o111:
             path.chmod(0o644)
     package = destination / f'kura-management-agent_{version}_{architecture}.deb'
-    subprocess.run(['dpkg-deb', '--root-owner-group', '--build', str(root), str(package)], check=True)
+    # Each control hook has to work with the payload absent. Keep the four
+    # role-bound trailers and make xz reuse the shared ELF across them.
+    # A single stream avoids independent blocks at worker boundaries.
+    subprocess.run(['dpkg-deb', '--root-owner-group', '-Zxz', '-z7', '--threads-max=1',
+                    '--build', str(root), str(package)], check=True)
     receipt = {'package': str(package), 'sha256': sha(package), 'binarySha256': expected,
                'architecture': architecture, 'maximumGlibc': '.'.join(map(str, maximum_glibc)),
                'sourceManifestSha256': sha(source_manifest), 'javaBridge': bridge, 'enrollmentReader': reader}
