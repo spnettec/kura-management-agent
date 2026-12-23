@@ -273,6 +273,85 @@ impl<'a> Update<'a> {
 pub fn prepare(action: &str, args: &[String]) -> Result<Json> {
     Update::parse(action, args)?.prepare()
 }
+
+// An older controller could publish the intent and runtime mask, then reject
+// a larger previous prerm. Never replay preparation or start dpkg here.
+fn resumable(t: &Json, init: &str, op: &str, digest: &str) -> Result<()> {
+    ensure!(
+        t["initializationId"] == init
+            && t["requestId"] == op
+            && t["packageSha256"] == digest
+            && ![
+                "companionTransition",
+                "installedCoreLoader",
+                "loaderTransition",
+                "javaBridgeTransition",
+                "materialTransition",
+                "retainedEnrollment",
+                "retainedBusiness"
+            ]
+            .iter()
+            .any(|key| has(t, key)),
+        "only the original code-only source intent can be resumed"
+    );
+    Ok(())
+}
+pub fn resume_hook(init: &str, op: &str, path: &Path, digest: &str) -> Result<Json> {
+    history::namespace(Some(init), true)?;
+    let (_locks, pending) = SOURCES.guard(op)?;
+    let t = pending.context("missing pending source intent")?;
+    resumable(&t, init, op, digest)?;
+    verify_mask(false)?;
+    host::stopped(UNIT)?;
+    if has(&t, "peerTransition") {
+        host::stopped(CORE)?;
+    }
+    let dir = SOURCES.file(op, "intent.json")?;
+    host::parents(&dir)?;
+    ensure!(
+        names(dir.parent().context("missing intent folder")?)?
+            == set(&["intent.json", "incoming.prerm", "previous.prerm"]),
+        "source admission already started or records changed"
+    );
+    let incoming = candidate::read_candidate(path, digest, false)?;
+    let bridge = review(&t, &incoming.pins)?;
+    candidate::check_adapter(&incoming, &bridge, Adapter::Same)?;
+    let old = hook::previous(&t["previousIdentity"], &bridge)?;
+    ensure!(
+        incoming.version == t["packageVersion"]
+            && old.len() > MAX_RECORD.max(incoming.prerm.len())
+            && t["previousPrermSha256"] == sha(&old)
+            && t["prermSha256"] == sha(&incoming.prerm)
+            && host::asset(
+                SOURCES.file(op, "previous.prerm")?,
+                0o600,
+                archive::MAX_HOOK
+            )? == old
+            && host::asset(
+                SOURCES.file(op, "incoming.prerm")?,
+                0o600,
+                archive::MAX_HOOK
+            )? == incoming.prerm,
+        "original source hooks differ or are already prepared"
+    );
+    ensure!(
+        public(IDENTITY)? == t["previousIdentity"]
+            && profile::descriptor()? == t["previousIdentity"]
+            && snapshot(&t, false, false)? == t["state"]
+            && SOURCES.current()?.unwrap_or_default() == t["previousPair"]
+            && tr::bridge()? == bridge
+            && hook::installed("prerm")? == old,
+        "source changed during pending maintenance"
+    );
+    archive::verify(path, digest, archive::MAX_DEB)?;
+    replace(PRERM, &incoming.prerm, 0o755)?;
+    ensure!(
+        hook::installed("prerm")? == incoming.prerm,
+        "hook publication incomplete"
+    );
+    Ok(json!({"schemaVersion":1,"requestId":op,"hookReady":true,"dispatched":false}))
+}
+
 fn snapshot(ticket: &Json, publishing: bool, loader: bool) -> Result<Json> {
     let desc = profile::descriptor()?;
     let online = has(&ticket["state"], "onlinePairSha256");
@@ -419,6 +498,27 @@ pub fn complete(op: &str) -> Result<Json> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resume_never_switches_authority_package_or_scope() {
+        let t = json!({"requestId":"op","initializationId":"init","packageSha256":"digest"});
+        assert!(resumable(&t, "init", "op", "digest").is_ok());
+        assert!(resumable(&t, "other", "op", "digest").is_err());
+        assert!(resumable(&t, "init", "other", "digest").is_err());
+        assert!(resumable(&t, "init", "op", "other").is_err());
+        for key in [
+            "javaBridgeTransition",
+            "installedCoreLoader",
+            "materialTransition",
+            "retainedBusiness",
+            "loaderTransition",
+            "companionTransition",
+            "retainedEnrollment",
+        ] {
+            let mut changed = t.clone();
+            changed[key] = json!({});
+            assert!(resumable(&changed, "init", "op", "digest").is_err());
+        }
+    }
     #[test]
     fn paired_flag_cannot_be_used_for_other_scopes() {
         let args = [

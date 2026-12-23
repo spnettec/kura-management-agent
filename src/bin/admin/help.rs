@@ -34,6 +34,7 @@ prepare-uninstalled-core-loader-update --request-id UUID --package PACKAGE --sha
 prepare-installed-core-loader-update --request-id UUID --package PACKAGE --sha256 SHA256 --core-package CORE_PACKAGE --core-sha256 CORE_SHA256 [--preserve-enrollment UUID] --initialization-id UUID
 prepare-unbound-java-bridge-update --request-id UUID --package PACKAGE --sha256 SHA256 --initialization-id UUID
 prepare-local-kura-source-update [--paired-agent] --request-id UUID --package PACKAGE --sha256 SHA256 --initialization-id UUID
+resume-source-hook --request-id UUID --package PACKAGE --sha256 SHA256 --initialization-id UUID
 prepare-material-kura-source-update --request-id UUID --package PACKAGE --sha256 SHA256 --initialization-id UUID
 prepare-enrolled-material-kura-source-update --request-id UUID --package PACKAGE --sha256 SHA256 --initialization-id UUID
 prepare-retained-business-material-kura-source-update --request-id UUID --package PACKAGE --sha256 SHA256 --initialization-id UUID
@@ -163,7 +164,7 @@ mod tests {
     #[test]
     fn public_commands_have_exact_profile_specific_help() {
         for (profile, source, count) in [
-            ("native", NATIVE, 54),
+            ("native", NATIVE, 55),
             ("legacy", LEGACY, 28),
             ("pair", PAIR, 4),
             ("gateway", GATEWAY, 5),

@@ -41,6 +41,19 @@ systemctl is-enabled yofc-agent-bridge.path yofc-agent-bridge.timer yofc-agent-b
 - 删除主包前先核对保留或清除策略。保留数据的移除、重装以及兼容 Root 版身份导入见 [打包与生命周期](../packaging/README.md)。不要用 `purge` 代替升级。
 - 应用日志按 `kurad` 权限读取当前文件，系统日志只支持既定服务。Kura 停止后仍可读取原有日志。日志可能含业务数据，避免无意转发。
 
+### 旧版更新器在替换较大的 prerm 前中断
+
+旧版控制器可能在写好维护意图、停止服务并设置临时屏蔽后报告 `unsafe or oversized file`。先用原请求和初始化 ID 查询 `source-update-status`，保留原包、签名、工作目录和全部回执。如果结果为 `UNKNOWN`，不要重复发起更新，也不要手工移除屏蔽或删除回执。
+
+仅针对已查明旧钩子大于新钩子、尚未调用 dpkg 的普通原生代码更新，可从本地可信发行方取得已经核验的新版 Rust 管理工具。下面的变量分别指向已核验工具、原初始化 ID、原请求 ID、原始 Agent deb 和原记录的 SHA-256。先在网关使用已固定的发行公钥独立核验所留存的 deb 和签名。
+
+```sh
+sudo "$admin" native resume-source-hook --initialization-id "$initial" --request-id "$request" \
+    --package "$original_deb" --sha256 "$original_sha256"
+```
+
+该命令只在原安装、运行时屏蔽、旧包、两个钩子、意图、网关状态和签名核验过的包摘要都匹配时补齐钩子。它不运行 dpkg。仅在 `hookReady=true`、`dispatched=false` 且人工确认原包尚未交给 dpkg 的情况下，继续原安装的 dpkg 步骤。随后核验原请求 `APPLIED`、`kura-agent-setup check` 及原服务状态。遇到记录缺失、已经开始安装、涉及材料或联合更新等情况须保留原现场单独处理。
+
 ## 代码入口
 
 主程序 `yofc-management-agent` 在原生模式以专用账号运行。需要本机管理员或 systemd 授权的命令交给短时运行的 `yofc-agent-admin`。没有新增 setuid 程序或远程 shell。安装后的三个命令名保留为固定 `exec` 包装。主包的四个维护钩子都是带受限元数据的 Rust ELF，移除载荷后的 `postrm` 可独立工作。

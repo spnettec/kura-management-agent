@@ -61,9 +61,20 @@ pub fn replace(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>, mode: u32) -> Re
 pub fn replace_json(path: impl AsRef<Path>, v: &Json, mode: u32) -> Result<()> {
     replace(path, encode(v)?, mode)
 }
+fn previous_limit(path: &Path, mode: u32, incoming: usize) -> usize {
+    // Both installed and incoming native hooks have independent size limits.
+    // Shrinking a release must not make its predecessor unreadable.
+    if mode == 0o755 && (path == Path::new(PRERM) || path == Path::new(POSTRM)) {
+        archive::MAX_HOOK
+    } else {
+        MAX_RECORD.max(incoming)
+    }
+}
 pub fn replace_inner(path: &Path, bytes: &[u8], mode: u32, resume: bool) -> Result<()> {
     host::parents(path)?;
-    if exists(path)? && host::asset(path, mode, MAX_RECORD.max(bytes.len()))? == bytes {
+    let limit = previous_limit(path, mode, bytes.len());
+    ensure!(bytes.len() <= limit, "oversized replacement");
+    if exists(path)? && host::asset(path, mode, limit)? == bytes {
         return Ok(());
     }
     let tmp = path.with_file_name(format!(
@@ -365,6 +376,22 @@ pub fn remove_mask(permanent: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn replacing_a_larger_native_hook_keeps_the_old_read_bound_scoped() {
+        let smaller = 6_116_741;
+        let larger = 8_411_261;
+        for hook in [PRERM, POSTRM] {
+            let limit = previous_limit(Path::new(hook), 0o755, smaller);
+            assert!(limit >= larger);
+            assert_eq!(limit, archive::MAX_HOOK);
+            assert_eq!(previous_limit(Path::new(hook), 0o600, 5), MAX_RECORD);
+        }
+        assert_eq!(previous_limit(Path::new(INIT), 0o600, 11), MAX_RECORD);
+        assert_eq!(
+            previous_limit(Path::new("/tmp/other.prerm"), 0o755, smaller),
+            smaller
+        );
+    }
     #[test]
     fn exact_original_receipt_encoding() {
         let v = json!({"z":["网关","é","🧵"],"a":{"value":true}});

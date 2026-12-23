@@ -146,6 +146,15 @@ fn dispatch(action: &str, args: &[String]) -> Result<Json> {
             removal::status(init, op)
         }
         "prepare-kura-companion-update" => companion(args),
+        "resume-source-hook" => {
+            let (init, op, a) = original(args, &["--package", "--sha256"])?;
+            source::resume_hook(
+                init,
+                op,
+                Path::new(a.need("--package")?),
+                a.need("--sha256")?,
+            )
+        }
         "complete-source-update"
         | "source-update-status"
         | "complete-retained-business-source-update"
