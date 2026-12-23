@@ -33,6 +33,8 @@ systemctl is-enabled yofc-agent-bridge.path yofc-agent-bridge.timer yofc-agent-b
 
 ## 排障和维护边界
 
+通过中心升级或重装已安装的 `kura-core` 时，旧包会在解包前停止 Kura。Agent 在调用 dpkg 之前记录正在运行的受管服务。安装成功、回读版本匹配、维护结束且服务的自启策略未变时，Agent 恢复原本运行的 Kura。原来已停止或被屏蔽的实例不会被启动，手动启动但未启用自启的实例仍维持该策略。直接在网关运行 dpkg 不经过此流程。任务结果里的 `serviceActive=false` 表示包已装好，但服务未确认启动。先检查服务和维护回执，避免重复下发安装。
+
 `sudo yofcgw --help`、`sudo kura-agent-pair --help` 和 `sudo kura-agent-setup --help` 分别列出注册、手工配对和当前安装模式支持的操作。在命令后加 `--help` 可检查参数，例如 `sudo kura-agent-setup prepare-source-update --help`。帮助请求不获取维护锁、不读取密钥、不启动服务。
 
 - 使用 `sudo kura-agent-setup initialization-id` 查询原生 Agent 的初始化 ID。它与中心分配的网关 ID、每次升级的请求 ID 各自独立。

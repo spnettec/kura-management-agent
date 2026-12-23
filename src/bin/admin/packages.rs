@@ -235,6 +235,52 @@ fn remove_module(name: &str, exec: impl FnMut(&[&str], u64) -> Result<bool>) -> 
 fn target_matches(req: &Json, name: &str) -> bool {
     MODULES.contains(&name) && (req["action"] == "install-deb" || req["package"] == name)
 }
+
+// The previous deb's prerm stops Main before the incoming preinst can
+// observe it. Remember a running, managed unit here, inside the package lock.
+type CoreUnit = BTreeMap<String, String>;
+fn core_unit() -> Result<CoreUnit> {
+    host::properties(
+        CORE,
+        "Id,LoadState,FragmentPath,DropInPaths,NeedDaemonReload,UnitFileState,ActiveState,SubState,MainPID,ControlPID,Result",
+    )
+}
+fn core_policy(unit: &CoreUnit) -> Option<&str> {
+    host::reviewed_unit(unit, CORE).ok()?;
+    let mode = host::prop(unit, "UnitFileState");
+    (host::prop(unit, "Id") == CORE
+        && host::prop(unit, "NeedDaemonReload") == "no"
+        && host::prop(unit, "ControlPID") == "0"
+        && matches!(mode, "enabled" | "enabled-runtime" | "disabled"))
+    .then_some(mode)
+}
+fn running_policy(unit: &CoreUnit) -> Option<&str> {
+    let mode = core_policy(unit)?;
+    (host::prop(unit, "ActiveState") == "active"
+        && host::prop(unit, "SubState") == "running"
+        && host::prop(unit, "MainPID")
+            .parse::<u32>()
+            .is_ok_and(|pid| pid > 1))
+    .then_some(mode)
+}
+fn can_resume(unit: &CoreUnit, prior: &str) -> bool {
+    core_policy(unit) == Some(prior)
+        && host::prop(unit, "ActiveState") == "inactive"
+        && host::prop(unit, "SubState") == "dead"
+        && host::prop(unit, "Result") == "success"
+        && host::prop(unit, "MainPID") == "0"
+}
+fn resume_core(prior: &str) -> Result<bool> {
+    if exists("/var/lib/kura-key-service/maintenance.json")? {
+        return Ok(false);
+    }
+    let after = core_unit()?;
+    if !can_resume(&after, prior) {
+        return Ok(running_policy(&after) == Some(prior));
+    }
+    service("start", CORE, 30)?;
+    Ok(running_policy(&core_unit()?) == Some(prior))
+}
 fn modules(req: &Json) -> Result<Json> {
     let Some(act) = req["action"].as_str() else {
         return Ok(error("INVALID_ARGUMENT"));
@@ -285,6 +331,13 @@ fn modules(req: &Json) -> Result<Json> {
     if !allowed(act, before, &pkg.version)? {
         return Ok(error("CONFLICT"));
     }
+    let restore = if name == "kura-core" && before.is_some() {
+        core_unit()
+            .ok()
+            .and_then(|u| running_policy(&u).map(str::to_owned))
+    } else {
+        None
+    };
     let installed = if before.is_none() {
         action(
             command("/usr/bin/apt-get")
@@ -322,6 +375,10 @@ fn modules(req: &Json) -> Result<Json> {
             command("/usr/bin/systemctl").args(["start", CORE]),
             30
         )?);
+    } else if let Some(policy) = restore {
+        // The signed deb is already installed. Report startup independently so
+        // an operator can investigate it without repeating the package write.
+        result["serviceActive"] = json!(resume_core(&policy).unwrap_or(false));
     }
     Ok(result)
 }
@@ -638,6 +695,62 @@ pub fn serve() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_previously_running_core_with_unchanged_policy_can_resume() {
+        let mut unit: CoreUnit = [
+            ("Id", CORE),
+            ("LoadState", "loaded"),
+            ("FragmentPath", "/usr/lib/systemd/system/kura.service"),
+            ("DropInPaths", ""),
+            ("NeedDaemonReload", "no"),
+            ("ControlPID", "0"),
+            ("UnitFileState", "enabled"),
+            ("ActiveState", "active"),
+            ("SubState", "running"),
+            ("MainPID", "42"),
+            ("Result", "success"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+        for mode in ["enabled", "enabled-runtime", "disabled"] {
+            unit.insert("UnitFileState".into(), mode.into());
+            assert_eq!(running_policy(&unit), Some(mode));
+            assert!(!can_resume(&unit, mode));
+        }
+        for (field, value) in [
+            ("UnitFileState", "masked"),
+            ("MainPID", "0"),
+            ("Id", "other.service"),
+            ("SubState", "start"),
+            ("DropInPaths", "/etc/override.conf"),
+        ] {
+            let mut changed = unit.clone();
+            changed.insert(field.into(), value.into());
+            assert_eq!(running_policy(&changed), None);
+        }
+        unit.insert("ActiveState".into(), "inactive".into());
+        unit.insert("SubState".into(), "dead".into());
+        unit.insert("MainPID".into(), "0".into());
+        assert_eq!(running_policy(&unit), None);
+        assert!(can_resume(&unit, "disabled"));
+        assert!(!can_resume(&unit, "enabled"));
+        for (field, value) in [
+            ("UnitFileState", "masked"),
+            ("ActiveState", "failed"),
+            ("Result", "exit-code"),
+            ("MainPID", "57"),
+            ("ControlPID", "99"),
+            ("SubState", "start"),
+            ("NeedDaemonReload", "yes"),
+            ("FragmentPath", "/etc/systemd/system/kura.service"),
+        ] {
+            let mut changed = unit.clone();
+            changed.insert(field.into(), value.into());
+            assert!(!can_resume(&changed, "disabled"));
+        }
+    }
+
     #[test]
     fn inventory_is_module_only_and_version_pinned() {
         let items=parse_inventory("libc6\t4\tinstalled\nkura-core\t5\tconfig-files\nkura-management-agent\t2\tinstalled\nkura-wires\t1.0-1\tinstalled\n").unwrap();
