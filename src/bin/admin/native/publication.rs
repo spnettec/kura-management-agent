@@ -12,8 +12,9 @@ pub fn bind(
     let identity = hash(&ticket["identity"])?;
     let mut peer = local.clone();
     peer["nativeIdentitySha256"] = json!(identity);
-    if has(ticket, "installedCoreLoader") {
-        let bridge = tr::java(ticket, true)?.1;
+    let loader = has(ticket, "installedCoreLoader");
+    if loader || has(ticket, "javaBridgeTransition") {
+        let bridge = tr::java(ticket, loader)?.1;
         peer["coreLoaderSha256"] = bridge["coreLoaderSha256"].clone();
         peer["javaBridgeMetadataSha256"] = bridge["metadataSha256"].clone();
     }
@@ -44,8 +45,17 @@ pub fn local(ticket: &Json, desc: &Json, publishing: bool, loader: bool) -> Resu
         allowed.contains(&public(PEER)?),
         "local peer changed during source maintenance"
     );
-    let bridge = if loader {
-        let new = tr::java(ticket, true)?.1;
+    // dpkg has installed the new bridge but the public identity still
+    // belongs to the previous cohort until publish(). Verify the staged
+    // metadata against the ticket without accepting a mixed on-disk peer.
+    let bridge = if loader || (publishing && has(ticket, "javaBridgeTransition")) {
+        let new = tr::java(ticket, loader)?.1;
+        if !loader {
+            ensure!(
+                tr::bridge()? == *new,
+                "installed Java bridge differs from intent"
+            );
+        }
         for v in &mut allowed {
             v["coreLoaderSha256"] = new["coreLoaderSha256"].clone();
             v["javaBridgeMetadataSha256"] = new["metadataSha256"].clone();

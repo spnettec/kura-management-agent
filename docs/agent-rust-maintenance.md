@@ -100,3 +100,16 @@ cargo test --locked --bin yofc-agent-admin original_recovery_producer -- --ignor
 - `KURA_NATIVE_PROFILE_DISPOSABLE=1 cargo test --locked --bin yofc-management-agent dedicated_native_store_receives_the_root_relay -- --ignored` 验证专用账号通过本地中继获取只读描述符。该测试不要求增加 `NET_ADMIN`。
 
 原 Python 测试的大量用例通过替换模块内部函数工作。旧版测试可从迁移前的 Git 历史独立复核。新版 Rust 单元测试、实际 deb 检查和上机操作的覆盖范围应分别记录，不按测试数量换算通过率。
+
+### 已授权本机桥接的 Java 包更新
+
+当原机已授权本机 Kura、未启用材料中继、仅 Java 桥接及 Agent 包变化且 Core 加载器不变时，在维护窗口停下 Kura 与 Agent。使用核验过的新包内的控制器执行以下准备命令。已有在线配对时带上 `--paired-agent`，没有在线配对时省略该参数。只更新 Agent 代码仍用原先的 `prepare-local-kura-source-update`。
+
+```sh
+"$ctl" native prepare-local-kura-java-bridge-update --paired-agent \
+  --initialization-id "$init" --request-id "$id" --package "$deb" --sha256 "$digest"
+```
+
+保存原初始化编号、维护请求编号、原包及摘要。准备完成仅表示允许按原流程安装指定包。dpkg 完成后用同一编号查询 `native source-update-status`，核对 APPLIED、`kura-agent-setup check` 和原授权，再启动服务。若发布被中断，先查原编号及包管理器状态。仅在已解包且准入记录与原包一致时，使用同一编号走 `native complete-source-update` 复核并完成发布，然后完成待配置的包。禁止删除待处理记录或换编号重发。
+
+此路径固定原 Core 加载器、单元、用户和授权。包安装后新 Java 元数据会先于新身份出现，只有验证原维护凭据、新桥接文件和前后授权后才发布。在线安装器、自动升级和未绑定路径不会隐式批准这类联合变更。

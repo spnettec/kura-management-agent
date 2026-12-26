@@ -32,6 +32,7 @@ retained-removal-status --request-id UUID --initialization-id UUID
 prepare-source-update [--paired-agent] --request-id UUID --package PACKAGE --sha256 SHA256 --initialization-id UUID
 prepare-uninstalled-core-loader-update --request-id UUID --package PACKAGE --sha256 SHA256 --initialization-id UUID
 prepare-installed-core-loader-update --request-id UUID --package PACKAGE --sha256 SHA256 --core-package CORE_PACKAGE --core-sha256 CORE_SHA256 [--preserve-enrollment UUID] --initialization-id UUID
+prepare-local-kura-java-bridge-update [--paired-agent] --request-id UUID --package PACKAGE --sha256 SHA256 --initialization-id UUID
 prepare-unbound-java-bridge-update --request-id UUID --package PACKAGE --sha256 SHA256 --initialization-id UUID
 prepare-local-kura-source-update [--paired-agent] --request-id UUID --package PACKAGE --sha256 SHA256 --initialization-id UUID
 resume-source-hook --request-id UUID --package PACKAGE --sha256 SHA256 --initialization-id UUID
@@ -164,7 +165,7 @@ mod tests {
     #[test]
     fn public_commands_have_exact_profile_specific_help() {
         for (profile, source, count) in [
-            ("native", NATIVE, 55),
+            ("native", NATIVE, 56),
             ("legacy", LEGACY, 28),
             ("pair", PAIR, 4),
             ("gateway", GATEWAY, 5),

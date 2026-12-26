@@ -296,6 +296,7 @@ fn shape(value: &Json) -> Result<()> {
             &["retainedRemoval", "peerTransition", "materialTransition"],
             &["loaderTransition"],
             &["javaBridgeTransition"],
+            &["javaBridgeTransition", "peerTransition"],
             &["peerTransition"],
             &["loaderTransition", "installedCoreLoader", "peerTransition"],
             &[

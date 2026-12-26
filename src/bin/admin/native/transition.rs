@@ -376,6 +376,25 @@ pub fn peer(v: &Json) -> Result<&Json> {
     if installed {
         mutable.extend(["coreLoaderSha256", "javaBridgeMetadataSha256"]);
     }
+    if has(v, "javaBridgeTransition") {
+        ensure!(
+            !installed && !is_companion && !has(v, "materialTransition"),
+            "unexpected paired Java bridge scope"
+        );
+        let (old, new) = java(v, false)?;
+        ensure!(
+            v["javaBridgeTransition"]["core"]["unitSha256"] == previous["coreUnitSha256"],
+            "different stopped Core unit"
+        );
+        for (peer, bridge) in [(previous, old), (incoming, new)] {
+            ensure!(
+                peer["coreLoaderSha256"] == bridge["coreLoaderSha256"]
+                    && peer["javaBridgeMetadataSha256"] == bridge["metadataSha256"],
+                "different paired Java binding"
+            );
+        }
+        mutable.push("javaBridgeMetadataSha256");
+    }
     only_changes(previous, incoming, &mutable)?;
     ensure!(
         previous["requestId"] == op
@@ -444,6 +463,50 @@ mod tests {
         b["uid"] = json!(3);
         b["remoteEnabled"] = json!(true);
         assert!(only_changes(&a, &b, &PINS).is_err());
+    }
+    #[test]
+    fn paired_bridge_update_binds_both_metadata_pins_without_changing_authority() {
+        let init = new_id();
+        let op = new_id();
+        let old = json!({"uid":10,"binarySha256":sha("one")});
+        let new = json!({"uid":10,"binarySha256":sha("two")});
+        let bridge = |tag: &str| json!({"metadataSha256":sha(tag),"jarSha256":sha(format!("jar-{tag}")),"coreLoaderSha256":sha("loader")});
+        let grant = |tag: &str, desc: &Json| {
+            json!({
+                "schemaVersion":1,"profile":"local-kura-v1","requestId":op,"initializationId":init,
+                "nativeIdentitySha256":hash(desc).unwrap(),"controlGid":11,"kuraUid":12,"kuraGid":13,
+                "coreUnitSha256":sha("unit"),"coreLoaderSha256":sha("loader"),"javaBridgeMetadataSha256":sha(tag)
+            })
+        };
+        let v = json!({
+            "initializationId":init,"previousIdentity":old,"identity":new,
+            "peerTransition":{"authorizationId":op,"authorizationResultSha256":sha("original"),
+                "previous":grant("a",&old),"incoming":grant("b",&new)},
+            "javaBridgeTransition":{"previous":bridge("a"),"incoming":bridge("b"),
+                "core":{"root":{"device":1,"inode":2,"boot":new_id()},"unitSha256":sha("unit"),
+                    "lastStarted":123,"home":"/opt/eclipse/kura_6.0.0_linux","version":"6.0.0-1"}}
+        });
+        peer(&v).unwrap();
+        for path in [
+            "/peerTransition/previous/javaBridgeMetadataSha256",
+            "/peerTransition/incoming/javaBridgeMetadataSha256",
+            "/peerTransition/incoming/kuraUid",
+            "/javaBridgeTransition/core/unitSha256",
+            "/javaBridgeTransition/incoming/coreLoaderSha256",
+        ] {
+            let mut altered = v.clone();
+            *altered.pointer_mut(path).unwrap() = json!(sha("other"));
+            assert!(peer(&altered).is_err(), "{path}");
+        }
+        for key in [
+            "materialTransition",
+            "companionTransition",
+            "installedCoreLoader",
+        ] {
+            let mut altered = v.clone();
+            altered[key] = json!({});
+            assert!(peer(&altered).is_err());
+        }
     }
     #[test]
     fn loader_update_keeps_original_jar() {

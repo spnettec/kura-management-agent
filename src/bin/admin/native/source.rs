@@ -26,7 +26,7 @@ impl Kind {
         matches!(self, Self::Enrolled | Self::Business)
     }
 }
-pub const PREPARE: [&str; 8] = [
+pub const PREPARE: [&str; 9] = [
     "prepare-source-update",
     "prepare-local-kura-source-update",
     "prepare-material-kura-source-update",
@@ -35,6 +35,7 @@ pub const PREPARE: [&str; 8] = [
     "prepare-installed-core-loader-update",
     "prepare-uninstalled-core-loader-update",
     "prepare-unbound-java-bridge-update",
+    "prepare-local-kura-java-bridge-update",
 ];
 struct Update<'a> {
     op: &'a str,
@@ -54,7 +55,9 @@ impl<'a> Update<'a> {
             "--package",
             "--sha256",
         ];
-        let flags: &[&str] = if PREPARE[..2].contains(&action) {
+        let flags: &[&str] = if PREPARE[..2].contains(&action)
+            || action == "prepare-local-kura-java-bridge-update"
+        {
             &["--paired-agent"]
         } else {
             &[]
@@ -84,6 +87,7 @@ impl<'a> Update<'a> {
             ),
             "prepare-uninstalled-core-loader-update" => (Adapter::Loader, Kind::Bare),
             "prepare-unbound-java-bridge-update" => (Adapter::Java, Kind::Bare),
+            "prepare-local-kura-java-bridge-update" => (Adapter::Java, Kind::Local),
             _ => bail!("unknown source action"),
         };
         let core = if adapter == Adapter::InstalledLoader {
@@ -534,7 +538,16 @@ mod tests {
         ]
         .map(str::to_owned);
         for (index, action) in PREPARE.iter().enumerate() {
-            assert_eq!(Update::parse(action, &args).is_ok(), index < 2);
+            let parsed = Update::parse(action, &args);
+            if *action == "prepare-local-kura-java-bridge-update" {
+                let parsed = parsed.unwrap();
+                assert!(
+                    parsed.online && parsed.kind == Kind::Local && parsed.adapter == Adapter::Java
+                );
+                assert!(parsed.core.is_none());
+            } else {
+                assert_eq!(parsed.is_ok(), index < 2);
+            }
         }
     }
     #[test]
