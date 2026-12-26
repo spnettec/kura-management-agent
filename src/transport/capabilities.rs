@@ -15,6 +15,7 @@ pub(super) async fn advertised(local: &Local) -> Vec<String> {
         "kura.configuration.get".into(),
         "kura.snapshot.list".into(),
         KURA_CATALOG_READ_CAPABILITY.into(),
+        yofc_management_protocol::WORKSPACE_CAPABILITY.into(),
     ];
     if local.deployment_writes_enabled() {
         capabilities.push(KURA_DEPLOYMENT_WRITE_CAPABILITY.into());

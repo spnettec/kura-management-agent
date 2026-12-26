@@ -92,6 +92,11 @@ const IMPORTED_AUTHORITY_REQUESTS: &[&str] = &[
     "firewall.kura.imported.source.observe",
 ];
 const KURA_METHODS: &[&str] = &[
+    "kura.workspace.directory",
+    "kura.workspace.detail",
+    "kura.workspace.topology",
+    "kura.workspace.properties",
+    "kura.workspace.delta",
     "kura.configuration.list",
     "kura.snapshot.list",
     "kura.configuration.get",
@@ -680,6 +685,12 @@ impl Local {
             "kura.configuration.update" | "kura.snapshot.save" | "kura.snapshot.rollback" | "kura.network.template.export"
         ) {
             return Err("UNSUPPORTED");
+        }
+        if yofc_management_protocol::ADMIN_ACTION_METHODS.contains(&method) {
+            return Err("UNSUPPORTED");
+        }
+        if method.starts_with("kura.workspace.") {
+            return self.call_bridge_limited(method, params, false, None, Duration::from_secs(10)).await;
         }
         self.call_bridge(method, params, false).await
     }

@@ -1222,6 +1222,11 @@ async fn perform(
                 };
                 match response {
                     Ok(v) => v,
+                    Err("OUTCOME_UNKNOWN") => {
+                        state = TaskState::Unknown;
+                        error = ErrorCode::OutcomeUnknown;
+                        json!({})
+                    }
                     Err(e) => {
                         state = TaskState::Failed;
                         error = match e {
