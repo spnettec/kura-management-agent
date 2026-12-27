@@ -100,6 +100,8 @@ const KURA_METHODS: &[&str] = &[
     "kura.workspace.activity",
     "kura.workspace.sample",
     "kura.workspace.write",
+    "kura.workspace.apply",
+    "kura.workspace.exchange",
     "kura.configuration.list",
     "kura.snapshot.list",
     "kura.configuration.get",
@@ -689,7 +691,7 @@ impl Local {
         ) {
             return Err("UNSUPPORTED");
         }
-        if matches!(method, "kura.workspace.activity" | "kura.workspace.sample") ||
+        if matches!(method, "kura.workspace.activity" | "kura.workspace.sample" | "kura.workspace.exchange") ||
             yofc_management_protocol::ADMIN_ACTION_METHODS.contains(&method) {
             return Err("UNSUPPORTED");
         }
@@ -732,7 +734,8 @@ impl Local {
     }
     pub(crate) async fn live_read(&self, query: &yofc_management_protocol::v1::LiveQuery) -> Result<Value, &'static str> {
         let (method, params) = query.read_parameters().ok_or("INVALID_ARGUMENT")?;
-        self.call_bridge_limited(method, Some(params), false, None, Duration::from_secs(5)).await
+        let seconds = if method == "kura.workspace.exchange" { 90 } else { 5 };
+        self.call_bridge_limited(method, Some(params), false, None, Duration::from_secs(seconds)).await
     }
     pub async fn call_admin(&self, method: &str, params: Value) -> Result<Value, &'static str> {
         if !self.admin_writes {
@@ -883,7 +886,7 @@ impl Local {
             Some("CONFLICT") if write || matches!(method, "kura.firewall.source" | "kura.firewall.origin") => {
                 Err("CONFLICT")
             }
-            Some("FORBIDDEN") if write => Err("FORBIDDEN"),
+            Some("FORBIDDEN") if write || method == "kura.workspace.exchange" => Err("FORBIDDEN"),
             Some("TIMEOUT") if write => Err("TIMEOUT"),
             Some("KURA_UNAVAILABLE") if write => Err("KURA_UNAVAILABLE"),
             _ => Err(uncertain),

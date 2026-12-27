@@ -17,6 +17,7 @@ pub(super) async fn advertised(local: &Local) -> Vec<String> {
         KURA_CATALOG_READ_CAPABILITY.into(),
         yofc_management_protocol::WORKSPACE_CAPABILITY.into(),
         yofc_management_protocol::LIVE_CAPABILITY.into(),
+        yofc_management_protocol::EXCHANGE_CAPABILITY.into(),
     ];
     if local.deployment_writes_enabled() {
         capabilities.push(KURA_DEPLOYMENT_WRITE_CAPABILITY.into());
