@@ -97,6 +97,9 @@ const KURA_METHODS: &[&str] = &[
     "kura.workspace.topology",
     "kura.workspace.properties",
     "kura.workspace.delta",
+    "kura.workspace.activity",
+    "kura.workspace.sample",
+    "kura.workspace.write",
     "kura.configuration.list",
     "kura.snapshot.list",
     "kura.configuration.get",
@@ -686,7 +689,8 @@ impl Local {
         ) {
             return Err("UNSUPPORTED");
         }
-        if yofc_management_protocol::ADMIN_ACTION_METHODS.contains(&method) {
+        if matches!(method, "kura.workspace.activity" | "kura.workspace.sample") ||
+            yofc_management_protocol::ADMIN_ACTION_METHODS.contains(&method) {
             return Err("UNSUPPORTED");
         }
         if method.starts_with("kura.workspace.") {
@@ -725,6 +729,10 @@ impl Local {
     }
     pub fn admin_writes_enabled(&self) -> bool {
         self.admin_writes
+    }
+    pub(crate) async fn live_read(&self, query: &yofc_management_protocol::v1::LiveQuery) -> Result<Value, &'static str> {
+        let (method, params) = query.read_parameters().ok_or("INVALID_ARGUMENT")?;
+        self.call_bridge_limited(method, Some(params), false, None, Duration::from_secs(5)).await
     }
     pub async fn call_admin(&self, method: &str, params: Value) -> Result<Value, &'static str> {
         if !self.admin_writes {

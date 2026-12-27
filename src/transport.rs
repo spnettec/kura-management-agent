@@ -324,6 +324,7 @@ async fn connect(
     // minted locally after the welcome, so confirm can require a connection
     // established after the apply.
     let nm_connection = firewall_connection.clone();
+    let live_slots = std::sync::Arc::new(Semaphore::new(4));
     *local.management_connection.lock().map_err(|_|anyhow::anyhow!("management connection state poisoned"))?=Some(firewall_connection.clone());
     tracing::info!(epoch=%welcome.connection_epoch,"control connected");
     let mut heartbeat =
@@ -368,6 +369,30 @@ async fn connect(
                                     "state": if code=="OUTCOME_UNKNOWN" {"UNKNOWN"} else {"FAILED"},
                                     "error":code}));
                             let _ = tx.send(upgrade_report(&reply)).await;
+                        });
+                    }
+                    Some(console_frame::Payload::Live(query))=>{
+                        // Do not consume durable task slots, block heartbeats or write samples into the journal.
+                        ensure!(query.read_parameters().is_some(),"INVALID_ARGUMENT");
+                        let admission=remote.admit(revision)?;
+                        let Ok(permit)=live_slots.clone().try_acquire_owned() else {
+                            let _=tx.try_send(AgentFrame{payload:Some(agent_frame::Payload::Live(
+                                LiveReply{id:query.id,error:"RESOURCE_EXHAUSTED".into(),..Default::default()}))});
+                            continue;
+                        };
+                        let local=local.clone();
+                        let tx=tx.clone();
+                        tokio::spawn(async move {
+                            let (_permit,_admission)=(permit,admission);
+                            let mut reply=LiveReply{id:query.id.clone(),..Default::default()};
+                            match local.live_read(&query).await {
+                                Ok(value)=>match serde_json::to_vec(&value) {
+                                    Ok(data) if data.len() < MAX_FRAME-4096 => reply.json=data,
+                                    _=>reply.error="RESOURCE_EXHAUSTED".into(),
+                                },
+                                Err(code)=>reply.error=code.into(),
+                            }
+                            let _=tx.try_send(AgentFrame{payload:Some(agent_frame::Payload::Live(reply))});
                         });
                     }
                     Some(console_frame::Payload::TaskQuery(query))=>{
